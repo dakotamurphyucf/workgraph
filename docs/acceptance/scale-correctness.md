@@ -50,10 +50,12 @@ The permission-based HEAD failure runs under an unprivileged account.
 ## Linux publication fault matrix
 
 The native Debian 12 aarch64 candidate passed all 60 POSIX syscall fault cases.
-The executable SHA-256 was
+The initial executable SHA-256 was
 `08f25161f35e42f6b1195b37a60b37abd6f537edcb4651e06ef7f5fcb102bb24`.
-Its build used OCaml 5.3.0, Dune 3.23.1 and ocamlformat 0.28.1 with the
-installed dependency closure from the local Linux toolchain. The executable
+All 60 cases also passed on the reviewed native candidate, SHA-256
+`d8e794404eea662578c41afb81a3dd4d1947b50c6b43b3dbb7e905d0f896c486`.
+Both builds used OCaml 5.3.0, Dune 3.23.1 and ocamlformat 0.28.1 with the
+installed dependency closure from the local Linux toolchain. Both executables
 reported Workgraph 0.9.0.
 
 The matrix verified interception at 15 publication boundaries with before and
