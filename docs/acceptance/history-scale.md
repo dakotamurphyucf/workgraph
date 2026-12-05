@@ -41,9 +41,47 @@ immutable maps. Pages traverse the requested range and calculate the encoded
 budget incrementally. Payload reads hash the whole source and take the requested
 slice from those same verified bytes. A read pinned to the current or eight
 preceding commits can share the already verified in-memory state. An older
-uncached head still replays and verifies its durable prefix. Each search worker
-can retain up to 2 MiB of verified small text per workspace index. Large texts
-are streamed and searched across chunk boundaries.
+uncached head still replays and verifies its durable prefix. Large texts are
+streamed and searched across chunk boundaries.
+
+## Repeated searches across 16 sessions
+
+A later comparison changed only the verified search-text cache limits, from
+2 MiB and 2,048 digests to 16 MiB and 16,384 digests per workspace index.
+The same retained workspace contained 8,192 distinct searchable messages
+and 8.12 MiB of text. The smaller cache held 2,017 messages. The larger cache
+held all 8,192. Each policy opened the same files twice, in smaller, larger,
+larger, smaller order. Each trial warmed all five queries, then timed seven
+calls per query over the local Unix socket. The table pools the two trials
+for each policy. All 160 replies matched byte for byte, including warmups.
+
+| Warm search | 2 MiB median | 16 MiB median |
+| --- | ---: | ---: |
+| Global, zero matches | 3,052 ms | 88 ms |
+| Global, 32 matches | 2,881 ms | 97 ms |
+| Scoped to a session cached under both limits, two matches | 8.2 ms | 11.6 ms |
+| Scoped to a session admitted only under the larger limit, two matches | 332 ms | 9.1 ms |
+| Scoped to the same session, zero matches | 221 ms | 7.6 ms |
+
+The larger cache kept these repeated exhaustive searches from reopening
+thousands of individual index files. The fully cached session had overlapping
+trial medians. With one active workspace index, sampled peak daemon RSS after
+warmup was 71.1–99.6 MiB under the smaller limits and 81.3–82.7 MiB under the
+larger limits. These are process measurements on a shared development host.
+
+Each cache admits only verified text of at most 32 KiB per document. Documents
+outside the limits still stream from disk. The serialized slow search lane can
+retain eight workspace indexes, so their combined text payload can reach
+128 MiB and 131,072 digest entries, plus index metadata and runtime overhead.
+The measurements above cover one active index.
+
+A separate boundary check compared complete replies on a 16-event fixture
+and a fixture with 512 distinct 32 KiB documents, one additional 32 KiB
+text and one long text. The document at the 16 MiB boundary was served from
+memory. The next document still used its derived index file. A fresh daemon
+repaired a damaged derived file and rejected a damaged authoritative blob.
+The long text still produced an exact match across a stream chunk boundary,
+and the requested payload slice matched the original bytes.
 
 ## Large binary payloads
 

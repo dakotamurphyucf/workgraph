@@ -1,5 +1,9 @@
 open Core
 
+let max_cached_document_bytes = 32 * 1024
+let max_cached_documents = 16_384
+let max_cached_text_bytes = 16 * 1024 * 1024
+
 type t =
   { fs : Eio.Fs.dir_ty Eio.Path.t
   ; root : string
@@ -39,15 +43,15 @@ let validate_document t event (reference : Session_event.Blob_ref.t) =
     String.equal digest reference.digest && size = reference.size_bytes
   in
   let small =
-    reference.size_bytes <= 32 * 1024
+    reference.size_bytes <= max_cached_document_bytes
     && (not (Hashtbl.mem t.texts reference.digest))
-    && Hashtbl.length t.texts < 2048
-    && t.text_bytes + reference.size_bytes <= 2 * 1024 * 1024
+    && Hashtbl.length t.texts < max_cached_documents
+    && t.text_bytes + reference.size_bytes <= max_cached_text_bytes
   in
   let bytes =
     if small
     then (
-      let bytes = Disk.read_with_limit source ~max_bytes:(32 * 1024) in
+      let bytes = Disk.read_with_limit source ~max_bytes:max_cached_document_bytes in
       if not (matches (Json.hash bytes, String.length bytes))
       then Json.fail Corrupt_store "history index source corrupt";
       if not (String.Utf8.is_valid bytes)
