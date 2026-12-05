@@ -72,8 +72,7 @@ agents. Follow a project on a board, trace dependencies, discuss work, answer
 questions, read session history, and manage shared files and facts. Changes use
 the same ownership and review rules as the CLI.
 
-Download the optional UI for **macOS ARM64** or **AlmaLinux 10 x86_64** from the
-[v0.9.0 release](https://github.com/dakotamurphyucf/workgraph/releases/tag/v0.9.0).
+Published core and optional UI downloads for **macOS ARM64** and **AlmaLinux 10 x86_64** are listed on the [releases page](https://github.com/dakotamurphyucf/workgraph/releases).
 The paired archive includes both `workgraph` and `workgraph-ui`; AlmaLinux also
 has a separate UI RPM that depends on the matching core RPM. Neither installed
 option needs Node.js or opam. Core-only installation remains available.
@@ -273,7 +272,8 @@ For clients on other machines, see [Remote CLI over OpenSSH](docs/remote-cli.md)
 
 ### Published packages and matching documentation
 
-The following commands install **v0.9.0 preview** with its matching bundled docs.
+The commands below target **v0.9.0 preview** and its matching bundled docs.
+Until that version appears on the releases page, use the [source build](#build-the-current-checkout-from-source) to try this candidate.
 Check the release qualification evidence for the exact artifacts and platform scope.
 For an existing installation, complete the [upgrade steps](#upgrade-from-an-older-preview)
 before replacing its executable or RPM.

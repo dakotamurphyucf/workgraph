@@ -7,6 +7,13 @@ five minutes of a common start signal. Mean ordinary request latency under
 sustained load should be within about 30 seconds. The measurements below include
 client queueing and connection time. Intentional waits are measured separately.
 
+A later Linux ARM64 test held the workspace at 1,000 tickets and 2,000 comments.
+All 500 agents finished in one run and all 1,000 finished in the other, with
+zero connection retries. Mean ordinary request time rose from 1.32 to 4.11 s,
+and p95 rose from 1.93 to 15.44 s. The oldest sampled request waited 28.18 s
+in the daemon queue. See the [planning performance profile](performance-profile.md)
+for the CPU changes, measured queue and service times, and workload variation.
+
 An earlier local profiling pass reduced mean ordinary request time to 2.16–2.19
 seconds in two matched 1,000-agent trials. Both finished all 1,000 tickets in
 under 26 seconds. The table below records the earlier qualification, including

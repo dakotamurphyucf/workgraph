@@ -39,9 +39,12 @@ let with_fd file f =
       Eio_unix.run_in_systhread (fun () -> f descriptor))
 ;;
 
-let sync_directory path =
+let sync_open_path path =
   Eio.Path.with_open_in path (fun file -> with_fd file Core_unix.fsync)
 ;;
+
+let sync_directory path = sync_open_path path
+let sync_file path = sync_open_path path
 
 let lock_exclusive file =
   with_fd file (fun fd -> Core_unix.flock fd Core_unix.Flock_command.lock_exclusive)

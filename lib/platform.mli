@@ -2,6 +2,10 @@
     in Eio system threads. No ordinary file IO uses Unix channels. *)
 val sync_directory : _ Eio.Path.t -> unit
 
+(** Sync an existing file through a read-only native handle. Requiring write
+    access here would prevent recovery of valid immutable entries. *)
+val sync_file : _ Eio.Path.t -> unit
+
 val lock_exclusive : _ Eio.File.rw -> bool
 val restrict_socket : string -> unit
 

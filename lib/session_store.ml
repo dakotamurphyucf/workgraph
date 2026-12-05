@@ -532,7 +532,10 @@ let open_existing ~fs ~root ~workspace =
      | `Not_found -> ()
      | `Directory ->
        (match Eio.Path.kind ~follow:false (path t "history/HEAD.json") with
-        | `Not_found -> ()
+        | `Not_found ->
+          (* A failed first append can leave a visible but unsynced history
+             directory. Its parent must be stable before a future publication. *)
+          Platform.sync_directory (path t "")
         | `Regular_file ->
           let head_bytes = Disk.read (path t "history/HEAD.json") in
           let sequence, head = parse_head workspace head_bytes in
@@ -540,6 +543,16 @@ let open_existing ~fs ~root ~workspace =
           let capture, receipts, retained_bytes =
             recover ~fs:t.fs ~root:t.root ~workspace:t.workspace ~sequence ~head
           in
+          (* Revalidate first, then make the recovered names durable before
+             exposing any receipt. Committed payloads are immutable and were
+             synced on installation or adoption. *)
+          if sequence > 0
+          then (
+            Platform.sync_directory (path t "blobs");
+            Platform.sync_directory (path t "history/batches"));
+          Disk.sync_existing (path t "history/HEAD.json");
+          Platform.sync_directory history;
+          Platform.sync_directory (path t "");
           t.current <- capture;
           t.receipts <- receipts;
           t.retained_bytes <- retained_bytes
@@ -588,9 +601,20 @@ let get t ~session =
     (get_exn t session).metadata)
 ;;
 
-let install_content t = function
+let verify_and_adopt_blob t ~synced ref_ =
+  verify_blob t ref_;
+  let digest = ref_.Session_event.Blob_ref.digest in
+  let name = "blobs/" ^ digest in
+  if not (Map.mem t.current.files name || Set.mem !synced digest)
+  then (
+    Disk.sync_existing (path t name);
+    Platform.sync_directory (path t "blobs");
+    synced := Set.add !synced digest)
+;;
+
+let install_content t ~synced = function
   | Session_event.Content.Blob ref_ ->
-    verify_blob t ref_;
+    verify_and_adopt_blob t ~synced ref_;
     ref_
   | Session_event.Content.Inline bytes ->
     let digest = Json.hash bytes in
@@ -600,8 +624,10 @@ let install_content t = function
     in
     let destination = path t ("blobs/" ^ digest) in
     (match Eio.Path.kind ~follow:false destination with
-     | `Not_found -> Disk.write_new destination bytes
-     | `Regular_file -> verify_blob t ref_
+     | `Not_found ->
+       Disk.write_new destination bytes;
+       synced := Set.add !synced digest
+     | `Regular_file -> verify_and_adopt_blob t ~synced ref_
      | _ -> Json.fail Corrupt_store "history blob destination is unsafe");
     ref_
 ;;
@@ -664,7 +690,9 @@ let commit t ~key ~request_hash ~change ~response =
    | `Not_found -> Disk.write_new batch bytes
    | `Regular_file ->
      if not (String.equal bytes (Disk.read batch))
-     then Json.fail Corrupt_store "orphan history batch differs"
+     then Json.fail Corrupt_store "orphan history batch differs";
+     Disk.sync_existing batch;
+     Platform.sync_directory (path t "history/batches")
    | _ -> Json.fail Corrupt_store "history batch path unsafe");
   Disk.replace (path t "history/HEAD.json") (Capture.head_bytes candidate);
   t.head_bytes <- Some (Capture.head_bytes candidate);
@@ -782,14 +810,20 @@ let append t ~session ~actor ?run ?now_unix_ms ~inputs ~key ~request_hash () =
           in
           seen := Map.add_exn !seen ~key:id ~data:preview;
           pending := (input, ref_) :: !pending);
+      let synced = ref String.Set.empty in
       let events =
         List.rev_map !pending ~f:(fun (input, ref_) ->
           List.iter
             (Session_event.attachments
                (Map.find_exn !seen (Session_event.Input.client_id input)))
-            ~f:(verify_blob t);
+            ~f:(verify_and_adopt_blob t ~synced);
           let event =
-            Session_event.commit input ~ref_ ~actor ~run ~install:(install_content t)
+            Session_event.commit
+              input
+              ~ref_
+              ~actor
+              ~run
+              ~install:(install_content t ~synced)
           in
           Option.iter (Session_event.searchable_text event) ~f:(fun ref_ ->
             History_text.validate (path t ("blobs/" ^ ref_.digest)) |> Disk.unwrap);
