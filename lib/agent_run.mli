@@ -58,6 +58,18 @@ val validate_references
   -> handoff_exists:(Id.Ticket.t -> revision:int -> bool)
   -> (unit, Problem.t) Result.t
 
+(** Check changed records of a successor. [previous] must have passed the full
+    reference check. The predicates must continue to accept every reference
+    accepted for [previous]. *)
+val validate_reference_successor
+  :  t
+  -> previous:t
+  -> ticket_exists:(Id.Ticket.t -> bool)
+  -> session_exists:(Session_id.t -> bool)
+  -> resource_version_exists:(Id.Resource.t -> revision:int -> bool)
+  -> handoff_exists:(Id.Ticket.t -> revision:int -> bool)
+  -> (unit, Problem.t) Result.t
+
 val validate_attempt_owner
   :  t
   -> Attempt.Id.t
@@ -88,6 +100,9 @@ val attempts_for_ticket : t -> Id.Ticket.t -> Attempt.t list
 val active_attempts_by_ticket : t -> Attempt.t list Id.Ticket.Map.t
 
 val pending_actions : t -> Runner_action.t list
+
+(** Distinct session references retained by run or attempt provenance, in
+    ascending session ID order. *)
 val session_references : t -> Session_id.t list
 
 module Liveness : sig

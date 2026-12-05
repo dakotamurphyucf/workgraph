@@ -11,6 +11,7 @@ type t =
   { revision : int
   ; contention : Reservation_contention.t
   ; runs : Record.t Id.Run.Map.t
+  ; referenced_sessions : Session_id.Set.t
   ; attempts : Attempt.t Attempt.Id.Map.t
   ; attempts_by_ticket : Attempt.t Attempt.Id.Map.t Id.Ticket.Map.t
   ; active_attempts_by_ticket : Attempt.t list Id.Ticket.Map.t
@@ -35,6 +36,7 @@ let empty =
   { revision = 0
   ; contention = Reservation_contention.empty
   ; runs = Id.Run.Map.empty
+  ; referenced_sessions = Session_id.Set.empty
   ; attempts = Attempt.Id.Map.empty
   ; attempts_by_ticket = Id.Ticket.Map.empty
   ; active_attempts_by_ticket = Id.Ticket.Map.empty
@@ -66,6 +68,11 @@ let attempts_for_ticket t ticket =
 
 let active_attempts_by_ticket t = t.active_attempts_by_ticket
 
+(* Validated run attachments append and validated attempt provenance is immutable. *)
+let add_session_references t sessions =
+  List.fold sessions ~init:t.referenced_sessions ~f:Set.add
+;;
+
 (* Attempt validation fixes the ticket and ID on update and allows at most one
    nonterminal attempt per ticket. Both indexes are derived from these updates. *)
 let put_attempt t (attempt : Attempt.t) =
@@ -81,6 +88,7 @@ let put_attempt t (attempt : Attempt.t) =
   in
   { t with
     attempts = Map.set t.attempts ~key:attempt.id ~data:attempt
+  ; referenced_sessions = add_session_references t attempt.sessions
   ; attempts_by_ticket
   ; active_attempts_by_ticket
   }
@@ -650,7 +658,11 @@ let rec apply_exn ?started_at t (change : Change.t) =
           then t.actions @ children_actions t record.id
           else t.actions
       in
-      { t with runs = Map.set t.runs ~key:record.id ~data:record; actions }
+      { t with
+        runs = Map.set t.runs ~key:record.id ~data:record
+      ; referenced_sessions = add_session_references t record.sessions
+      ; actions
+      }
     | Attempt_started { attempt; now_unix_ms } ->
       require
         Int64.(now_unix_ms >= 0L)
@@ -1651,7 +1663,18 @@ let validate_coordination_references t ~ticket_exists ~pin_exists =
       require (pin_exists p) Not_found "Recovery or condition evidence missing"))
 ;;
 
-let validate_references
+let iter_reference_values ?previous current ~f =
+  match previous with
+  | None -> Map.iter current ~f
+  | Some previous ->
+    Map.symmetric_diff previous current ~data_equal:phys_equal
+    |> Sequence.iter ~f:(function
+      | _, `Left _ -> ()
+      | _, (`Right value | `Unequal (_, value)) -> f value)
+;;
+
+let validate_reference_projection
+      ?previous
       t
       ~ticket_exists
       ~session_exists
@@ -1659,30 +1682,42 @@ let validate_references
       ~handoff_exists
   =
   Json.decode (fun () ->
-    Map.iter t.ticket_policies ~f:(fun p ->
-      require
-        (ticket_exists p.Allocation.Ticket_policy.ticket)
-        Not_found
-        "Allocation policy ticket does not exist");
-    Map.iter t.runs ~f:(fun r ->
-      List.iter r.Record.sessions ~f:(fun id ->
-        require (session_exists id) Not_found "Run session does not exist"));
-    Map.iter t.attempts ~f:(fun a ->
-      require (ticket_exists a.Attempt.ticket) Not_found "Attempt ticket does not exist";
-      List.iter a.sessions ~f:(fun id ->
-        require (session_exists id) Not_found "Attempt session does not exist");
-      List.iter a.checkpoints ~f:(function
-        | Attempt.Checkpoint.Resource { id; revision } ->
-          require
-            (resource_version_exists id ~revision)
-            Not_found
-            "Checkpoint resource version does not exist"
-        | Handoff { ticket; revision } ->
-          require
-            (handoff_exists ticket ~revision)
-            Not_found
-            "Checkpoint handoff does not exist")))
+    iter_reference_values
+      ?previous:(Option.map previous ~f:(fun t -> t.ticket_policies))
+      t.ticket_policies
+      ~f:(fun p ->
+        require
+          (ticket_exists p.Allocation.Ticket_policy.ticket)
+          Not_found
+          "Allocation policy ticket does not exist");
+    iter_reference_values
+      ?previous:(Option.map previous ~f:(fun t -> t.runs))
+      t.runs
+      ~f:(fun r ->
+        List.iter r.Record.sessions ~f:(fun id ->
+          require (session_exists id) Not_found "Run session does not exist"));
+    iter_reference_values
+      ?previous:(Option.map previous ~f:(fun t -> t.attempts))
+      t.attempts
+      ~f:(fun a ->
+        require (ticket_exists a.Attempt.ticket) Not_found "Attempt ticket does not exist";
+        List.iter a.sessions ~f:(fun id ->
+          require (session_exists id) Not_found "Attempt session does not exist");
+        List.iter a.checkpoints ~f:(function
+          | Attempt.Checkpoint.Resource { id; revision } ->
+            require
+              (resource_version_exists id ~revision)
+              Not_found
+              "Checkpoint resource version does not exist"
+          | Handoff { ticket; revision } ->
+            require
+              (handoff_exists ticket ~revision)
+              Not_found
+              "Checkpoint handoff does not exist")))
 ;;
+
+let validate_references t = validate_reference_projection t
+let validate_reference_successor t ~previous = validate_reference_projection ~previous t
 
 let validate_attempt_owner t id ~actor ~run ~ticket ~token =
   Json.decode (fun () ->
@@ -1749,13 +1784,7 @@ let to_json t =
     ]
 ;;
 
-let session_references t =
-  List.dedup_and_sort
-    (List.concat_map (Map.data t.runs) ~f:(fun r -> r.Record.sessions)
-     @ List.concat_map (Map.data t.attempts) ~f:(fun a -> a.Attempt.sessions))
-    ~compare:Session_id.compare
-;;
-
+let session_references t = Set.to_list t.referenced_sessions
 let mutation_methods = Agent_run_api.mutation_methods
 let query_methods = Agent_run_api.query_methods
 let decode = Agent_run_api.decode_command

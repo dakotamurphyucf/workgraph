@@ -1646,9 +1646,16 @@ let validate_projection ?previous ~ticket_changes t =
    with
    | Ok () -> ()
    | Error error -> raise (Json.Decode_error error));
+  let validate_run_references =
+    match previous, ticket_changes with
+    | Some previous, Some _
+      when phys_equal previous.resources t.resources
+           && phys_equal previous.handoffs t.handoffs ->
+      Agent_run.validate_reference_successor t.agent_runs ~previous:previous.agent_runs
+    | _ -> Agent_run.validate_references t.agent_runs
+  in
   (match
-     Agent_run.validate_references
-       t.agent_runs
+     validate_run_references
        ~ticket_exists:(Map.mem t.tickets)
        ~session_exists:(fun _ -> true)
        ~resource_version_exists:(resource_version_exists t)
@@ -1721,7 +1728,7 @@ let validate_projection ?previous ~ticket_changes t =
    with
    | Ok () -> ()
    | Error error -> raise (Json.Decode_error error));
-  Map.iteri (Agent_run.active_attempts_by_ticket t.agent_runs) ~f:(fun ~key ~data ->
+  let validate_active_attempts ~key ~data =
     let ticket = find_ticket t key in
     List.iter data ~f:(fun a ->
       let owner =
@@ -1733,10 +1740,26 @@ let validate_projection ?previous ~ticket_changes t =
         (not (Agent_run.Status.terminal owner.status))
         Conflict
         "terminal run retains an active attempt";
-      check_claim ticket ~actor:owner.actor ~run:(Some a.run) ~token:a.token));
+      check_claim ticket ~actor:owner.actor ~run:(Some a.run) ~token:a.token)
+  in
+  let active = Agent_run.active_attempts_by_ticket t.agent_runs in
+  (match previous, ticket_changes with
+   | Some before, Some changed when phys_equal before.agent_runs t.agent_runs ->
+     List.iter changed ~f:(fun (ticket : Ticket.t) ->
+       Option.iter (Map.find active ticket.id) ~f:(fun data ->
+         validate_active_attempts ~key:ticket.id ~data))
+   | _ -> Map.iteri active ~f:validate_active_attempts);
   valid_title t.name;
   Option.iter t.settings.name ~f:valid_title;
-  List.iter (Discussion.targets t.discussion) ~f:(validate_target t);
+  (* A validated ticket delta preserves ticket IDs and both project and
+     milestone maps. With unchanged resources all old entity targets still exist. *)
+  (match previous, ticket_changes with
+   | Some before, Some _ when phys_equal t.resources before.resources ->
+     Discussion.iter_added_targets
+       t.discussion
+       ~previous:before.discussion
+       ~f:(validate_target t)
+   | _ -> List.iter (Discussion.targets t.discussion) ~f:(validate_target t));
   bounded t.settings.description 65_536;
   bounded t.settings.instructions 65_536;
   bounded t.settings.summary 65_536;

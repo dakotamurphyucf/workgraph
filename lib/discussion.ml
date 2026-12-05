@@ -269,6 +269,13 @@ let since t ~target ~after =
 
 let targets t = Map.keys t.by_target
 
+let iter_added_targets t ~previous ~f =
+  Map.symmetric_diff previous.by_target t.by_target ~data_equal:(fun _ _ -> true)
+  |> Sequence.iter ~f:(function
+    | target, `Right _ -> f target
+    | _, (`Left _ | `Unequal _) -> ())
+;;
+
 let to_json t =
   `Array
     (Map.data t.entries

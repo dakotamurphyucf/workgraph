@@ -23,7 +23,19 @@ let%expect_test "target index matches independent global-history filtering" =
         ; tombstone
         }
       in
+      let check_added previous =
+        let expected =
+          List.filter (Discussion.targets !state) ~f:(fun target ->
+            not (List.mem (Discussion.targets previous) target ~equal:Entity_ref.equal))
+        in
+        let actual = ref [] in
+        Discussion.iter_added_targets !state ~previous ~f:(fun target ->
+          actual := target :: !actual);
+        if not (List.equal Entity_ref.equal expected (List.rev !actual))
+        then failwith "added targets differ from full target inventories"
+      in
       List.iteri targets ~f:(fun n selected ->
+        let previous = !state in
         let version = version ~revision:1 ~tombstone:false in
         state
         := Discussion.apply
@@ -36,14 +48,17 @@ let%expect_test "target index matches independent global-history filtering" =
                 ; origin = Authored
                 ; version
                 })
-             ~sequence:version.sequence);
+             ~sequence:version.sequence;
+        check_added previous);
       for n = 0 to 31 do
+        let previous = !state in
         let id = id (n * 2) in
         let version =
           version ~revision:(Discussion.revision !state id + 1) ~tombstone:(n mod 4 = 0)
         in
         state
-        := Discussion.apply !state (Revise { id; version }) ~sequence:version.sequence
+        := Discussion.apply !state (Revise { id; version }) ~sequence:version.sequence;
+        check_added previous
       done;
       List.iter [ false; true ] ~f:(fun include_tombstones ->
         let global = Discussion.list !state ~target:None ~include_tombstones in

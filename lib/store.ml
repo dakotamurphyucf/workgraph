@@ -276,11 +276,9 @@ let finish_upload t ~id ~actor =
 let forget_upload t ~id = Upload.forget t.uploads ~id
 
 let validate_domain_history state capture =
-  let sessions = Session_store.Capture.sessions capture in
   State.validate_history
     state
-    ~session_exists:(fun id ->
-      List.exists sessions ~f:(fun session -> Session_id.equal id (Session.id session)))
+    ~session_exists:(fun id -> Option.is_some (Session_store.Capture.session capture id))
     ~event_exists:(fun ref_ -> Result.is_ok (Session_store.Capture.event capture ref_))
   |> Disk.unwrap
 ;;
