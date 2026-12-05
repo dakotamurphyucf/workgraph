@@ -1,0 +1,4 @@
+# Local checkouts of the pinned package metadata omit the archive cache.
+# Fetch content-addressed sources from the official mirror using the pinned checksums.
+opam-version: "2.0"
+archive-mirrors: ["https://opam.ocaml.org/cache"]
