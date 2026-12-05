@@ -79,10 +79,10 @@ let validate_document t event (reference : Session_event.Blob_ref.t) =
 
 let rebuild t capture =
   Disk.protect (fun () ->
+    Disk.ensure_directory (path t ".local");
+    Disk.ensure_directory (path t ".local/history-index");
     if not (finished t capture)
     then (
-      Disk.ensure_directory (path t ".local");
-      Disk.ensure_directory (path t ".local/history-index");
       List.iter (all_events capture) ~f:(fun event ->
         let identity = Session_event.identity_hash event in
         if not (Set.mem t.indexed identity)

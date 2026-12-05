@@ -159,16 +159,16 @@ module Harness = struct
        : Jsonaf.t)
   ;;
 
-  let append t =
+  let append ?(key = "one") ?(text = "needle") t =
     let event =
       Session_event.Input.create
-        ~client_id:"one"
+        ~client_id:key
         ~phase:"completed"
         ~attachments:[]
         ~role:"tool"
         ~kind:"result"
         ~payload:(Inline "opaque-body")
-        ~searchable_text:(Inline "needle")
+        ~searchable_text:(Inline text)
         ()
       |> ok
       |> Api_codec.encode History_wire.input
@@ -178,7 +178,7 @@ module Harness = struct
       (mutate
          t
          "session.append"
-         "append"
+         ("append-" ^ key)
          [ "session_id", Json.string "chat"; "events", `Array [ event ] ]
        : Jsonaf.t)
   ;;
@@ -191,6 +191,10 @@ module Harness = struct
     Eio.Promise.await_exn t.finished
   ;;
 end
+
+(* Use an uncached document so each admitted search performs the observable
+   index read on which the deterministic scheduling fixtures synchronize. *)
+let streamed_text = String.make (32 * 1024) 'x' ^ "needle"
 
 let is_index path =
   String.is_substring path ~substring:"/.local/history-index/"
@@ -217,7 +221,7 @@ let%expect_test
     in
     Harness.run (decorated_env env fs) root (fun t ->
       Harness.create t root;
-      Harness.append t;
+      Harness.append ~text:streamed_text t;
       Atomic.set observe true;
       Gate.arm gate;
       let disconnected = Harness.search t in
@@ -282,7 +286,10 @@ let%expect_test
           if
             reference.sequence <> 1
             || (not (String.equal (Session_id.to_string reference.session) "chat"))
-            || not (String.equal (Json.field hit "snippet" |> Json.text) "needle")
+            || not
+                 (String.equal
+                    (Json.field hit "snippet" |> Json.text)
+                    (String.make 80 'x' ^ "needle"))
           then failwith "incorrect queued search hit"
         | _ -> failwith "missing hit");
       ignore (Harness.mutate t "workspace.close" "close" [] : Jsonaf.t);
@@ -329,7 +336,7 @@ let%expect_test
     in
     Harness.run (decorated_env env fs) root (fun t ->
       Harness.create t root;
-      Harness.append t;
+      Harness.append ~text:streamed_text t;
       Atomic.set observe true;
       Gate.arm gate;
       let first = Harness.search t in
@@ -377,7 +384,11 @@ let%expect_test "close and reopen invalidate a warmed ancestor capture before re
         Json.field (Json.field (Json.field current "result") "meta") "history_capture"
         |> fun capture -> Json.field capture "head"
       in
-      Harness.append t;
+      (* Advance beyond the in-memory recent-head window so warming and
+         reopening exercise the generation-scoped cold capture cache. *)
+      for batch = 1 to 9 do
+        Harness.append ~key:(Int.to_string batch) t
+      done;
       let params = Harness.scope @ [ "session_id", Json.string "chat"; "head", head ] in
       let warm = Harness.read t "session.get" params in
       let warm_again = Harness.read t "session.get" params in

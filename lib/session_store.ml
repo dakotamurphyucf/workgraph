@@ -843,7 +843,12 @@ let read_capture_blob capture ~fs ~root ref_ ~offset ~length =
      | None | Some _ -> Json.fail Not_found "blob is outside immutable history capture");
     let path = Eio.Path.(fs / root / "blobs" / ref_.digest) in
     let digest, size, bytes =
-      File_content.inspect_range path ~max_bytes:Resource.max_blob_bytes ~offset ~length
+      File_content.inspect_range
+        path
+        ~max_bytes:Resource.max_blob_bytes
+        ~expected_size:ref_.size_bytes
+        ~offset
+        ~length
       |> Disk.unwrap
     in
     if (not (String.equal digest ref_.digest)) || size <> ref_.size_bytes

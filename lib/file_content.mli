@@ -11,6 +11,7 @@ val inspect : _ Eio.Path.t -> max_bytes:int -> (string * int, Problem.t) Result.
 val inspect_range
   :  _ Eio.Path.t
   -> max_bytes:int
+  -> expected_size:int
   -> offset:int
   -> length:int
   -> (string * int * string, Problem.t) Result.t

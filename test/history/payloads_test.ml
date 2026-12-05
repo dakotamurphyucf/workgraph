@@ -221,3 +221,32 @@ let%expect_test "public search decoder rejects contradictory coverage and EOF cu
     Invalid_argument
     |}]
 ;;
+
+let%expect_test "warm index checks its parent and truncated payloads report corruption" =
+  History_test.with_store (fun _env fs root store ->
+    ignore (History_test.create store : Jsonaf.t);
+    ignore
+      (History_test.append
+         store
+         ~key:"integrity"
+         [ History_test.input ~text:"find" "id" "contents" ]
+       |> unwrap
+       : Jsonaf.t);
+    let capture = History_test.current store in
+    let index = History_index.create ~fs ~root in
+    History_index.rebuild index capture |> unwrap;
+    let dir = Eio.Path.(fs / root / ".local/history-index") in
+    Eio.Path.rename dir Eio.Path.(fs / root / ".local/old-index");
+    Eio.Path.symlink ~link_to:"old-index" dir;
+    History_test.show (History_index.rebuild index capture);
+    let event = Session_store.Capture.event capture (ref_ 1) |> unwrap in
+    let blob = Session_event.payload event in
+    Disk.replace Eio.Path.(fs / root / "blobs" / blob.digest) "cut";
+    History_test.show
+      (Session_store.read_capture_blob capture ~fs ~root blob ~offset:5 ~length:1));
+  [%expect
+    {|
+    Invalid_argument
+    Corrupt_store
+  |}]
+;;

@@ -62,11 +62,12 @@ let read_range path ~max_bytes ~offset ~length =
       Cstruct.to_string buffer, total))
 ;;
 
-let inspect_range path ~max_bytes ~offset ~length =
+let inspect_range path ~max_bytes ~expected_size ~offset ~length =
   Disk.protect (fun () ->
     if offset < 0 || length < 0 || length > buffer_bytes
     then Json.fail Invalid_argument "invalid verified read range";
     with_file path ~max_bytes (fun file total ->
+      if total <> expected_size then Json.fail Corrupt_store "verified blob size mismatch";
       if offset > total then Json.fail Invalid_argument "offset is beyond blob end";
       let length = Int.min length (total - offset) in
       let bytes = Bytes.create length in
