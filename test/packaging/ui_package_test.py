@@ -157,19 +157,16 @@ class UiPackages(unittest.TestCase):
         self.assertEqual(recorded["members"]["upstream/LICENSE"]["sha256"], verify.sha(b"license"))
 
     def test_complete_readiness_deadline_includes_partial_line_and_retains_exact_bytes(self):
-        source = "import os,time; os.write(1,b'{partial'); time.sleep(30)"
-        process = subprocess.Popen([sys.executable, "-c", source], stdout=subprocess.PIPE)
         observed = self.root / "readiness-partial.json"
-        started = time.monotonic()
-        try:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            # Leave the writer open so the partial line reaches the deadline before EOF.
+            writer.write(b"{partial")
+            started = time.monotonic()
             with self.assertRaisesRegex(TimeoutError, "complete readiness deadline"):
-                ui_smoke.read_ready(process.stdout, observed, timeout_seconds=0.15)
+                ui_smoke.read_ready(reader, observed, timeout_seconds=0.15)
             self.assertLess(time.monotonic() - started, 2)
             self.assertEqual(observed.read_bytes(), b"{partial")
-        finally:
-            process.kill()
-            process.wait(timeout=3)
-            process.stdout.close()
 
     def test_fragmented_readiness_and_early_eof_are_distinct(self):
         for source, expected, failure in [
