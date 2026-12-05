@@ -111,3 +111,36 @@ let%expect_test "cache limits, generation and workspace identity" =
     other workspace=false
     |}]
 ;;
+
+let%expect_test "recent versions are bounded and retained after a verified restart" =
+  History_test.with_store (fun _env fs root store ->
+    ignore (History_test.create store : Jsonaf.t);
+    let heads =
+      Array.init 12 ~f:(fun n ->
+        let key = "recent-" ^ Int.to_string n in
+        ignore
+          (History_test.append store ~key [ History_test.input key key ] |> Disk.unwrap
+           : Jsonaf.t);
+        Session_store.Capture.head (History_test.current store))
+    in
+    let check store =
+      let capture = History_test.current store in
+      List.iter [ 2; 3; 10; 11 ] ~f:(fun i ->
+        match Session_store.Capture.recent_capture capture heads.(i) with
+        | None -> printf "cold "
+        | Some known -> printf "%d " (History_test.count known));
+      let cold =
+        Session_store.resolve_capture capture ~fs ~root ~head:heads.(2) |> Disk.unwrap
+      in
+      printf "recovered=%d\n" (History_test.count cold)
+    in
+    check store;
+    check
+      (Session_store.open_existing ~fs ~root ~workspace:History_test.workspace
+       |> Disk.unwrap));
+  [%expect
+    {|
+    cold 4 11 12 recovered=3
+    cold 4 11 12 recovered=3
+  |}]
+;;

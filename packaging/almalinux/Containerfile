@@ -22,6 +22,7 @@ COPY --chmod=0755 packaging/almalinux/bootstrap.sh /usr/local/bin/workgraph-boot
 COPY --chmod=0755 packaging/almalinux/build.sh /usr/local/bin/workgraph-build
 COPY packaging/almalinux/workgraph.spec /opt/workgraph.spec
 COPY packaging/almalinux/workgraph-ui.spec /opt/workgraph-ui.spec
+COPY packaging/opamrc /opt/workgraph.opamrc
 COPY packaging/ui_inputs.py /opt/ui_inputs.py
 COPY packaging/clean-ocaml-env.sh /opt/clean-ocaml-env.sh
 COPY dune-project workgraph.opam workgraph-ui.opam /opt/workgraph-deps/

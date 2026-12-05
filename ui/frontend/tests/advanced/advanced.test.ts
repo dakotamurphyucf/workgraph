@@ -260,8 +260,8 @@ function current(s: ReturnType<typeof setup>, id: Identifier) {
   return draft;
 }
 describe("executable catalogue and dispositions", () => {
-  it("covers all269 methods and all44 helper/workflow/host dispositions without embedding method schemas", () => {
-    expect(cat.methods).toHaveLength(269);
+  it("covers all270 methods and all44 helper/workflow/host dispositions without embedding method schemas", () => {
+    expect(cat.methods).toHaveLength(270);
     expect(cat.helpers).toHaveLength(23);
     expect(cat.workflows).toHaveLength(9);
     expect(HOST_SURFACES).toHaveLength(12);

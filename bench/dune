@@ -11,3 +11,10 @@
  (libraries workgraph core eio_main mtime)
  (preprocess
   (pps ppx_jane)))
+
+(executable
+ (name recovery_fault_probe)
+ (modules recovery_fault_probe)
+ (libraries workgraph core eio_main)
+ (preprocess
+  (pps ppx_jane)))

@@ -29,7 +29,7 @@ jobs:
           git -C scratch/opam-repository remote add origin https://github.com/ocaml/opam-repository.git
           git -C scratch/opam-repository fetch --depth=1 origin e4cd7ede2d55a46570977c0ffaa7e96845190817
           git -C scratch/opam-repository checkout --detach FETCH_HEAD
-          opam init --bare --no-setup --yes workgraph-snapshot "$PWD/scratch/opam-repository"
+          opam init --config="$PWD/packaging/opamrc" --bare --no-setup --yes workgraph-snapshot "$PWD/scratch/opam-repository"
           opam switch create "$WORKGRAPH_OPAM_SWITCH" ocaml-base-compiler.5.3.0 --yes
           # Install Dune itself before a dependency-only request. Including it
           # as a root of --deps-only can exclude it and its dependents.
@@ -48,6 +48,8 @@ jobs:
           mkdir -p scratch/fault-qualification
           cc -shared -fPIC -O2 -Wall -Wextra -o scratch/fault-qualification/shim.so bench/fault_shim.c -ldl
           python3 bench/fault_matrix.py "$PWD/_build/default/bin/main.exe" "$PWD/scratch/fault-qualification/shim.so" "$PWD/scratch/fault-qualification/results" > scratch/fault-qualification/run.jsonl
+          ./dev build bench/recovery_fault_probe.exe
+          python3 bench/recovery_faults.py "$PWD/_build/default/bench/recovery_fault_probe.exe" "$PWD/scratch/fault-qualification/shim.so" "$PWD/scratch/fault-qualification/recovery-results" > scratch/fault-qualification/recovery.jsonl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         with:

@@ -66,7 +66,7 @@ test("real catalogue, exact read, staged draft remount, explicit prepare/execute
   await page.getByRole("button", { name: "Done", exact: true }).click();
   const root = page.locator("#root");
   await expect(
-    root.getByText("269 methods · 44 helper / host surfaces", { exact: true }),
+    root.getByText("270 methods · 44 helper / host surfaces", { exact: true }),
   ).toBeVisible();
   const runtime = await promisify(execFile)(
     daemon.binary,

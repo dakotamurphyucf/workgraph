@@ -23,6 +23,14 @@ let validate_socket_path path =
 
 exception Broken_pipe
 
+let socket_connected flow =
+  Option.value_map (Eio_unix.Resource.fd_opt flow) ~default:true ~f:(fun fd ->
+    Eio_unix.Fd.use_exn "verify Unix socket connection" fd (fun descriptor ->
+      match Unix.getpeername descriptor with
+      | _ -> true
+      | exception Unix.Unix_error (ENOTCONN, _, _) -> false))
+;;
+
 let with_fd file f =
   match Eio_unix.Resource.fd_opt file with
   | None -> Json.fail Storage_unavailable "native file descriptor required"
@@ -31,9 +39,12 @@ let with_fd file f =
       Eio_unix.run_in_systhread (fun () -> f descriptor))
 ;;
 
-let sync_directory path =
+let sync_open_path path =
   Eio.Path.with_open_in path (fun file -> with_fd file Core_unix.fsync)
 ;;
+
+let sync_directory path = sync_open_path path
+let sync_file path = sync_open_path path
 
 let lock_exclusive file =
   with_fd file (fun fd -> Core_unix.flock fd Core_unix.Flock_command.lock_exclusive)
@@ -44,6 +55,7 @@ let restrict_socket path =
 ;;
 
 let realpath path = Eio_unix.run_in_systhread (fun () -> Unix.realpath path)
+let effective_user_id () = Unix.geteuid ()
 
 let listen_unix_with_identity ~sw ~path ~backlog ~on_cleanup_error ~on_bound =
   (match validate_socket_path path with
@@ -111,15 +123,15 @@ module Socket_owner = struct
         Json.fail Conflict "socket owner guard was replaced")
   ;;
 
-  let recognized t identity =
-    let length = Eio.File.size t.guard in
+  let recognized ~canonical_path guard identity =
+    let length = Eio.File.size guard in
     if
       Optint.Int63.compare length Optint.Int63.zero <= 0
       || Optint.Int63.compare length (Optint.Int63.of_int 4096) > 0
     then false
     else (
       let bytes = Cstruct.create (Optint.Int63.to_int length) in
-      Eio.File.pread_exact t.guard ~file_offset:Optint.Int63.zero [ bytes ];
+      Eio.File.pread_exact guard ~file_offset:Optint.Int63.zero [ bytes ];
       match
         Json.decode (fun () ->
           let value =
@@ -132,7 +144,7 @@ module Socket_owner = struct
             ~allowed:
               [ "workgraph_socket_owner"; "path"; "device"; "inode"; "change_time" ];
           String.equal (Json.text (Json.field value "workgraph_socket_owner")) "1"
-          && String.equal (Json.text (Json.field value "path")) t.canonical_path
+          && String.equal (Json.text (Json.field value "path")) canonical_path
           && Int.equal (Json.integer (Json.field value "device")) identity.Unix.st_dev
           && Int.equal (Json.integer (Json.field value "inode")) identity.st_ino
           && String.equal
@@ -143,15 +155,37 @@ module Socket_owner = struct
       | Error _ -> false)
   ;;
 
-  let acquire ~sw ~fs ~path =
-    (match validate_socket_path path with
-     | Ok () -> ()
-     | Error error -> raise (Json.Decode_error error));
+  let locations path =
     let directory = realpath (Filename.dirname path) in
     let canonical_path = Filename.concat directory (Filename.basename path) in
     let guard_path =
       Filename.concat directory (".workgraph-socket-" ^ Json.hash canonical_path ^ ".lock")
     in
+    directory, canonical_path, guard_path
+  ;;
+
+  let recognizes ~fs ~path =
+    try
+      let _, canonical_path, guard_path = locations path in
+      let guard_location = Eio.Path.(fs / guard_path) in
+      match Eio.Path.kind ~follow:false guard_location with
+      | `Regular_file ->
+        let identity = Eio_unix.run_in_systhread (fun () -> Unix.lstat path) in
+        (match identity.st_kind with
+         | S_SOCK ->
+           Eio.Path.with_open_in guard_location (fun guard ->
+             recognized ~canonical_path guard identity)
+         | _ -> false)
+      | _ -> false
+    with
+    | Eio.Io _ | End_of_file | Unix.Unix_error _ -> false
+  ;;
+
+  let acquire ~sw ~fs ~path =
+    (match validate_socket_path path with
+     | Ok () -> ()
+     | Error error -> raise (Json.Decode_error error));
+    let directory, canonical_path, guard_path = locations path in
     let guard_location = Eio.Path.(fs / guard_path) in
     (match Eio.Path.kind ~follow:false guard_location with
      | `Not_found | `Regular_file -> ()
@@ -178,7 +212,7 @@ module Socket_owner = struct
     in
     Option.iter identity ~f:(fun identity ->
       match identity.Unix.st_kind with
-      | S_SOCK when recognized t identity ->
+      | S_SOCK when recognized ~canonical_path guard identity ->
         verify_guard t;
         Eio_unix.run_in_systhread (fun () ->
           let current = Unix.lstat path in

@@ -10,7 +10,7 @@ Tier: `advanced`. The result is `{data, meta}`; see [common envelopes and types]
 | --- | --- | --- |
 | `actor_id` | required | string; max UTF-8 bytes=96; Resolved local identity; aliases are not accepted. |
 | `digest` | required | string; max UTF-8 bytes=64; Exactly 64 lowercase hexadecimal SHA-256 characters. |
-| `size_bytes` | required | string; pattern=&quot;^(0&#124;[1-9][0-9]*)(?![\\s\\S])&quot;; maximum decimal=&quot;67108864&quot; |
+| `size_bytes` | required | string; pattern=&quot;^(0&#124;[1-9][0-9]*)(?![\\s\\S])&quot;; maximum decimal=&quot;536870912&quot; |
 | `upload_id` | required | string; max UTF-8 bytes=96; Resolved local identity; aliases are not accepted. |
 | `workspace_id` | required | string; max UTF-8 bytes=96; Resolved local identity; aliases are not accepted. |
 
@@ -87,7 +87,7 @@ For preconditions and a small example, run `workgraph help upload.begin`. Use `-
             "size_bytes": {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "67108864"
+              "x-maximumDecimal": "536870912"
             }
           },
           "required": [
@@ -100,7 +100,7 @@ For preconditions and a small example, run `workgraph help upload.begin`. Use `-
       "unevaluatedProperties": false
     }
   ],
-  "description": "Declare an immutable byte identity for live staging; at most 64MiB."
+  "description": "Declare the immutable byte identity of a file up to 512MiB for live staging."
 }
 ```
 
@@ -581,12 +581,12 @@ For preconditions and a small example, run `workgraph help upload.begin`. Use `-
             "received": {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "67108864"
+              "x-maximumDecimal": "536870912"
             },
             "size_bytes": {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "67108864"
+              "x-maximumDecimal": "536870912"
             },
             "upload_id": {
               "allOf": [

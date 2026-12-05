@@ -47,11 +47,14 @@ describe("resource immutable publication and separately captured metadata", () =
   });
   it("accepts unknown legacy size but rejects invalid version, digest, huge size and file metadata", () => {
     expect(decode(resourceVersionCodec, { ...version, size_bytes: null }).size_bytes).toBeNull();
+    expect(decode(resourceVersionCodec, { ...version, size_bytes: "536870912" }).size_bytes).toBe(
+      "536870912",
+    );
     for (const change of [
       { revision: "0" },
       { revision: "02" },
       { digest: "A".repeat(64) },
-      { size_bytes: "67108865" },
+      { size_bytes: "536870913" },
       { filename: "../source.ml" },
       { filename: "bad\nfile" },
       { mime_type: "text/plain; charset=utf-8" },

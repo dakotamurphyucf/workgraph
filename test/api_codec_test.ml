@@ -407,3 +407,33 @@ let%expect_test
     ^\$[A-Za-z0-9_-]{1,96}(?![\s\S])
     |}]
 ;;
+
+let%expect_test
+    "planning read byte counts match the encoded result across decimal boundaries"
+  =
+  List.iter [ 1; 6; 10; 60; 100; 900; 1000; 9900; 10000; 99900 ] ~f:(fun size ->
+    let data = Json.obj [ "body", Json.string (String.make size 'x' ^ "\"é\n") ] in
+    let result, bytes =
+      Api_response.sized_planning_read
+        ~workspace_revision:100
+        ~data
+        ~budget:(Json.obj [ "returned_bytes", Json.int 0; "details", `Array [] ])
+    in
+    assert (Int.equal bytes (Api_response.encoded_size Planning_read result));
+    assert (
+      Int.equal
+        bytes
+        (Json.integer (Json.field (Json.field result "budget") "returned_bytes"))));
+  [%expect {| |}]
+;;
+
+let%expect_test "planning size rejects repeated byte counters" =
+  let budget =
+    Json.obj
+      [ "returned_bytes", Json.int 0; "returned_bytes", Json.int 0; "details", `Array [] ]
+  in
+  report
+    (Json.decode (fun () ->
+       Api_response.sized_planning_read ~workspace_revision:1 ~data:`Null ~budget));
+  [%expect {| Invalid_argument |}]
+;;

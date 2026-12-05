@@ -23,7 +23,7 @@ SHA-256 digest, rather than just the latest metadata revision.
 ## Choose how to publish
 
 Use resource.put_text for at most 65536 UTF-8 bytes. Use raw upload staging or the
-resource upload CLI helper for larger text or arbitrary binary bytes, up to 64MiB.
+resource upload CLI helper for larger text or arbitrary binary bytes, up to 512MiB.
 Resources are immutable content versions plus editable metadata. Every metadata/content
 mutation uses the current resource metadata `expected_revision`; "0" creates a resource.
 Metadata edits, links and archive changes increment metadata revision without creating
@@ -105,7 +105,7 @@ supported. The CLI downloader does this verification.
 
 resource.read_text accepts the same workspace/resource/version selectors as read_chunk,
 plus byte offset (default 0) and length (default 65536, 1..262144). The whole resource
-may be up to 64MiB. Its response includes plain UTF-8 text, resource_id, immutable
+may be up to 512MiB. Its response includes plain UTF-8 text, resource_id, immutable
 version/digest, whole size_bytes, offset, chunk_digest, next_offset and eof. Pin the
 first version and digest for every continuation even if newer content is published.
 Verify each chunk_digest against the UTF-8 bytes and the assembled whole SHA-256.
@@ -218,8 +218,8 @@ receipt lookup precedes staging lookup. If no receipt exists, re-stage the origi
 bytes (the same raw upload ID can begin again) and send that same finish. Restart
 discards abandoned .part files under the writer lock. abort frees staging admission but
 cannot undo publication or delete installed orphan blobs. Never infer publication from a
-staging acknowledgement. Per workspace: eight staged uploads/256MiB reserved declared
-bytes, 10000 resources, and 512MiB of distinct blobs referenced by retained content
+staging acknowledgement. Per workspace: eight staged uploads/512MiB reserved declared
+bytes, 10000 resources, and 1GiB of distinct blobs referenced by retained content
 versions. Retained orphan bytes do not count toward that referenced-byte ceiling; it is
 not a total disk quota.
 
@@ -269,7 +269,7 @@ Read a method schema for exact required fields and result types.
   (--save-request ABS_NEW_FILE, configured request-directory journaling, or --mutation-id ID)
 ```
 
-Use an explicit resource ID. Source must be an absolute regular file, at most 64MiB. The
+Use an explicit resource ID. Source must be an absolute regular file, at most 512MiB. The
 save-request parent must exist and the file must be fresh. Filename defaults to source
 basename; MIME defaults to application/octet-stream. General --timeout SECONDS applies
 to each wire operation separately; JSON is default output, --output text is supported.

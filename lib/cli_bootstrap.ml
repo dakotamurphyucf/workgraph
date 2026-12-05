@@ -371,12 +371,7 @@ let start_daemon ?before_probe ~env ~executable ~socket ~registry ~log ~timeout_
        | _ ->
          Json.fail Invalid_argument "daemon log requires a regular file or fresh path");
       let client =
-        Client.create
-          ~net:(Eio.Stdenv.net env)
-          ~clock:(Eio.Stdenv.mono_clock env)
-          ~socket
-          ~timeout_seconds
-        |> Disk.unwrap
+        Client.connect ~env (Unix_socket socket) ~timeout_seconds |> Disk.unwrap
       in
       let list_request =
         Protocol.Request.create
@@ -480,10 +475,9 @@ let run ?daemon_executable t ~env ~on_saved_request =
         directory
     in
     let client =
-      Client.create
-        ~net:(Eio.Stdenv.net env)
-        ~clock:(Eio.Stdenv.mono_clock env)
-        ~socket:(Cli_context.socket t.context)
+      Client.connect
+        ~env
+        (Cli_context.endpoint t.context)
         ~timeout_seconds:t.timeout_seconds
       |> Disk.unwrap
     in

@@ -69,6 +69,13 @@ let write_new path content =
   Platform.sync_directory (parent path)
 ;;
 
+let sync_existing path =
+  (match Eio.Path.kind ~follow:false path with
+   | `Regular_file -> ()
+   | _ -> Json.fail Corrupt_store "expected regular file to synchronize");
+  Platform.sync_file path
+;;
+
 let sequence = Atomic.make 0
 
 let replace path content =

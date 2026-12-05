@@ -80,6 +80,7 @@ Regenerate with `python3 tools/generate_api_reference.py --binary /absolute/work
 | [coordinator.overview](coordinator.overview.md) | advanced | read | Read bounded whole coordination rows from one planning, history and heartbeat capture. |
 | [daemon.export_all](daemon.export_all.md) | advanced | mutation | Start a captured export of all registered workspaces, reporting any explicitly omitted members. |
 | [daemon.health](daemon.health.md) | core | read | Read local daemon health, registry fences and registered workspace availability. |
+| [daemon.load](daemon.load.md) | advanced | read | Observe accepted connections, parked waits, queue age and active dispatch. |
 | [daemon.restore_all](daemon.restore_all.md) | advanced | mutation | Verify and restore every member of a complete export container into fresh mapped roots. |
 | [daemon.shutdown](daemon.shutdown.md) | advanced | write | Drain admitted operations and gracefully stop the local daemon. |
 | [decision.get](decision.get.md) | advanced | read | Read a retained decision&#x27;s current or exact version and rationale. |

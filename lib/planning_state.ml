@@ -276,6 +276,7 @@ type t =
   ; activity : Jsonaf.t list
   ; activity_by_target :
       (Entity_ref.t, Jsonaf.t list, Entity_ref.comparator_witness) Map.t
+  ; activity_index : Planning_lineage.Index.t
   ; retained_bytes : int
   }
 
@@ -358,6 +359,7 @@ let empty ~workspace ~name =
       ; resources = Id.Resource.Map.empty
       ; activity = []
       ; activity_by_target = Map.empty (module Entity_ref)
+      ; activity_index = Planning_lineage.Index.empty
       ; retained_bytes = 0
       }
 ;;
@@ -611,14 +613,18 @@ module Acquisition = struct
   end
 
   let allocated_tickets t =
-    let claimed =
-      Map.fold t.tickets ~init:Id.Ticket.Set.empty ~f:(fun ~key ~data ids ->
-        if Option.is_some data.Ticket.claim then Set.add ids key else ids)
-    in
-    List.fold (Agent_run.attempts t.agent_runs) ~init:claimed ~f:(fun ids attempt ->
-      if Attempt.State.terminal attempt.Attempt.state
-      then ids
-      else Set.add ids attempt.ticket)
+    (* Only pool usage depends on the union of claims and active attempts. *)
+    if not (Agent_run.has_pools t.agent_runs)
+    then Id.Ticket.Set.empty
+    else (
+      let claimed =
+        Map.fold t.tickets ~init:Id.Ticket.Set.empty ~f:(fun ~key ~data ids ->
+          if Option.is_some data.Ticket.claim then Set.add ids key else ids)
+      in
+      Map.fold
+        (Agent_run.active_attempts_by_ticket t.agent_runs)
+        ~init:claimed
+        ~f:(fun ~key ~data:_ ids -> Set.add ids key))
   ;;
 
   let increment count = if count = Int.max_value then count else count + 1
@@ -680,9 +686,22 @@ module Acquisition = struct
     @ List.map (pool_reasons ~allocated_tickets ~ticket candidate) ~f:allocation
   ;;
 
-  let assess t ~ticket ~actor ~run ~intent =
+  type capture =
+    { allocated_tickets : Id.Ticket.Set.t
+    ; attempt_limits : Allocation.Budget_limit.t list
+    }
+
+  let capture t ~run =
+    { allocated_tickets = allocated_tickets t
+    ; attempt_limits =
+        Option.value_map run ~default:[] ~f:(fun run ->
+          Agent_run_policy.allocation_limits t.policies run ~runs:t.agent_runs)
+    }
+  ;;
+
+  let assess_in_capture t capture ~ticket ~actor ~run ~intent =
     let open Allocation_admission_reason in
-    let allocated_tickets = allocated_tickets t in
+    let { allocated_tickets; attempt_limits } = capture in
     let candidate = candidate t ~ticket ~allocated_tickets in
     let actor_policy = actor_policy t ticket in
     let constrained =
@@ -722,20 +741,23 @@ module Acquisition = struct
       if not (Intent.equal intent Attempt)
       then []
       else
-        Option.value_map run ~default:[] ~f:(fun run ->
-          Agent_run_policy.allocation_limits t.policies run ~runs:t.agent_runs
-          |> List.map ~f:(fun exhausted ->
-            Budget_exhausted
-              { budget =
-                  (match exhausted.Allocation.Budget_limit.kind with
-                   | Attempts -> Total_attempts
-                   | Active_attempts -> Active_attempts)
-              ; used = exhausted.used
-              ; limit = exhausted.limit
-              ; attempted = increment exhausted.used
-              }))
+        List.map attempt_limits ~f:(fun exhausted ->
+          Budget_exhausted
+            { budget =
+                (match exhausted.Allocation.Budget_limit.kind with
+                 | Attempts -> Total_attempts
+                 | Active_attempts -> Active_attempts)
+            ; used = exhausted.used
+            ; limit = exhausted.limit
+            ; attempted = increment exhausted.used
+            })
     in
     run_reasons @ pool_reasons @ budget_reasons
+  ;;
+
+  let assess t ~ticket ~actor ~run ~intent =
+    let capture = capture t ~run:(if Intent.equal intent Attempt then run else None) in
+    assess_in_capture t capture ~ticket ~actor ~run ~intent
   ;;
 
   let ensure t ~ticket ~actor ~run ~intent =
@@ -854,16 +876,17 @@ let ready ?run ?now_unix_ms t ticket =
   List.is_empty (eligibility_reasons ?run ?now_unix_ms t ticket)
 ;;
 
-let sort_ready tickets =
-  List.sort tickets ~compare:(fun a b ->
-    let rank priority = if priority = 0 then 5 else priority in
-    match Int.compare (rank a.Ticket.priority) (rank b.Ticket.priority) with
-    | 0 ->
-      (match Int.compare a.created_order b.created_order with
-       | 0 -> Id.Ticket.compare a.id b.id
-       | order -> order)
-    | order -> order)
+let compare_ready a b =
+  let rank priority = if priority = 0 then 5 else priority in
+  match Int.compare (rank a.Ticket.priority) (rank b.Ticket.priority) with
+  | 0 ->
+    (match Int.compare a.created_order b.created_order with
+     | 0 -> Id.Ticket.compare a.id b.id
+     | order -> order)
+  | order -> order
 ;;
+
+let sort_ready tickets = List.sort tickets ~compare:compare_ready
 
 let unfinished_children t (ticket : Ticket.t) =
   Map.data t.tickets
@@ -973,19 +996,29 @@ module Allocation_capture = struct
     |> sort_ready
   ;;
 
-  let selected t = List.hd (eligible_tickets t)
-
   let registered state run =
     match Agent_run.get_run state.agent_runs run with
     | Some record -> record
     | None -> Json.fail Not_found "run is not registered"
   ;;
 
-  let assess_entry state ~registered ~leaf_only ~now_unix_ms ticket =
+  let scope state ~run ~project =
+    let registered = registered state run in
+    Option.iter project ~f:(fun id -> ignore (find_project state id : Project.t));
+    registered, Acquisition.capture state ~run:(Some run)
+  ;;
+
+  let in_project (ticket : Ticket.t) project =
+    Option.for_all project ~f:(fun id ->
+      Option.exists ticket.project ~f:(Id.Project.equal id))
+  ;;
+
+  let assess_entry state ~allocation ~registered ~leaf_only ~now_unix_ms ticket =
     let allocation_reasons =
       List.concat_map [ Acquisition.Intent.Claim; Attempt ] ~f:(fun intent ->
-        Acquisition.assess
+        Acquisition.assess_in_capture
           state
+          allocation
           ~ticket
           ~actor:registered.Agent_run.Record.actor
           ~run:(Some registered.id)
@@ -1005,9 +1038,11 @@ module Allocation_capture = struct
 
   let assess_ticket state ~run ~now_unix_ms ticket =
     Json.decode (fun () ->
+      let registered = registered state run in
       assess_entry
         state
-        ~registered:(registered state run)
+        ~allocation:(Acquisition.capture state ~run:(Some run))
+        ~registered
         ~leaf_only:false
         ~now_unix_ms
         ticket)
@@ -1015,20 +1050,29 @@ module Allocation_capture = struct
 
   let create state ~run ~project ~leaf_only ~now_unix_ms =
     Json.decode (fun () ->
-      let registered = registered state run in
-      Option.iter project ~f:(fun id -> ignore (find_project state id : Project.t));
+      let registered, allocation = scope state ~run ~project in
       let entries =
         Map.data state.tickets
-        |> List.filter ~f:(fun ticket ->
-          Option.for_all project ~f:(fun id ->
-            Option.exists ticket.Ticket.project ~f:(Id.Project.equal id)))
-        |> List.map ~f:(assess_entry state ~registered ~leaf_only ~now_unix_ms)
+        |> List.filter ~f:(fun ticket -> in_project ticket project)
+        |> List.map
+             ~f:(assess_entry state ~allocation ~registered ~leaf_only ~now_unix_ms)
       in
-      { revision = state.revision
-      ; entries
-      ; limits =
-          Agent_run_policy.allocation_limits state.policies run ~runs:state.agent_runs
-      })
+      { revision = state.revision; entries; limits = allocation.attempt_limits })
+  ;;
+
+  let select state ~run ~project ~leaf_only ~now_unix_ms =
+    Json.decode (fun () ->
+      let registered, allocation = scope state ~run ~project in
+      Map.fold state.tickets ~init:None ~f:(fun ~key:_ ~data:(ticket : Ticket.t) best ->
+        (* A non-Todo ticket always has a graph exclusion. *)
+        if
+          Domain_command.Status.equal ticket.status Todo
+          && in_project ticket project
+          && Option.for_all best ~f:(fun current -> compare_ready ticket current < 0)
+          && Entry.eligible
+               (assess_entry state ~allocation ~registered ~leaf_only ~now_unix_ms ticket)
+        then Some ticket
+        else best))
   ;;
 
   let explanation t =
@@ -1472,7 +1516,65 @@ let validate_initial_instance t (instance : Workflow_template.Instance.t) =
       "instance local review policy differs from plan")
 ;;
 
-let validate ?previous t =
+let ticket_changes_for_validation ~previous t =
+  let done_ (ticket : Ticket.t) = Domain_command.Status.equal ticket.status Done in
+  let waiver_targets_equal (left : Waiver.t) (right : Waiver.t) =
+    Id.Ticket.equal left.prerequisite right.prerequisite
+  in
+  (* Unchanged tickets can refer back to a changed one. Reuse their checks only
+     when their references, visibility guarantees and graph edges still hold.
+     An isolated addition cannot be referenced by an already valid predecessor. *)
+  if
+    t.revision < previous.revision
+    || (not
+          (phys_equal t.settings previous.settings
+           && phys_equal t.workflow previous.workflow
+           && phys_equal t.projects previous.projects
+           && phys_equal t.milestones previous.milestones
+           && phys_equal t.hierarchy_policies previous.hierarchy_policies))
+    || not
+         (Sequence.for_all
+            (Map.symmetric_diff
+               previous.ticket_keys
+               t.ticket_keys
+               ~data_equal:Id.Ticket.equal)
+            ~f:(function
+            | _, `Right _ -> true
+            | _, (`Left _ | `Unequal _) -> false))
+  then None
+  else (
+    let changes =
+      Map.symmetric_diff previous.tickets t.tickets ~data_equal:phys_equal
+      |> Sequence.to_list
+    in
+    if
+      List.for_all changes ~f:(function
+        | _, `Left _ -> false
+        | id, `Right ticket ->
+          Id.Ticket.equal id ticket.id
+          && Option.is_none ticket.parent
+          && List.is_empty ticket.prerequisites
+          && List.is_empty ticket.waivers
+          && List.is_empty ticket.related
+        | _, `Unequal (before, after) ->
+          Id.Ticket.equal before.id after.id
+          && Option.equal Id.Project.equal before.project after.project
+          && Option.equal Id.Milestone.equal before.milestone after.milestone
+          && Option.equal Id.Ticket.equal before.parent after.parent
+          && List.equal Id.Ticket.equal before.prerequisites after.prerequisites
+          && List.equal waiver_targets_equal before.waivers after.waivers
+          && List.equal Id.Ticket.equal before.related after.related
+          && Bool.equal before.archived after.archived
+          && ((not (done_ before)) || done_ after))
+    then
+      Some
+        (List.filter_map changes ~f:(function
+           | _, `Left _ -> None
+           | _, (`Right ticket | `Unequal (_, ticket)) -> Some ticket))
+    else None)
+;;
+
+let validate_projection ?previous ~ticket_changes t =
   let capacity limit ~used ~attempted =
     if attempted > Admission.Limit.maximum limit
     then
@@ -1544,9 +1646,16 @@ let validate ?previous t =
    with
    | Ok () -> ()
    | Error error -> raise (Json.Decode_error error));
+  let validate_run_references =
+    match previous, ticket_changes with
+    | Some previous, Some _
+      when phys_equal previous.resources t.resources
+           && phys_equal previous.handoffs t.handoffs ->
+      Agent_run.validate_reference_successor t.agent_runs ~previous:previous.agent_runs
+    | _ -> Agent_run.validate_references t.agent_runs
+  in
   (match
-     Agent_run.validate_references
-       t.agent_runs
+     validate_run_references
        ~ticket_exists:(Map.mem t.tickets)
        ~session_exists:(fun _ -> true)
        ~resource_version_exists:(resource_version_exists t)
@@ -1619,23 +1728,59 @@ let validate ?previous t =
    with
    | Ok () -> ()
    | Error error -> raise (Json.Decode_error error));
-  Map.iter t.tickets ~f:(fun ticket ->
-    List.iter (Agent_run.attempts_for_ticket t.agent_runs ticket.Ticket.id) ~f:(fun a ->
-      if not (Attempt.State.terminal a.state)
-      then (
-        let owner =
-          match Agent_run.get_run t.agent_runs a.run with
-          | Some r -> r
-          | None -> Json.fail Not_found "attempt run not found"
-        in
-        require
-          (not (Agent_run.Status.terminal owner.status))
-          Conflict
-          "terminal run retains an active attempt";
-        check_claim ticket ~actor:owner.actor ~run:(Some a.run) ~token:a.token)));
+  let validate_active_attempts ~key ~data =
+    let ticket = find_ticket t key in
+    List.iter data ~f:(fun a ->
+      let owner =
+        match Agent_run.get_run t.agent_runs a.Attempt.run with
+        | Some r -> r
+        | None -> Json.fail Not_found "attempt run not found"
+      in
+      require
+        (not (Agent_run.Status.terminal owner.status))
+        Conflict
+        "terminal run retains an active attempt";
+      check_claim ticket ~actor:owner.actor ~run:(Some a.run) ~token:a.token)
+  in
+  let active = Agent_run.active_attempts_by_ticket t.agent_runs in
+  (match previous, ticket_changes with
+   | Some before, Some changed when phys_equal before.agent_runs t.agent_runs ->
+     List.iter changed ~f:(fun (ticket : Ticket.t) ->
+       Option.iter (Map.find active ticket.id) ~f:(fun data ->
+         validate_active_attempts ~key:ticket.id ~data))
+   | Some before, Some changed
+     when Agent_run.preserves_active_owner_runs t.agent_runs ~previous:before.agent_runs
+     ->
+     (* Every unchanged attempt still has the same live owner. Only the ticket
+        or the nonterminal attempt list can invalidate its previous check. *)
+     let changed_owners =
+       List.fold changed ~init:Id.Ticket.Set.empty ~f:(fun keys (ticket : Ticket.t) ->
+         if Map.mem active ticket.id then Set.add keys ticket.id else keys)
+     in
+     let changed_owners =
+       Map.fold_symmetric_diff
+         (Agent_run.active_attempts_by_ticket before.agent_runs)
+         active
+         ~data_equal:phys_equal
+         ~init:changed_owners
+         ~f:(fun keys -> function
+         | _, `Left _ -> keys
+         | key, (`Right _ | `Unequal _) -> Set.add keys key)
+     in
+     Set.iter changed_owners ~f:(fun key ->
+       validate_active_attempts ~key ~data:(Map.find_exn active key))
+   | _ -> Map.iteri active ~f:validate_active_attempts);
   valid_title t.name;
   Option.iter t.settings.name ~f:valid_title;
-  List.iter (Discussion.targets t.discussion) ~f:(validate_target t);
+  (* A validated ticket delta preserves ticket IDs and both project and
+     milestone maps. With unchanged resources all old entity targets still exist. *)
+  (match previous, ticket_changes with
+   | Some before, Some _ when phys_equal t.resources before.resources ->
+     Discussion.iter_added_targets
+       t.discussion
+       ~previous:before.discussion
+       ~f:(validate_target t)
+   | _ -> List.iter (Discussion.targets t.discussion) ~f:(validate_target t));
   bounded t.settings.description 65_536;
   bounded t.settings.instructions 65_536;
   bounded t.settings.summary 65_536;
@@ -1700,7 +1845,7 @@ let validate ?previous t =
       Invalid_argument
       "reason cannot be empty"
   in
-  Map.iter t.tickets ~f:(fun ticket ->
+  let validate_ticket ticket =
     Option.iter ticket.Ticket.hold ~f:(fun hold ->
       valid_reason hold.Hold.reason;
       bounded hold.timestamp 128);
@@ -1850,11 +1995,16 @@ let validate ?previous t =
       require
         (Int.equal claim.token (Allocation_lease.epoch claim.lease))
         Corrupt_store
-        "claim lease epoch differs from fencing token"));
-  (* Preserve the direct-edge cycle paths above before checking the additional
-     edges introduced by inheritance. Both checks validate the final state. *)
-  Hierarchy_graph.validate (hierarchy_graph t) ~tickets:(Map.keys t.tickets)
-  |> unwrap_domain;
+        "claim lease epoch differs from fencing token")
+  in
+  (match ticket_changes with
+   | Some tickets -> List.iter tickets ~f:validate_ticket
+   | None ->
+     Map.iter t.tickets ~f:validate_ticket;
+     (* Preserve the direct-edge cycle paths above before checking the additional
+        edges introduced by inheritance. Both checks validate the final state. *)
+     Hierarchy_graph.validate (hierarchy_graph t) ~tickets:(Map.keys t.tickets)
+     |> unwrap_domain);
   Map.iter t.handoffs ~f:(fun handoff ->
     require
       (List.length handoff.Handoff.resources <= 100)
@@ -1872,6 +2022,15 @@ let validate ?previous t =
     Referenced_resource_bytes
     ~used:(previous_used (fun state -> resource_admission_bytes state.resources))
     ~attempted:(resource_admission_bytes t.resources)
+;;
+
+let validate ?previous t = validate_projection ?previous ~ticket_changes:None t
+
+let validate_successor ~previous t =
+  validate_projection
+    ~previous
+    ~ticket_changes:(ticket_changes_for_validation ~previous t)
+    t
 ;;
 
 let validate_new_claim_run t (claim : Claim.t) =

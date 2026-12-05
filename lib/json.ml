@@ -68,14 +68,7 @@ let fields value ~allowed =
 ;;
 
 let utf8 text =
-  if
-    not
-      (Uutf.String.fold_utf_8
-         (fun valid _ -> function
-            | `Uchar _ -> valid
-            | `Malformed _ -> false)
-         true
-         text)
+  if not (String.Utf8.is_valid text)
   then fail Invalid_argument "JSON requires valid UTF-8"
 ;;
 
@@ -89,18 +82,23 @@ let parse_independent raw =
     raw
 ;;
 
+let canonical_fields fields =
+  List.iter fields ~f:(fun (key, _) -> utf8 key);
+  let fields = List.sort fields ~compare:(fun (a, _) (b, _) -> String.compare a b) in
+  let rec check = function
+    | (a, _) :: ((b, _) :: _ as rest) ->
+      if String.equal a b then fail Invalid_argument ("duplicate JSON key: " ^ a);
+      check rest
+    | [] | [ _ ] -> ()
+  in
+  check fields;
+  fields
+;;
+
 let rec normalize = function
   | `Object fields ->
-    List.iter fields ~f:(fun (key, _) -> utf8 key);
-    let fields = List.sort fields ~compare:(fun (a, _) (b, _) -> String.compare a b) in
-    let rec check = function
-      | (a, _) :: ((b, _) :: _ as rest) ->
-        if String.equal a b then fail Invalid_argument ("duplicate JSON key: " ^ a);
-        check rest
-      | [] | [ _ ] -> ()
-    in
-    check fields;
-    `Object (List.map fields ~f:(fun (key, value) -> key, normalize value))
+    `Object
+      (List.map (canonical_fields fields) ~f:(fun (key, value) -> key, normalize value))
   | `Array xs -> `Array (List.map xs ~f:normalize)
   | `String text as value ->
     utf8 text;
@@ -117,6 +115,43 @@ let rec normalize = function
 ;;
 
 let canonical value = Jsonaf.to_string (normalize value)
+
+module Shared_nodes = Stdlib.Hashtbl.Make (struct
+    type t = Jsonaf.t
+
+    let equal = phys_equal
+    let hash = Stdlib.Hashtbl.hash
+  end)
+
+let canonical_encoder () =
+  let encoded = Shared_nodes.create 64 in
+  let quoted = String.Table.create () in
+  let quote text =
+    Hashtbl.find_or_add quoted text ~default:(fun () -> canonical (string text))
+  in
+  let rec encode value =
+    match Shared_nodes.find_opt encoded value with
+    | Some bytes -> bytes
+    | None ->
+      let bytes =
+        match value with
+        | `Object fields ->
+          let fields =
+            List.map (canonical_fields fields) ~f:(fun (key, child) ->
+              String.concat [ quote key; ":"; encode child ])
+          in
+          String.concat [ "{"; String.concat ~sep:"," fields; "}" ]
+        | `Array items ->
+          String.concat [ "["; String.concat ~sep:"," (List.map items ~f:encode); "]" ]
+        | `String text -> quote text
+        | `Number _ | `Null | `True | `False -> canonical value
+      in
+      Shared_nodes.add encoded value bytes;
+      bytes
+  in
+  encode
+;;
+
 let pretty value = Jsonaf.to_string_hum (normalize value)
 
 let parse_with_limit ~max_bytes raw =

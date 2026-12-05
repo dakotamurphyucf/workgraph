@@ -358,19 +358,21 @@ let event =
         ++ Fields.required "run_id" (Api_codec.nullable run_id)
         ++ Fields.required "event" committed_input))
     ~decode:(fun ((((ref_, identity_hash), actor), run), input) ->
-      if not (String.equal identity_hash (Session_event.Input.identity_hash input))
-      then Error (Problem.create Invalid_argument "event identity mismatch")
-      else if
+      if
         List.exists (Session_event.Input.contents input) ~f:(function
           | Session_event.Content.Inline _ -> true
           | Blob _ -> false)
       then
         Error (Problem.create Invalid_argument "committed event requires blob references")
-      else
-        Ok
-          (Session_event.commit input ~ref_ ~actor ~run ~install:(function
-             | Session_event.Content.Blob ref_ -> ref_
-             | Inline _ -> assert false)))
+      else (
+        let event =
+          Session_event.commit input ~ref_ ~actor ~run ~install:(function
+            | Session_event.Content.Blob ref_ -> ref_
+            | Inline _ -> assert false)
+        in
+        if String.equal identity_hash (Session_event.identity_hash event)
+        then Ok event
+        else Error (Problem.create Invalid_argument "event identity mismatch")))
     ~encode:(fun event ->
       ( ( ( (Session_event.ref_ event, Session_event.identity_hash event)
           , Session_event.actor event )

@@ -1,6 +1,22 @@
 type t
 
-(** One connection per request with a finite monotonic timeout. No implicit retry
+type endpoint =
+  | Unix_socket of string
+  | Ssh of Ssh_endpoint.t
+
+(** Select the local Unix socket or a restricted OpenSSH channel. The same
+    monotonic deadline covers connection establishment, authority verification
+    and a single exchange. An SSH failure before verification is definite.
+    Overload on a recognized Unix socket may trigger short connection backoff
+    before transmitting. Failures after transmission may be uncertain for
+    writes. *)
+val connect
+  :  env:Eio_unix.Stdenv.base
+  -> endpoint
+  -> timeout_seconds:float
+  -> (t, Problem.t) result
+
+(** One exchange per request with a finite monotonic timeout. No request retry
     or mutation-ID generation. Transport/protocol failures after a write attempt
     report Outcome_unknown for write methods. Socket paths are validated against
     the current native byte bound before connecting. Failure to connect supplies a

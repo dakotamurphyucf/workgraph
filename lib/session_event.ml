@@ -116,14 +116,16 @@ module Input = struct
     =
     Json.decode (fun () ->
       List.iter [ client_id; role; kind; phase ] ~f:(fun text ->
-        ignore (Json.canonical (Json.string text) : string);
+        if not (String.Utf8.is_valid text)
+        then Json.fail Invalid_argument "JSON requires valid UTF-8";
         if String.is_empty text || String.length text > 256
         then
           Json.fail
             Invalid_argument
             "event identifiers/role/kind/phase require 1..256 UTF-8 bytes");
       Option.iter correlation ~f:(fun text ->
-        ignore (Json.canonical (Json.string text) : string);
+        if not (String.Utf8.is_valid text)
+        then Json.fail Invalid_argument "JSON requires valid UTF-8";
         if String.length text > 256
         then Json.fail Invalid_argument "correlation exceeds 256 bytes");
       if String.length (Json.canonical provenance) > 4096
@@ -141,7 +143,9 @@ module Input = struct
       Option.iter searchable_text ~f:(fun content ->
         check_inline content;
         match content with
-        | Content.Inline text -> ignore (Json.canonical (Json.string text) : string)
+        | Content.Inline text ->
+          if not (String.Utf8.is_valid text)
+          then Json.fail Invalid_argument "JSON requires valid UTF-8"
         | Content.Blob _ -> ());
       { client_id
       ; role
@@ -168,7 +172,7 @@ module Input = struct
   let resource_versions t = t.resource_versions
   let contents t = t.payload :: Option.to_list t.searchable_text
 
-  let to_json t =
+  let encode t ~content =
     Json.obj
       [ "client_id", Json.string t.client_id
       ; "role", Json.string t.role
@@ -176,13 +180,14 @@ module Input = struct
       ; "phase", Json.string t.phase
       ; "correlation", Option.value_map t.correlation ~default:`Null ~f:Json.string
       ; "provenance", t.provenance
-      ; "payload", Content.to_json t.payload
-      ; ( "searchable_text"
-        , Option.value_map t.searchable_text ~default:`Null ~f:Content.to_json )
+      ; "payload", content t.payload
+      ; "searchable_text", Option.value_map t.searchable_text ~default:`Null ~f:content
       ; "resource_versions", `Array (List.map t.resource_versions ~f:Resource_ref.to_json)
       ; "attachments", `Array (List.map t.attachments ~f:Blob_ref.to_json)
       ]
   ;;
+
+  let to_json t = encode t ~content:Content.to_json
 
   let of_json json =
     Json.decode (fun () ->
@@ -238,23 +243,7 @@ module Input = struct
            (Blob_ref.create ~digest:(Json.hash bytes) ~size_bytes:(String.length bytes)))
   ;;
 
-  let identity_hash t =
-    let json = to_json t in
-    match json with
-    | `Object fields ->
-      let fields =
-        List.Assoc.add fields "payload" (content_identity t.payload) ~equal:String.equal
-      in
-      let fields =
-        List.Assoc.add
-          fields
-          "searchable_text"
-          (Option.value_map t.searchable_text ~default:`Null ~f:content_identity)
-          ~equal:String.equal
-      in
-      Json.hash (Json.canonical (Json.obj fields))
-    | _ -> assert false
-  ;;
+  let identity_hash t = encode t ~content:content_identity |> Json.canonical |> Json.hash
 end
 
 type t =

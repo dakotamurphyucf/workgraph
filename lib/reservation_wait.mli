@@ -105,3 +105,12 @@ val run
   -> max_exchange_seconds:float
   -> on_saved:(string -> unit)
   -> (Outcome.t, Problem.t) Result.t
+
+val run_on
+  :  t
+  -> env:Eio_unix.Stdenv.base
+  -> Client.endpoint
+  -> request_directory:string
+  -> max_exchange_seconds:float
+  -> on_saved:(string -> unit)
+  -> (Outcome.t, Problem.t) Result.t

@@ -45,6 +45,76 @@ let start id ticket =
     }
 ;;
 
+let%expect_test "attempt indexes agree with the ordered inventory through replay" =
+  let tickets = List.map [ "first"; "second"; "third"; "unused" ] ~f:ticket_id in
+  let check t =
+    let grouped =
+      List.filter_map tickets ~f:(fun ticket ->
+        let history =
+          List.filter (Agent_run.attempts t) ~f:(fun attempt ->
+            Id.Ticket.equal ticket attempt.Attempt.ticket)
+        in
+        assert (List.equal Attempt.equal history (Agent_run.attempts_for_ticket t ticket));
+        match List.filter history ~f:(fun a -> not (Attempt.State.terminal a.state)) with
+        | [] -> None
+        | active -> Some (ticket, active))
+    in
+    let equal (left_ticket, left_attempts) (right_ticket, right_attempts) =
+      Id.Ticket.equal left_ticket right_ticket
+      && List.equal Attempt.equal left_attempts right_attempts
+    in
+    assert (
+      List.equal equal grouped (Map.to_alist (Agent_run.active_attempts_by_ticket t)))
+  in
+  let replayed = ref Agent_run.empty in
+  let apply t command =
+    let prepared = ok (prepare t command) in
+    let candidate = Agent_run.candidate prepared in
+    replayed
+    := List.fold (Agent_run.changes prepared) ~init:!replayed ~f:(fun state event ->
+         let decoded =
+           Agent_run.Change.jsonaf_of_t event |> Agent_run.Change.t_of_jsonaf
+         in
+         ok (Agent_run.apply state decoded));
+    check candidate;
+    check !replayed;
+    candidate
+  in
+  let t = apply Agent_run.empty (register "worker") in
+  let t = apply t (start "z-active" "first") in
+  let t = apply t (start "b-terminal" "second") in
+  let t = apply t (start "a-terminal" "third") in
+  report (prepare t (start "rejected" "second"));
+  let before_finish = t in
+  let finish t id =
+    apply
+      t
+      (Attempt_finish
+         { id = attempt_id id; expected_revision = 1; state = Failed; evidence = "retry" })
+  in
+  let t = finish (finish t "b-terminal") "a-terminal" in
+  let t = apply t (start "a-active" "second") in
+  check before_finish;
+  let grouped = Agent_run.active_attempts_by_ticket t |> Map.to_alist in
+  let order =
+    List.map grouped ~f:(fun (ticket, attempts) ->
+      ( Id.Ticket.to_string ticket
+      , List.map attempts ~f:(fun a -> Attempt.Id.to_string a.Attempt.id) ))
+  in
+  print_s [%sexp (order : (string * string list) list)];
+  let latest =
+    Agent_run.latest_attempt_for_ticket t ~ticket:(ticket_id "second") ~token:1
+    |> Option.value_exn
+  in
+  print_s [%sexp (Attempt.Id.to_string latest.id : string)];
+  [%expect
+    {|
+    Already_claimed
+    ((first (z-active)) (second (a-active)))
+    a-active
+    |}]
+;;
+
 let%expect_test "resolved replay and strict command/event codecs" =
   let command = register "worker" in
   let method_, params = Agent_run.encode command in
@@ -841,5 +911,122 @@ let%expect_test "run record JSON decoding validates domain invariants" =
     Invalid_argument
     Invalid_argument
     Invalid_argument
+    |}]
+;;
+
+let%expect_test "retained session index and successor validation follow replay" =
+  let session value = ok (Session_id.of_string value) in
+  let first = session "run-session" in
+  let second = session "attempt-session" in
+  let before = apply Agent_run.empty (register "worker") in
+  let replayed = ref before in
+  let step state command =
+    let prepared = ok (prepare state command) in
+    replayed
+    := List.fold (Agent_run.changes prepared) ~init:!replayed ~f:(fun state event ->
+         let event = Agent_run.Change.jsonaf_of_t event |> Agent_run.Change.t_of_jsonaf in
+         ok (Agent_run.apply state event));
+    let candidate = Agent_run.candidate prepared in
+    assert (
+      List.equal
+        Session_id.equal
+        (Agent_run.session_references candidate)
+        (Agent_run.session_references !replayed));
+    candidate
+  in
+  let linked =
+    step
+      before
+      (Link_session { id = run_id "worker"; expected_revision = 1; session = first })
+  in
+  let running =
+    step
+      linked
+      (Attempt_start
+         { id = attempt_id "first"
+         ; run = run_id "worker"
+         ; ticket = ticket_id "first"
+         ; token = 1
+         ; sessions = [ first; second ]
+         })
+  in
+  let finished =
+    step
+      running
+      (Attempt_finish
+         { id = attempt_id "first"
+         ; expected_revision = 1
+         ; state = Failed
+         ; evidence = "finished"
+         })
+  in
+  assert (List.is_empty (Agent_run.session_references before));
+  assert (List.equal Session_id.equal [ first ] (Agent_run.session_references linked));
+  assert (
+    List.equal Session_id.equal [ second; first ] (Agent_run.session_references finished));
+  let validate ?previous t ~ticket_exists ~session_exists =
+    let validate =
+      match previous with
+      | None -> Agent_run.validate_references t
+      | Some previous -> Agent_run.validate_reference_successor t ~previous
+    in
+    validate
+      ~ticket_exists
+      ~session_exists
+      ~resource_version_exists:(fun _ ~revision:_ -> false)
+      ~handoff_exists:(fun _ ~revision:_ -> false)
+  in
+  let compare_errors ~previous current ~ticket_exists ~session_exists =
+    ok (validate previous ~ticket_exists ~session_exists);
+    let error result =
+      match result with
+      | Error problem -> problem.Problem.message
+      | Ok () -> failwith "Expected a missing reference"
+    in
+    let full = error (validate current ~ticket_exists ~session_exists) in
+    let delta = error (validate ~previous current ~ticket_exists ~session_exists) in
+    assert (String.equal full delta);
+    print_endline full
+  in
+  compare_errors
+    ~previous:linked
+    running
+    ~ticket_exists:(Fn.const false)
+    ~session_exists:(Fn.const true);
+  compare_errors
+    ~previous:linked
+    running
+    ~ticket_exists:(Fn.const true)
+    ~session_exists:(Session_id.equal first);
+  List.iter
+    [ Attempt.Checkpoint.Resource
+        { id = ok (Id.Resource.of_string "result"); revision = 1 }
+    ; Handoff { ticket = ticket_id "first"; revision = 1 }
+    ]
+    ~f:(fun checkpoint ->
+      let current =
+        apply
+          running
+          (Attempt_checkpoint
+             { id = attempt_id "first"; expected_revision = 1; checkpoint })
+      in
+      compare_errors
+        ~previous:running
+        current
+        ~ticket_exists:(Fn.const true)
+        ~session_exists:(Fn.const true));
+  report
+    (validate
+       ~previous:running
+       finished
+       ~ticket_exists:(Fn.const true)
+       ~session_exists:(Fn.const true));
+  [%expect
+    {|
+    Attempt ticket does not exist
+    Attempt session does not exist
+    Checkpoint resource version does not exist
+    Checkpoint handoff does not exist
+    ok
     |}]
 ;;

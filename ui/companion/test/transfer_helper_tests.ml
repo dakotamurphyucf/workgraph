@@ -121,7 +121,7 @@ let%expect_test "capacity includes prepared sources and abandonment releases byt
           helper
           ~id:(stage_id id)
           ~digest:(String.make 64 'a')
-          ~size_bytes:Resource.max_blob_bytes
+          ~size_bytes:(64 * 1024 * 1024)
       in
       ignore (reserve "a" |> Disk.unwrap : Transfer_helper.Stage.t);
       ignore (reserve "b" |> Disk.unwrap : Transfer_helper.Stage.t);
@@ -166,7 +166,7 @@ let%expect_test "full-input dedup, native saved identity and qualification rejec
           restored
           ~id:(stage_id name)
           ~digest:(String.make 64 'a')
-          ~size_bytes:Resource.max_blob_bytes
+          ~size_bytes:(64 * 1024 * 1024)
       in
       ignore (reserve "large-a" |> Disk.unwrap : Transfer_helper.Stage.t);
       (* One incoming source remains below the two-stage count, but the retained

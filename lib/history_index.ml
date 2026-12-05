@@ -1,12 +1,28 @@
 open Core
 
+let max_cached_document_bytes = 32 * 1024
+let max_cached_documents = 16_384
+let max_cached_text_bytes = 16 * 1024 * 1024
+
 type t =
   { fs : Eio.Fs.dir_ty Eio.Path.t
   ; root : string
   ; mutable indexed : String.Set.t
+  ; mutable finished_head : string option option
+  ; texts : string String.Table.t
+  ; mutable text_bytes : int
   }
 
-let create ~fs ~root = { fs; root; indexed = String.Set.empty }
+let create ~fs ~root =
+  { fs
+  ; root
+  ; indexed = String.Set.empty
+  ; finished_head = None
+  ; texts = String.Table.create ()
+  ; text_bytes = 0
+  }
+;;
+
 let path t relative = Eio.Path.(t.fs / t.root / relative)
 let name event = Session_event.identity_hash event ^ ".text"
 let index_path t event = path t (".local/history-index/" ^ name event)
@@ -16,43 +32,68 @@ let all_events capture =
     Session_store.Capture.events capture ~session:(Session.id metadata))
 ;;
 
+let finished t capture =
+  Option.value_map t.finished_head ~default:false ~f:(fun head ->
+    Option.equal String.equal head (Session_store.Capture.head capture))
+;;
+
+let validate_document t event (reference : Session_event.Blob_ref.t) =
+  let source = path t ("blobs/" ^ reference.digest) in
+  let matches (digest, size) =
+    String.equal digest reference.digest && size = reference.size_bytes
+  in
+  let small =
+    reference.size_bytes <= max_cached_document_bytes
+    && (not (Hashtbl.mem t.texts reference.digest))
+    && Hashtbl.length t.texts < max_cached_documents
+    && t.text_bytes + reference.size_bytes <= max_cached_text_bytes
+  in
+  let bytes =
+    if small
+    then (
+      let bytes = Disk.read_with_limit source ~max_bytes:max_cached_document_bytes in
+      if not (matches (Json.hash bytes, String.length bytes))
+      then Json.fail Corrupt_store "history index source corrupt";
+      if not (String.Utf8.is_valid bytes)
+      then Json.fail Invalid_argument "searchable text must be complete UTF-8";
+      Some bytes)
+    else (
+      if not (matches (Blob.inspect source |> Disk.unwrap))
+      then Json.fail Corrupt_store "history index source corrupt";
+      History_text.validate source |> Disk.unwrap;
+      None)
+  in
+  let destination = index_path t event in
+  let copy () =
+    if not (matches (Blob.copy source ~dst:destination |> Disk.unwrap))
+    then Json.fail Corrupt_store "history index source changed during copy"
+  in
+  (match Eio.Path.kind ~follow:false destination with
+   | `Regular_file ->
+     if not (matches (Blob.inspect destination |> Disk.unwrap))
+     then (
+       Eio.Path.unlink destination;
+       copy ())
+   | `Not_found -> copy ()
+   | _ -> Json.fail Corrupt_store "history index path unsafe");
+  Option.iter bytes ~f:(fun bytes ->
+    Hashtbl.set t.texts ~key:reference.digest ~data:bytes;
+    t.text_bytes <- t.text_bytes + String.length bytes)
+;;
+
 let rebuild t capture =
   Disk.protect (fun () ->
     Disk.ensure_directory (path t ".local");
     Disk.ensure_directory (path t ".local/history-index");
-    List.iter (all_events capture) ~f:(fun event ->
-      if Set.mem t.indexed (Session_event.identity_hash event)
-      then ()
-      else (
-        match Session_event.searchable_text event with
-        | None -> t.indexed <- Set.add t.indexed (Session_event.identity_hash event)
-        | Some ref_ ->
-          let source = path t ("blobs/" ^ ref_.digest) in
-          let digest, size = Blob.inspect source |> Disk.unwrap in
-          if (not (String.equal digest ref_.digest)) || size <> ref_.size_bytes
-          then Json.fail Corrupt_store "history index source corrupt";
-          History_text.validate source |> Disk.unwrap;
-          let destination = index_path t event in
-          (match Eio.Path.kind ~follow:false destination with
-           | `Regular_file ->
-             let digest, size =
-               File_content.inspect destination ~max_bytes:(64 * 1024 * 1024)
-               |> Disk.unwrap
-             in
-             if (not (String.equal digest ref_.digest)) || size <> ref_.size_bytes
-             then (
-               Eio.Path.unlink destination;
-               ignore
-                 (File_content.copy source ~dst:destination ~max_bytes:(64 * 1024 * 1024)
-                  |> Disk.unwrap
-                  : string * int))
-           | `Not_found ->
-             ignore
-               (File_content.copy source ~dst:destination ~max_bytes:(64 * 1024 * 1024)
-                |> Disk.unwrap
-                : string * int)
-           | _ -> Json.fail Corrupt_store "history index path unsafe");
-          t.indexed <- Set.add t.indexed (Session_event.identity_hash event))))
+    if not (finished t capture)
+    then (
+      List.iter (all_events capture) ~f:(fun event ->
+        let identity = Session_event.identity_hash event in
+        if not (Set.mem t.indexed identity)
+        then (
+          Option.iter (Session_event.searchable_text event) ~f:(validate_document t event);
+          t.indexed <- Set.add t.indexed identity));
+      t.finished_head <- Some (Session_store.Capture.head capture)))
 ;;
 
 let snippet bytes offset =
@@ -77,12 +118,11 @@ let snippet bytes offset =
   String.prefix selected complete_bytes
 ;;
 
-let find t event ~text =
-  let needle = String.lowercase text in
+let find_on_disk t event ~size ~pattern ~text =
   let overlap = String.length text + 512 in
   let found = ref None in
   Eio.Path.with_open_in (index_path t event) (fun file ->
-    let buffer = Cstruct.create (256 * 1024) in
+    let buffer = Cstruct.create (Int.clamp_exn size ~min:1 ~max:(256 * 1024)) in
     let rec scan tail offset =
       let count =
         try Eio.Flow.single_read file buffer with
@@ -91,7 +131,7 @@ let find t event ~text =
       if count > 0
       then (
         let bytes = tail ^ Cstruct.to_string (Cstruct.sub buffer 0 count) in
-        match String.substr_index (String.lowercase bytes) ~pattern:needle with
+        match String.Search_pattern.index pattern ~in_:bytes with
         | Some local ->
           found := Some (offset - String.length tail + local, snippet bytes local)
         | None ->
@@ -101,6 +141,14 @@ let find t event ~text =
     in
     scan "" 0);
   !found
+;;
+
+let find t event (reference : Session_event.Blob_ref.t) ~pattern ~text =
+  match Hashtbl.find t.texts reference.digest with
+  | Some bytes ->
+    Option.map (String.Search_pattern.index pattern ~in_:bytes) ~f:(fun local ->
+      local, snippet bytes local)
+  | None -> find_on_disk t event ~size:reference.size_bytes ~pattern ~text
 ;;
 
 let search t capture ~text ?session ?kinds ?after ~limit ~max_bytes () =
@@ -114,29 +162,34 @@ let search t capture ~text ?session ?kinds ?after ~limit ~max_bytes () =
       || max_bytes < 4096
       || max_bytes > 1024 * 1024
     then Json.fail Invalid_argument "invalid history search text/limit/budget";
+    let pattern = String.Search_pattern.create ~case_sensitive:false text in
     Option.iter session ~f:(fun id ->
-      if
-        not
-          (List.exists (Session_store.Capture.sessions capture) ~f:(fun metadata ->
-             Session_id.equal (Session.id metadata) id))
+      if not (Session_store.Capture.has_session capture id)
       then Json.fail Not_found "session not found");
     Option.iter after ~f:(fun ref_ ->
       ignore (Session_store.Capture.event capture ref_ |> Disk.unwrap : Session_event.t));
-    let events = all_events capture in
+    let events =
+      match session with
+      | None -> all_events capture
+      | Some session -> Session_store.Capture.events capture ~session
+    in
     let filtered =
-      List.filter events ~f:(fun event ->
-        Option.value_map session ~default:true ~f:(fun id ->
-          Session_id.equal id (Session_event.ref_ event).session)
-        && Option.value_map kinds ~default:true ~f:(fun kinds ->
-          List.mem kinds (Session_event.kind event) ~equal:String.equal))
+      match kinds with
+      | None -> events
+      | Some kinds ->
+        List.filter events ~f:(fun event ->
+          List.mem kinds (Session_event.kind event) ~equal:String.equal)
     in
     let unsearchable =
       List.count filtered ~f:(fun event ->
         Option.is_none (Session_event.searchable_text event))
     in
     let missing =
-      List.count filtered ~f:(fun event ->
-        not (Set.mem t.indexed (Session_event.identity_hash event)))
+      if finished t capture
+      then 0
+      else
+        List.count filtered ~f:(fun event ->
+          not (Set.mem t.indexed (Session_event.identity_hash event)))
     in
     let coverage =
       List.map (Session_store.Capture.sessions capture) ~f:(fun metadata ->
@@ -151,7 +204,10 @@ let search t capture ~text ?session ?kinds ?after ~limit ~max_bytes () =
           ; ( "committed_through"
             , Json.int (Session_store.Capture.upper_bound capture ~session:id) )
           ; ( "indexed_through"
-            , Json.int (contiguous 0 (Session_store.Capture.events capture ~session:id)) )
+            , Json.int
+                (if finished t capture
+                 then Session_store.Capture.upper_bound capture ~session:id
+                 else contiguous 0 (Session_store.Capture.events capture ~session:id)) )
           ])
     in
     let candidates =
@@ -159,9 +215,10 @@ let search t capture ~text ?session ?kinds ?after ~limit ~max_bytes () =
         Option.value_map after ~default:true ~f:(fun ref_ ->
           Session.Event_ref.compare (Session_event.ref_ event) ref_ > 0))
     in
+    let captured = Session_store.Capture.to_json capture in
     let render items next has_more omitted =
       Json.obj
-        [ "capture", Session_store.Capture.to_json capture
+        [ "capture", captured
         ; "items", `Array items
         ; ( "next"
           , if missing > 0 || not has_more
@@ -176,7 +233,8 @@ let search t capture ~text ?session ?kinds ?after ~limit ~max_bytes () =
         ; "omitted_for_budget", Json.int omitted
         ]
     in
-    let rec scan acc count last = function
+    let empty_size = Api_response.encoded_size History (render [] None true 0) in
+    let rec scan acc count item_bytes last = function
       | [] -> render (List.rev acc) last false 0
       | event :: rest ->
         if count >= limit
@@ -184,13 +242,13 @@ let search t capture ~text ?session ?kinds ?after ~limit ~max_bytes () =
         else (
           let ref_ = Session_event.ref_ event in
           if not (Set.mem t.indexed (Session_event.identity_hash event))
-          then scan acc count (Some ref_) rest
+          then scan acc count item_bytes (Some ref_) rest
           else (
             match Session_event.searchable_text event with
-            | None -> scan acc count (Some ref_) rest
-            | Some _ ->
-              (match find t event ~text with
-               | None -> scan acc count (Some ref_) rest
+            | None -> scan acc count item_bytes (Some ref_) rest
+            | Some reference ->
+              (match find t event reference ~pattern ~text with
+               | None -> scan acc count item_bytes (Some ref_) rest
                | Some (byte_offset, snippet) ->
                  let item =
                    Json.obj
@@ -202,18 +260,25 @@ let search t capture ~text ?session ?kinds ?after ~limit ~max_bytes () =
                      ; "snippet", Json.string snippet
                      ]
                  in
-                 if
-                   Api_response.encoded_size
-                     History
-                     (render (List.rev (item :: acc)) (Some ref_) true 0)
-                   > max_bytes
+                 let total =
+                   item_bytes
+                   + String.length (Json.canonical item)
+                   + Bool.to_int (count > 0)
+                 in
+                 let cursor_bytes =
+                   if missing > 0
+                   then 0
+                   else
+                     String.length (Json.canonical (Session.Event_ref.to_json ref_)) - 4
+                 in
+                 if empty_size + total + cursor_bytes > max_bytes
                  then
                    if count = 0
                    then Json.fail Blocked "history search metadata exceeds budget"
                    else render (List.rev acc) last true 1
-                 else scan (item :: acc) (count + 1) (Some ref_) rest)))
+                 else scan (item :: acc) (count + 1) total (Some ref_) rest)))
     in
-    let result = scan [] 0 after candidates in
+    let result = scan [] 0 0 after candidates in
     if Api_response.encoded_size History result > max_bytes
     then Json.fail Blocked "history coverage exceeds search budget";
     result)

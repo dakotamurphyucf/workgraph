@@ -10,6 +10,7 @@ let usage =
   workgraph schema [METHOD]
   workgraph fields METHOD
   workgraph serve ABS_REGISTRY ABS_SOCKET
+  workgraph remote-stdio ABS_SSH_PROFILE
   workgraph migrate --from 0.6.2 --source ABS_OLD_ROOT --destination ABS_NEW_ROOT
   workgraph migrate cleanup --stage ABS_STAGE --owner-token TOKEN
   workgraph call ABS_SOCKET METHOD PARAMS_JSON
@@ -34,14 +35,16 @@ let usage =
     [--start-daemon true --registry ABS_REGISTRY --daemon-log ABS_LOG]
 
 Agent-local defaults:
-  --context ABS_FILE            Load explicit socket/workspace/actor/run defaults
+  --context ABS_FILE            Load explicit endpoint/workspace/actor/run defaults
   --socket ABS_SOCKET           Override context or positional socket
+  --ssh SSH_ALIAS/AUTHORITY     Use an authenticated OpenSSH endpoint
+  --ssh-config ABS_FILE         Use an explicit local OpenSSH config with --ssh
   --self                        Select context actor recipient or current run explicitly
   --request-directory ABS_DIR   Journal durable writes before transmission
 
 Request options:
   --output json|text            JSON output (default) or human-readable result
-  --timeout SECONDS             Finite request timeout (default 30)
+  --timeout SECONDS             Finite exchange timeout (default 300)
   --params-file FILE|-          Read a JSON object (one bounded stdin source)
   --json-field FIELD JSON       Typed parameter
   --field-file FIELD FILE|-     Read exact UTF-8 bytes (including newlines)
@@ -106,7 +109,7 @@ let parse_options ?(on_fields = fun _ -> ()) ~fs ~stdin arguments =
     ; named_fields = []
     ; self = false
     ; text = false
-    ; timeout_seconds = 30.
+    ; timeout_seconds = 300.
     ; save_request = None
     ; request_directory = None
     ; materialized = false
@@ -437,7 +440,7 @@ let run ~env arguments =
      | Json | Text -> output_mode := if options.text then Text else Json);
     options
   in
-  let execute ?reservation_wait ?(continuations = true) socket options request =
+  let execute ?reservation_wait ?(continuations = true) endpoint options request =
     response_id := Json.field (Protocol.Request.to_json request) "id";
     let method_ = Protocol.Request.method_ request in
     if
@@ -482,12 +485,7 @@ let run ~env arguments =
       else None
     in
     let client =
-      Client.create
-        ~net:(Eio.Stdenv.net env)
-        ~clock:(Eio.Stdenv.mono_clock env)
-        ~socket
-        ~timeout_seconds:options.timeout_seconds
-      |> Disk.unwrap
+      Client.connect ~env endpoint ~timeout_seconds:options.timeout_seconds |> Disk.unwrap
     in
     let request =
       Cli_mutation_identity.ensure
@@ -576,13 +574,10 @@ let run ~env arguments =
       match upload with
       | None when Option.is_some reservation_wait ->
         let outcome =
-          Reservation_wait.run
+          Reservation_wait.run_on
             (Option.value_exn reservation_wait)
-            ~fs
-            ~net:(Eio.Stdenv.net env)
-            ~clock:(Eio.Stdenv.mono_clock env)
-            ~random:(Eio.Stdenv.secure_random env)
-            ~socket
+            ~env
+            endpoint
             ~request_directory:(Option.value_exn options.request_directory)
             ~max_exchange_seconds:options.timeout_seconds
             ~on_saved:(fun path -> diagnostic ("saved_request: " ^ path))
@@ -692,7 +687,7 @@ let run ~env arguments =
     | Failure _ -> 1
   in
   let context = ref None in
-  let request ?reservation_wait ?(continuations = true) socket method_ options =
+  let request ?reservation_wait ?(continuations = true) endpoint method_ options =
     let method_ = Cli_reference.canonical_method_name method_ in
     if
       String.equal method_ "resource.download"
@@ -773,11 +768,7 @@ let run ~env arguments =
           Template_publication.of_params (Json.obj options.fields) |> Disk.unwrap
         in
         let client =
-          Client.create
-            ~net:(Eio.Stdenv.net env)
-            ~clock:(Eio.Stdenv.mono_clock env)
-            ~socket
-            ~timeout_seconds:options.timeout_seconds
+          Client.connect ~env endpoint ~timeout_seconds:options.timeout_seconds
           |> Disk.unwrap
         in
         let prepared =
@@ -796,23 +787,34 @@ let run ~env arguments =
     let value =
       Protocol.Request.create ~id:"cli" ~method_ ~params:parameters |> Disk.unwrap
     in
-    execute ?reservation_wait ~continuations socket options value
+    execute ?reservation_wait ~continuations endpoint options value
   in
   let result =
     Disk.protect (fun () ->
-      let rec select context_file socket reversed = function
-        | "--" :: rest -> context_file, socket, List.rev reversed @ ("--" :: rest)
+      let rec select context_file endpoint ssh_config reversed = function
+        | "--" :: rest ->
+          context_file, endpoint, ssh_config, List.rev reversed @ ("--" :: rest)
         | "--context" :: path :: rest ->
           if Option.is_some context_file
           then Json.fail Invalid_argument "duplicate context";
           Disk.absolute path;
-          select (Some path) socket reversed rest
+          select (Some path) endpoint ssh_config reversed rest
         | "--socket" :: path :: rest ->
-          if Option.is_some socket then Json.fail Invalid_argument "duplicate socket";
+          if Option.is_some endpoint
+          then Json.fail Invalid_argument "supply only one of --socket and --ssh";
           Disk.absolute path;
-          select context_file (Some path) reversed rest
+          select context_file (Some (`Socket path)) ssh_config reversed rest
+        | "--ssh" :: value :: rest ->
+          if Option.is_some endpoint
+          then Json.fail Invalid_argument "supply only one of --socket and --ssh";
+          select context_file (Some (`Ssh value)) ssh_config reversed rest
+        | "--ssh-config" :: path :: rest ->
+          if Option.is_some ssh_config
+          then Json.fail Invalid_argument "duplicate SSH config";
+          Disk.absolute path;
+          select context_file endpoint (Some path) reversed rest
         | (("--json-field" | "--field-file") as flag) :: key :: value :: rest ->
-          select context_file socket (value :: key :: flag :: reversed) rest
+          select context_file endpoint ssh_config (value :: key :: flag :: reversed) rest
         | (( "--json"
            | "--help"
            | "--version"
@@ -821,13 +823,25 @@ let run ~env arguments =
            | "--stderr"
            | "--paginate"
            | "--catalog" ) as flag)
-          :: rest -> select context_file socket (flag :: reversed) rest
+          :: rest -> select context_file endpoint ssh_config (flag :: reversed) rest
         | flag :: value :: rest when String.is_prefix flag ~prefix:"--" ->
-          select context_file socket (value :: flag :: reversed) rest
-        | value :: rest -> select context_file socket (value :: reversed) rest
-        | [] -> context_file, socket, List.rev reversed
+          select context_file endpoint ssh_config (value :: flag :: reversed) rest
+        | value :: rest ->
+          select context_file endpoint ssh_config (value :: reversed) rest
+        | [] -> context_file, endpoint, ssh_config, List.rev reversed
       in
-      let context_file, socket_override, arguments = select None None [] arguments in
+      let context_file, endpoint_override, ssh_config, arguments =
+        select None None None [] arguments
+      in
+      let endpoint_override : Client.endpoint option =
+        match endpoint_override, ssh_config with
+        | Some (`Socket path), None -> Some (Unix_socket path)
+        | Some (`Ssh value), config ->
+          Some (Ssh (Ssh_endpoint.of_string ?config value |> Disk.unwrap))
+        | None, None -> None
+        | (None | Some (`Socket _)), Some _ ->
+          Json.fail Invalid_argument "--ssh-config requires --ssh"
+      in
       let arguments = normalize_help arguments in
       output_mode := Output_mode.of_arguments arguments;
       download_command := Output_mode.is_download arguments;
@@ -867,24 +881,31 @@ let run ~env arguments =
                | _ -> false
              then None
              else Some (Cli_context.load ~fs path |> Disk.unwrap));
-      let default_socket =
-        match socket_override with
-        | Some socket -> Some socket
-        | None -> Option.map !context ~f:Cli_context.socket
+      let default_endpoint =
+        match endpoint_override with
+        | Some _ as endpoint -> endpoint
+        | None -> Option.map !context ~f:Cli_context.endpoint
       in
-      let with_socket rest =
+      let positional_socket path =
+        match endpoint_override with
+        | Some (Ssh _) ->
+          Json.fail Invalid_argument "positional Unix socket cannot be used with --ssh"
+        | Some (Unix_socket _ as endpoint) -> endpoint
+        | None -> Unix_socket path
+      in
+      let with_endpoint rest =
         match rest with
         | socket :: rest when Filename.is_absolute socket ->
-          Option.value socket_override ~default:socket, rest
+          positional_socket socket, rest
         | rest ->
-          (match default_socket with
-           | Some socket -> socket, rest
+          (match default_endpoint with
+           | Some endpoint -> endpoint, rest
            | None ->
-             Json.fail Invalid_argument "supply an absolute socket or --context/--socket")
+             Json.fail Invalid_argument "supply an absolute socket, --context or --ssh")
       in
       match arguments with
       | "request.wait" :: rest | "request" :: "wait" :: rest ->
-        let socket, rest = with_socket rest in
+        let endpoint, rest = with_endpoint rest in
         let options = parse_options ~fs ~stdin:(Eio.Stdenv.stdin env) rest in
         if
           options.self
@@ -922,11 +943,10 @@ let run ~env arguments =
           |> Disk.unwrap
         in
         let result =
-          Request_wait.run
+          Request_wait.run_on
             plan
-            ~net:(Eio.Stdenv.net env)
-            ~clock:(Eio.Stdenv.mono_clock env)
-            ~socket
+            ~env
+            endpoint
             ~max_exchange_seconds:options.timeout_seconds
           |> Disk.unwrap
         in
@@ -950,7 +970,7 @@ let run ~env arguments =
             true
           | _ -> false
         in
-        let socket, rest = with_socket rest in
+        let endpoint, rest = with_endpoint rest in
         let rec extract bounds reversed = function
           | [] -> bounds, List.rev reversed
           | (("--wait-ms" | "--max-attempts" | "--wait-slice-ms") as key) :: value :: rest
@@ -984,7 +1004,7 @@ let run ~env arguments =
         in
         request
           ~reservation_wait:limits
-          socket
+          endpoint
           (if paths then "reservation.paths.acquire" else "reservation.acquire")
           (parse_options ~fs ~stdin:(Eio.Stdenv.stdin env) rest)
       | "migrate" :: rest ->
@@ -1134,7 +1154,7 @@ let run ~env arguments =
         output (Json.canonical summary);
         code
       | "evidence-publish" :: rest ->
-        let socket, rest = with_socket rest in
+        let endpoint, rest = with_endpoint rest in
         let options = parse_options ~fs ~stdin:(Eio.Stdenv.stdin env) rest in
         if options.self
         then Json.fail Invalid_argument "--self is unsupported for evidence-publish";
@@ -1201,11 +1221,7 @@ let run ~env arguments =
           |> Disk.unwrap;
           diagnostic ("saved_request: " ^ destination));
         let client =
-          Client.create
-            ~net:(Eio.Stdenv.net env)
-            ~clock:(Eio.Stdenv.mono_clock env)
-            ~socket
-            ~timeout_seconds:options.timeout_seconds
+          Client.connect ~env endpoint ~timeout_seconds:options.timeout_seconds
           |> Disk.unwrap
         in
         let result =
@@ -1364,8 +1380,12 @@ let run ~env arguments =
           | None -> Json.fail Invalid_argument "init requires --context"
         in
         let socket =
-          match default_socket with
-          | Some socket -> socket
+          match default_endpoint with
+          | Some (Unix_socket socket) -> socket
+          | Some (Ssh _) ->
+            Json.fail
+              Invalid_argument
+              "init uses a local Unix socket; use a remote context file"
           | None -> Json.fail Invalid_argument "init requires --socket"
         in
         let plan =
@@ -1388,8 +1408,14 @@ let run ~env arguments =
       | [ "serve"; registry; socket ] ->
         Service.run ~env ~registry ~socket;
         0
+      | [ "remote-stdio"; profile ] ->
+        (match Remote_bridge.run ~env ~profile with
+         | Ok () -> 0
+         | Error problem ->
+           diagnostic (Json.canonical (Problem.to_json problem));
+           1)
       | "call" :: rest ->
-        let socket, rest = with_socket rest in
+        let endpoint, rest = with_endpoint rest in
         (match rest with
          | method_ :: params :: rest ->
            let fields =
@@ -1401,7 +1427,7 @@ let run ~env arguments =
            if not (List.is_empty options.fields)
            then
              Json.fail Invalid_argument "call fields must be supplied in its JSON object";
-           request ~continuations:false socket method_ { options with fields }
+           request ~continuations:false endpoint method_ { options with fields }
          | _ -> Json.fail Invalid_argument "call requires method and JSON parameters")
       | "retry" :: rest
       | "resource" :: "upload-abort" :: rest
@@ -1411,15 +1437,16 @@ let run ~env arguments =
           | "resource" :: "upload-abort" :: _ | "resource.upload-abort" :: _ -> true
           | _ -> false
         in
-        let socket, rest =
+        let endpoint, rest =
           match rest with
           | socket :: file :: rest
             when Filename.is_absolute socket && not (String.is_prefix file ~prefix:"--")
-            -> Option.value socket_override ~default:socket, file :: rest
+            -> positional_socket socket, file :: rest
           | rest ->
-            (match default_socket with
-             | Some socket -> socket, rest
-             | None -> Json.fail Invalid_argument "retry requires a socket")
+            (match default_endpoint with
+             | Some endpoint -> endpoint, rest
+             | None ->
+               Json.fail Invalid_argument "retry requires a socket, --context or --ssh")
         in
         let file, rest =
           match rest with
@@ -1474,11 +1501,7 @@ let run ~env arguments =
               | Some _ | None -> ()));
           let plan = Transfer.Upload_plan.prepare ~fs ~params |> Disk.unwrap in
           let client =
-            Client.create
-              ~net:(Eio.Stdenv.net env)
-              ~clock:(Eio.Stdenv.mono_clock env)
-              ~socket
-              ~timeout_seconds:options.timeout_seconds
+            Client.connect ~env endpoint ~timeout_seconds:options.timeout_seconds
             |> Disk.unwrap
           in
           let result = Transfer.abort_upload plan ~client |> Disk.unwrap in
@@ -1487,12 +1510,12 @@ let run ~env arguments =
              then render_text result
              else Json.canonical (Protocol.response_json request (Success result)));
           0)
-        else execute ~continuations:false socket options request
+        else execute ~continuations:false endpoint options request
       | "request" :: rest ->
         let explicit_socket =
           Option.value_map (List.hd rest) ~default:false ~f:Filename.is_absolute
         in
-        let socket, rest =
+        let endpoint, rest =
           match rest with
           | [] ->
             Json.fail
@@ -1505,29 +1528,29 @@ let run ~env arguments =
               | Ok method_ -> method_
               | Error _ -> Cli_reference.resolve_method rest |> Disk.unwrap
             in
-            let socket, tail =
-              match tail, default_socket with
-              | socket :: _, _ when Filename.is_absolute socket -> with_socket tail
-              | _, Some _ -> with_socket tail
+            let endpoint, tail =
+              match tail, default_endpoint with
+              | socket :: _, _ when Filename.is_absolute socket -> with_endpoint tail
+              | _, Some _ -> with_endpoint tail
               | _, None ->
                 Json.fail
                   Invalid_argument
-                  "supply --context ABS_FILE or --socket ABS_SOCKET for request actions; \
-                   generic transport is request ABS_SOCKET METHOD"
+                  "supply --context ABS_FILE, --socket ABS_SOCKET or --ssh \
+                   SSH_ALIAS/AUTHORITY"
             in
-            socket, method_ :: tail
-          | _ -> with_socket rest
+            endpoint, method_ :: tail
+          | _ -> with_endpoint rest
         in
         (match rest with
          | _ :: _ ->
            let method_, rest = Cli_reference.resolve_method rest |> Disk.unwrap in
-           request socket method_ (parse_options ~fs ~stdin:(Eio.Stdenv.stdin env) rest)
+           request endpoint method_ (parse_options ~fs ~stdin:(Eio.Stdenv.stdin env) rest)
          | [] ->
            Json.fail Invalid_argument "request requires METHOD: request ABS_SOCKET METHOD")
       | _ :: _ ->
         let method_, rest = Cli_reference.resolve_method arguments |> Disk.unwrap in
-        let socket, rest = with_socket rest in
-        request socket method_ (parse_options ~fs ~stdin:(Eio.Stdenv.stdin env) rest))
+        let endpoint, rest = with_endpoint rest in
+        request endpoint method_ (parse_options ~fs ~stdin:(Eio.Stdenv.stdin env) rest))
   in
   match result with
   | Ok code -> code

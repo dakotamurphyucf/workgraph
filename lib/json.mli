@@ -15,6 +15,12 @@ val parse : string -> (Jsonaf.t, Problem.t) Result.t
 val parse_with_limit : max_bytes:int -> string -> (Jsonaf.t, Problem.t) Result.t
 
 val canonical : Jsonaf.t -> string
+
+(** A canonical encoder for one local computation over shared immutable JSON.
+    It retains visited values and their encodings until discarded. Its results
+    match [canonical]. Keep each encoder in its owning domain. *)
+val canonical_encoder : unit -> Jsonaf.t -> string
+
 val pretty : Jsonaf.t -> string
 val obj : (string * Jsonaf.t) list -> Jsonaf.t
 val string : string -> Jsonaf.t

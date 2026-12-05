@@ -11,7 +11,10 @@ type t =
   { revision : int
   ; contention : Reservation_contention.t
   ; runs : Record.t Id.Run.Map.t
+  ; referenced_sessions : Session_id.Set.t
   ; attempts : Attempt.t Attempt.Id.Map.t
+  ; attempts_by_ticket : Attempt.t Attempt.Id.Map.t Id.Ticket.Map.t
+  ; active_attempts_by_ticket : Attempt.t list Id.Ticket.Map.t
   ; attempt_started : int Attempt.Id.Map.t
   ; reservations : Reservation.t Reservation.Name.Map.t
   ; path_reservations : Path_reservation.t Path_scope.Map.t
@@ -33,7 +36,10 @@ let empty =
   { revision = 0
   ; contention = Reservation_contention.empty
   ; runs = Id.Run.Map.empty
+  ; referenced_sessions = Session_id.Set.empty
   ; attempts = Attempt.Id.Map.empty
+  ; attempts_by_ticket = Id.Ticket.Map.empty
+  ; active_attempts_by_ticket = Id.Ticket.Map.empty
   ; attempt_started = Attempt.Id.Map.empty
   ; reservations = Reservation.Name.Map.empty
   ; path_reservations = Path_scope.Map.empty
@@ -57,7 +63,45 @@ let get_reservation t id = Map.find t.reservations id
 let pending_actions t = t.actions
 
 let attempts_for_ticket t ticket =
-  List.filter (Map.data t.attempts) ~f:(fun a -> Id.Ticket.equal a.Attempt.ticket ticket)
+  Option.value_map (Map.find t.attempts_by_ticket ticket) ~default:[] ~f:Map.data
+;;
+
+let active_attempts_by_ticket t = t.active_attempts_by_ticket
+
+let preserves_active_owner_runs t ~previous =
+  Map.symmetric_diff previous.runs t.runs ~data_equal:phys_equal
+  |> Sequence.for_all ~f:(function
+    | _, `Right _ -> true
+    | _, `Left _ -> false
+    | _, `Unequal (before, after) ->
+      Id.Actor.equal before.Record.actor after.Record.actor
+      && ((not (Status.terminal after.status)) || Status.terminal before.status))
+;;
+
+(* Validated run attachments append and validated attempt provenance is immutable. *)
+let add_session_references t sessions =
+  List.fold sessions ~init:t.referenced_sessions ~f:Set.add
+;;
+
+(* Attempt validation fixes the ticket and ID on update and allows at most one
+   nonterminal attempt per ticket. Both indexes are derived from these updates. *)
+let put_attempt t (attempt : Attempt.t) =
+  let attempts_by_ticket =
+    Map.update t.attempts_by_ticket attempt.ticket ~f:(fun attempts ->
+      let attempts = Option.value attempts ~default:Attempt.Id.Map.empty in
+      Map.set attempts ~key:attempt.id ~data:attempt)
+  in
+  let active_attempts_by_ticket =
+    if Attempt.State.terminal attempt.state
+    then Map.remove t.active_attempts_by_ticket attempt.ticket
+    else Map.set t.active_attempts_by_ticket ~key:attempt.ticket ~data:[ attempt ]
+  in
+  { t with
+    attempts = Map.set t.attempts ~key:attempt.id ~data:attempt
+  ; referenced_sessions = add_session_references t attempt.sessions
+  ; attempts_by_ticket
+  ; active_attempts_by_ticket
+  }
 ;;
 
 let require condition kind message = if not condition then Json.fail kind message
@@ -513,10 +557,7 @@ let rec apply_exn ?started_at t (change : Change.t) =
       { t with pools = Map.set t.pools ~key:pool.name ~data:pool }
     | Ticket_policy_put policy ->
       require
-        (not
-           (Map.exists t.attempts ~f:(fun a ->
-              Id.Ticket.equal a.Attempt.ticket policy.ticket
-              && not (Attempt.State.terminal a.state))))
+        (not (Map.mem t.active_attempts_by_ticket policy.ticket))
         Conflict
         "Cannot change allocation policy while ticket has an active attempt";
       expected
@@ -627,7 +668,11 @@ let rec apply_exn ?started_at t (change : Change.t) =
           then t.actions @ children_actions t record.id
           else t.actions
       in
-      { t with runs = Map.set t.runs ~key:record.id ~data:record; actions }
+      { t with
+        runs = Map.set t.runs ~key:record.id ~data:record
+      ; referenced_sessions = add_session_references t record.sessions
+      ; actions
+      }
     | Attempt_started { attempt; now_unix_ms } ->
       require
         Int64.(now_unix_ms >= 0L)
@@ -684,17 +729,13 @@ let rec apply_exn ?started_at t (change : Change.t) =
            (* Planning owns pool admission across claims and attempts. *)
            ());
          require
-           (not
-              (Map.exists t.attempts ~f:(fun a ->
-                 Id.Ticket.equal a.Attempt.ticket attempt.ticket
-                 && not (Attempt.State.terminal a.state))))
+           (not (Map.mem t.active_attempts_by_ticket attempt.ticket))
            Already_claimed
            "Ticket has an active attempt"
        | Some _ -> ());
       owner record change.actor change.actor_run;
-      { t with
-        attempts = Map.set t.attempts ~key:attempt.id ~data:attempt
-      ; attempt_started =
+      { (put_attempt t attempt) with
+        attempt_started =
           (match previous with
            | None -> Map.set t.attempt_started ~key:attempt.id ~data:change.revision
            | Some _ -> t.attempt_started)
@@ -884,10 +925,7 @@ let rec apply_exn ?started_at t (change : Change.t) =
       }
     | Ticket_paths_put policy ->
       require
-        (not
-           (Map.exists t.attempts ~f:(fun a ->
-              Id.Ticket.equal a.Attempt.ticket policy.ticket_id
-              && not (Attempt.State.terminal a.state))))
+        (not (Map.mem t.active_attempts_by_ticket policy.ticket_id))
         Conflict
         "Cannot change required paths while ticket has an active attempt";
       Ticket_paths.validate policy;
@@ -1635,7 +1673,18 @@ let validate_coordination_references t ~ticket_exists ~pin_exists =
       require (pin_exists p) Not_found "Recovery or condition evidence missing"))
 ;;
 
-let validate_references
+let iter_reference_values ?previous current ~f =
+  match previous with
+  | None -> Map.iter current ~f
+  | Some previous ->
+    Map.symmetric_diff previous current ~data_equal:phys_equal
+    |> Sequence.iter ~f:(function
+      | _, `Left _ -> ()
+      | _, (`Right value | `Unequal (_, value)) -> f value)
+;;
+
+let validate_reference_projection
+      ?previous
       t
       ~ticket_exists
       ~session_exists
@@ -1643,30 +1692,42 @@ let validate_references
       ~handoff_exists
   =
   Json.decode (fun () ->
-    Map.iter t.ticket_policies ~f:(fun p ->
-      require
-        (ticket_exists p.Allocation.Ticket_policy.ticket)
-        Not_found
-        "Allocation policy ticket does not exist");
-    Map.iter t.runs ~f:(fun r ->
-      List.iter r.Record.sessions ~f:(fun id ->
-        require (session_exists id) Not_found "Run session does not exist"));
-    Map.iter t.attempts ~f:(fun a ->
-      require (ticket_exists a.Attempt.ticket) Not_found "Attempt ticket does not exist";
-      List.iter a.sessions ~f:(fun id ->
-        require (session_exists id) Not_found "Attempt session does not exist");
-      List.iter a.checkpoints ~f:(function
-        | Attempt.Checkpoint.Resource { id; revision } ->
-          require
-            (resource_version_exists id ~revision)
-            Not_found
-            "Checkpoint resource version does not exist"
-        | Handoff { ticket; revision } ->
-          require
-            (handoff_exists ticket ~revision)
-            Not_found
-            "Checkpoint handoff does not exist")))
+    iter_reference_values
+      ?previous:(Option.map previous ~f:(fun t -> t.ticket_policies))
+      t.ticket_policies
+      ~f:(fun p ->
+        require
+          (ticket_exists p.Allocation.Ticket_policy.ticket)
+          Not_found
+          "Allocation policy ticket does not exist");
+    iter_reference_values
+      ?previous:(Option.map previous ~f:(fun t -> t.runs))
+      t.runs
+      ~f:(fun r ->
+        List.iter r.Record.sessions ~f:(fun id ->
+          require (session_exists id) Not_found "Run session does not exist"));
+    iter_reference_values
+      ?previous:(Option.map previous ~f:(fun t -> t.attempts))
+      t.attempts
+      ~f:(fun a ->
+        require (ticket_exists a.Attempt.ticket) Not_found "Attempt ticket does not exist";
+        List.iter a.sessions ~f:(fun id ->
+          require (session_exists id) Not_found "Attempt session does not exist");
+        List.iter a.checkpoints ~f:(function
+          | Attempt.Checkpoint.Resource { id; revision } ->
+            require
+              (resource_version_exists id ~revision)
+              Not_found
+              "Checkpoint resource version does not exist"
+          | Handoff { ticket; revision } ->
+            require
+              (handoff_exists ticket ~revision)
+              Not_found
+              "Checkpoint handoff does not exist")))
 ;;
+
+let validate_references t = validate_reference_projection t
+let validate_reference_successor t ~previous = validate_reference_projection ~previous t
 
 let validate_attempt_owner t id ~actor ~run ~ticket ~token =
   Json.decode (fun () ->
@@ -1733,13 +1794,7 @@ let to_json t =
     ]
 ;;
 
-let session_references t =
-  List.dedup_and_sort
-    (List.concat_map (Map.data t.runs) ~f:(fun r -> r.Record.sessions)
-     @ List.concat_map (Map.data t.attempts) ~f:(fun a -> a.Attempt.sessions))
-    ~compare:Session_id.compare
-;;
-
+let session_references t = Set.to_list t.referenced_sessions
 let mutation_methods = Agent_run_api.mutation_methods
 let query_methods = Agent_run_api.query_methods
 let decode = Agent_run_api.decode_command
@@ -1948,15 +2003,15 @@ let query t ~method_ ~params =
              |> List.map ~f:Agent_run_api.reservation_json)
         | Actions bounds -> page bounds (List.map t.actions ~f:Agent_run_api.action_json)
         | Attempts { page = bounds; ticket; run } ->
+          let attempts =
+            match ticket with
+            | Some ticket -> attempts_for_ticket t ticket
+            | None -> Map.data t.attempts
+          in
           page
             bounds
-            (List.filter_map (Map.data t.attempts) ~f:(fun attempt ->
-               if
-                 Option.value_map
-                   ticket
-                   ~default:true
-                   ~f:(Id.Ticket.equal attempt.Attempt.ticket)
-                 && Option.value_map run ~default:true ~f:(Id.Run.equal attempt.run)
+            (List.filter_map attempts ~f:(fun attempt ->
+               if Option.value_map run ~default:true ~f:(Id.Run.equal attempt.Attempt.run)
                then Some (Agent_run_api.attempt_json attempt)
                else None))))
 ;;
@@ -2008,12 +2063,12 @@ let runs t = Map.data t.runs
 let attempts t = Map.data t.attempts
 let reservations t = Map.data t.reservations
 let pools t = Map.data t.pools
+let has_pools t = not (Map.is_empty t.pools)
 let ticket_policies t = Map.data t.ticket_policies
 
 let latest_attempt_for_ticket t ~ticket ~token =
-  Map.data t.attempts
-  |> List.filter ~f:(fun a ->
-    Id.Ticket.equal a.Attempt.ticket ticket && Int.equal a.token token)
+  attempts_for_ticket t ticket
+  |> List.filter ~f:(fun a -> Int.equal a.Attempt.token token)
   |> List.max_elt ~compare:(fun a b ->
     Int.compare
       (Map.find_exn t.attempt_started a.Attempt.id)
@@ -2052,8 +2107,5 @@ let cancel_recovered_attempts t (request : Ticket_lifecycle.Recovery.t) =
           }
         in
         Attempt.validate_transition ~previous:(Some attempt) cancelled;
-        { current with
-          revision = current.revision + 1
-        ; attempts = Map.set current.attempts ~key:attempt.id ~data:cancelled
-        })))
+        { (put_attempt current cancelled) with revision = current.revision + 1 })))
 ;;

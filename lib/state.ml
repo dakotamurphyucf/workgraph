@@ -33,6 +33,7 @@ let result = Planning_prepare.result
 let blobs = Planning_prepare.blobs
 let required_blobs = Planning_prepare.required_blobs
 let replay = Planning_replay.replay
+let replay_validated = Planning_replay.replay_validated
 let query = Planning_query.query
 let query_with_texts = Planning_query.query_with_texts
 let search_resources = Planning_search.search_resources

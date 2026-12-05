@@ -19,5 +19,15 @@ val read
   -> params:Jsonaf.t
   -> (Jsonaf.t, Problem.t) Result.t
 
+(** The same feed and cursor contract over an immutable planning index. This
+    verifies the capture and checkpoint by revision without rehashing activity.
+    It visits only the retained events inside the requested range, stopping
+    after it knows whether another page exists. *)
+val read_indexed
+  :  Planning_lineage.Index.t
+  -> workspace:Id.Workspace.t
+  -> params:Jsonaf.t
+  -> (Jsonaf.t, Problem.t) Result.t
+
 (** Inspect a successful feed response without interpreting the cursor. *)
 val has_items : Jsonaf.t -> bool

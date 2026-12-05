@@ -298,15 +298,8 @@ let text ~max_bytes =
                      Invalid_argument
                      (sprintf "text is %d UTF-8 bytes; maximum is %d" actual max_bytes))
                   (Size { path = []; actual; maximum = max_bytes; unit = Utf8_bytes })));
-        let valid =
-          Uutf.String.fold_utf_8
-            (fun valid _ -> function
-               | `Uchar _ -> valid
-               | `Malformed _ -> false)
-            true
-            value
-        in
-        if not valid then Json.fail Invalid_argument "text requires valid UTF-8";
+        if not (String.Utf8.is_valid value)
+        then Json.fail Invalid_argument "text requires valid UTF-8";
         value)
   ; encode_exn = Json.string
   ; schema = Json.obj [ "type", Json.string "string"; "x-maxUtf8Bytes", number max_bytes ]

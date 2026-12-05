@@ -22,6 +22,18 @@ let read activity fields =
     ~params:(Json.obj (("workspace_id", Id.Workspace.jsonaf_of_t workspace) :: fields))
 ;;
 
+let index events =
+  List.fold events ~init:Planning_lineage.Index.empty ~f:(fun index event ->
+    Planning_lineage.Index.append index ~event |> ok)
+;;
+
+let read_indexed index fields =
+  Change_feed.read_indexed
+    index
+    ~workspace
+    ~params:(Json.obj (("workspace_id", Id.Workspace.jsonaf_of_t workspace) :: fields))
+;;
+
 let report (result : (Jsonaf.t, Problem.t) Result.t) =
   match result with
   | Ok response ->
@@ -77,4 +89,76 @@ let%expect_test "current cursors require a lineage anchor" =
   let encoded = Json.canonical missing |> Base64.encode_string |> Json.string in
   report (read [ event 1 "first" ] [ "cursor", encoded ]);
   [%expect {| Invalid_argument |}]
+;;
+
+let%expect_test "indexed pages retain exact wire cursors, filters and historical bounds" =
+  let initial = List.init 5 ~f:(fun i -> event (i + 1) "original") in
+  let pinned = index initial in
+  let appended = event 6 "later" in
+  let current = Planning_lineage.Index.append pinned ~event:appended |> ok in
+  let limit =
+    [ "limit", Json.int 2; "kinds", `Array [ Json.string "workspace_updated" ] ]
+  in
+  let assert_compatible index events fields =
+    let legacy = read events fields |> ok in
+    let indexed = read_indexed index fields |> ok in
+    if not (String.equal (Json.canonical legacy) (Json.canonical indexed))
+    then failwith "feed response changed";
+    report (Ok indexed);
+    ("cursor", Json.field indexed "cursor") :: limit
+  in
+  let first = assert_compatible pinned (List.rev initial) limit in
+  let advance = assert_compatible current (appended :: List.rev initial) in
+  let second = advance first in
+  let terminal = advance second in
+  ignore (advance terminal : (string * Jsonaf.t) list);
+  report (read_indexed current [ "after", Json.int 6; "actor_id", Json.string "agent" ]);
+  let replacement = index (List.take initial 4 @ [ event 5 "different"; appended ]) in
+  report (read_indexed replacement first);
+  let legacy_range = appended :: List.rev initial in
+  let legacy, checkpoint =
+    Planning_lineage.with_checkpoint legacy_range ~through:5 ~checkpoint:(Some 2) |> ok
+  in
+  let indexed, indexed_checkpoint =
+    Planning_lineage.Index.with_checkpoint current ~through:5 ~checkpoint:(Some 2) |> ok
+  in
+  print_s
+    [%sexp
+      (( Planning_lineage.equal legacy indexed
+       , Option.equal String.equal checkpoint indexed_checkpoint )
+       : bool * bool)];
+  [%expect
+    {|
+    (1 2)
+    (3 4)
+    (5)
+    (6)
+    ()
+    Conflict
+    (true true)
+    |}]
+;;
+
+let%expect_test "indexed construction rejects audit gaps and validates capture bounds" =
+  let index = index [ event 1 "first" ] in
+  let report_problem value =
+    match value with
+    | Ok _ -> print_endline "unexpected success"
+    | Error error -> print_s [%sexp (error.Problem.kind : Problem.kind)]
+  in
+  report_problem (Planning_lineage.Index.append index ~event:(event 3 "gap"));
+  report_problem (Planning_lineage.Index.append index ~event:(event 1 "duplicate"));
+  report_problem
+    (Planning_lineage.Index.with_checkpoint index ~through:2 ~checkpoint:None);
+  report_problem
+    (Planning_lineage.Index.with_checkpoint index ~through:1 ~checkpoint:(Some 2));
+  report (read_indexed index []);
+  [%expect
+    {|
+    Corrupt_store
+    Corrupt_store
+    Corrupt_store
+    Invalid_argument
+    (1)
+    |}]
 ;;

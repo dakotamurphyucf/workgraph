@@ -1241,15 +1241,15 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
       "maxItems": 200,
       "type": "array"
     },
-    "current_version_c3d28439239254fd7c8a230407c4d3a03c1935315037f13f3b4249f9ebb07991": {
+    "current_version_31d561f27a38472e4989f0212ee8532f7437205a4a38f50e1e60bfa69ac7b214": {
       "allOf": [
         {
-          "$ref": "#/$defs/current_version_d69ef04ec2e2f8b77a35267d5893b25308a42a7af3579f577ac815319a55c90d"
+          "$ref": "#/$defs/current_version_be24fbae72499fb9da2b93125ea81ccbf3da450d94859ad84b26b5068d9d1ec5"
         }
       ],
       "description": "Immutable content version, independent of resource metadata revision; filename and MIME validated."
     },
-    "current_version_d69ef04ec2e2f8b77a35267d5893b25308a42a7af3579f577ac815319a55c90d": {
+    "current_version_be24fbae72499fb9da2b93125ea81ccbf3da450d94859ad84b26b5068d9d1ec5": {
       "additionalProperties": false,
       "properties": {
         "actor_id": {
@@ -1293,7 +1293,7 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "67108864"
+              "x-maximumDecimal": "536870912"
             },
             {
               "type": "null"
@@ -1405,6 +1405,14 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
         "clipped_fields"
       ],
       "type": "object"
+    },
+    "data_4db744f1b7a35733601c06bcf5eedd03840542664c42e17f66b7224baa562e30": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/data_f24029c9e60d287036b74d2c87ef344c1da79beb3b5e3b78406090130bcd8c6d"
+        }
+      ],
+      "description": "Validated cooperative coordination record."
     },
     "data_56f4e1be2fa971aef5cc69e1a563e2df994a41cfd8dbe8688f88620d40344f2f": {
       "additionalProperties": false,
@@ -1706,36 +1714,6 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
       ],
       "type": "object"
     },
-    "data_8b0139516ca6ecc66066c37b675b3fe14744c2ddfcc6b52308c741b0d7a70504": {
-      "additionalProperties": false,
-      "properties": {
-        "clipped_fields": {
-          "$ref": "#/$defs/clipped_fields_165851fe559e47f683e7ef2c8327a833e87d0122f06fa840ac61b4b4d5d68333"
-        },
-        "kind": {
-          "const": "resource",
-          "type": "string"
-        },
-        "record": {
-          "$ref": "#/$defs/record_c5b6c015cca7c4b2ddcfd80421d9d2b6eac1b4493f33f1234047bb28e667b8cb"
-        },
-        "sources": {
-          "$ref": "#/$defs/sources_6b2f1a6550a1089b3c08c719f64e17d6d64a2d4c0f0aca173126f782e6afc3c7"
-        },
-        "summary": {
-          "type": "string",
-          "x-maxUtf8Bytes": 1024
-        }
-      },
-      "required": [
-        "kind",
-        "summary",
-        "sources",
-        "record",
-        "clipped_fields"
-      ],
-      "type": "object"
-    },
     "data_8ffd993d81c82d2610582173696dc03a16c1cca9cdae0ccdb58b6f3162f03f3a": {
       "additionalProperties": false,
       "properties": {
@@ -1826,14 +1804,6 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
       ],
       "type": "object"
     },
-    "data_b9781f1c0320e79fcd7714e57c700d7eef9462dc7bfbc72fd0ef31356707fd88": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/data_bff7f38810a3b28e592271fe63f2357ba161081b88cf2c8a51b085367b601965"
-        }
-      ],
-      "description": "Validated cooperative coordination record."
-    },
     "data_bf7479e30fe1db47f9da6e27247fc944b2d09b9e778a55c2723c256a0e78bbfa": {
       "additionalProperties": false,
       "properties": {
@@ -1863,73 +1833,6 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
         "clipped_fields"
       ],
       "type": "object"
-    },
-    "data_bff7f38810a3b28e592271fe63f2357ba161081b88cf2c8a51b085367b601965": {
-      "oneOf": [
-        {
-          "$ref": "#/$defs/data_bf7479e30fe1db47f9da6e27247fc944b2d09b9e778a55c2723c256a0e78bbfa"
-        },
-        {
-          "$ref": "#/$defs/data_8b0139516ca6ecc66066c37b675b3fe14744c2ddfcc6b52308c741b0d7a70504"
-        },
-        {
-          "$ref": "#/$defs/data_cd8df8b53c68fdc3e77e52918fb74a864f166fb1426ec8f6af6bca8312498272"
-        },
-        {
-          "$ref": "#/$defs/data_f7aea47dd0c13a099f821dbf34948d27128cc3c7c07780e6635f72f846fca9ab"
-        },
-        {
-          "$ref": "#/$defs/data_5cf357b349de12392ea79fc3ff9ad09dc4c9a40dfe3f412d62dbfb46a2489ea5"
-        },
-        {
-          "$ref": "#/$defs/data_127973e2029faf12bbe127cba761a47af54e50e32ed44bd8c3c869e4377a33e5"
-        },
-        {
-          "$ref": "#/$defs/data_747272463296e4ba6fa7ffdaf4df09d07040cbe1450d0510652638276048f885"
-        },
-        {
-          "$ref": "#/$defs/data_6dc505b7a7ffc5c606f61f3d46d9df77e25214ff53e9fda084e8e8be17dc9865"
-        },
-        {
-          "$ref": "#/$defs/data_7eb985417dad6f908619ee8d5d63a8c96acb2248fce1a033d055dec9c1d9d7e2"
-        },
-        {
-          "$ref": "#/$defs/data_6d8364cb3900bd489a6e82b66598acd29d8370b594d704cccd22dd81836bd626"
-        },
-        {
-          "$ref": "#/$defs/data_2f16d94ce8168d2a52e73082b39c4cf9b624b43f915806fe52360d6a70b33447"
-        },
-        {
-          "$ref": "#/$defs/data_0b282b3e4e0eb728b17ece86aef213cf622daaa057da3bf9cd54e3de17d8358e"
-        },
-        {
-          "$ref": "#/$defs/data_849f7cb09c20016933b8e39bf01fa7e582cea475a0d9bb8edd6af0f60f542a6f"
-        },
-        {
-          "$ref": "#/$defs/data_72775a9490a621cce6d34e015057dec89fa20c3b8fffd8e8eb71eed3d18cdae9"
-        },
-        {
-          "$ref": "#/$defs/data_8ffd993d81c82d2610582173696dc03a16c1cca9cdae0ccdb58b6f3162f03f3a"
-        },
-        {
-          "$ref": "#/$defs/data_753aed05047c8dbcded8b29d44d43b2c25b83528f2064d001b3815f75f594f6b"
-        },
-        {
-          "$ref": "#/$defs/data_a7aa3052ad6c80422578fa18b9f97057410c4fcd183b45e811d5ae8c0128924b"
-        },
-        {
-          "$ref": "#/$defs/data_82681983a6497c1a95543ee8095f716b9ef55e3c80070ff159b8528cf5c27862"
-        },
-        {
-          "$ref": "#/$defs/data_ce92ed071a00c1362fd2f2111c7f4d5397212ac168a6be4255e15e84986c8c18"
-        },
-        {
-          "$ref": "#/$defs/data_aab643cf638ac45daa97d7e792938fca40e67e8545532c6231e52470631dd8c9"
-        },
-        {
-          "$ref": "#/$defs/data_56f4e1be2fa971aef5cc69e1a563e2df994a41cfd8dbe8688f88620d40344f2f"
-        }
-      ]
     },
     "data_cd8df8b53c68fdc3e77e52918fb74a864f166fb1426ec8f6af6bca8312498272": {
       "additionalProperties": false,
@@ -1990,6 +1893,103 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
         "clipped_fields"
       ],
       "type": "object"
+    },
+    "data_dc743a1e2ffd0073f13af754a5d05596e1173251a0316c2a4fc282a41003c755": {
+      "additionalProperties": false,
+      "properties": {
+        "clipped_fields": {
+          "$ref": "#/$defs/clipped_fields_165851fe559e47f683e7ef2c8327a833e87d0122f06fa840ac61b4b4d5d68333"
+        },
+        "kind": {
+          "const": "resource",
+          "type": "string"
+        },
+        "record": {
+          "$ref": "#/$defs/record_dc56f376ca0d9b12c59375cd7416c2c4194dba7194982a9b869457097b9492df"
+        },
+        "sources": {
+          "$ref": "#/$defs/sources_6b2f1a6550a1089b3c08c719f64e17d6d64a2d4c0f0aca173126f782e6afc3c7"
+        },
+        "summary": {
+          "type": "string",
+          "x-maxUtf8Bytes": 1024
+        }
+      },
+      "required": [
+        "kind",
+        "summary",
+        "sources",
+        "record",
+        "clipped_fields"
+      ],
+      "type": "object"
+    },
+    "data_f24029c9e60d287036b74d2c87ef344c1da79beb3b5e3b78406090130bcd8c6d": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/data_bf7479e30fe1db47f9da6e27247fc944b2d09b9e778a55c2723c256a0e78bbfa"
+        },
+        {
+          "$ref": "#/$defs/data_dc743a1e2ffd0073f13af754a5d05596e1173251a0316c2a4fc282a41003c755"
+        },
+        {
+          "$ref": "#/$defs/data_cd8df8b53c68fdc3e77e52918fb74a864f166fb1426ec8f6af6bca8312498272"
+        },
+        {
+          "$ref": "#/$defs/data_f7aea47dd0c13a099f821dbf34948d27128cc3c7c07780e6635f72f846fca9ab"
+        },
+        {
+          "$ref": "#/$defs/data_5cf357b349de12392ea79fc3ff9ad09dc4c9a40dfe3f412d62dbfb46a2489ea5"
+        },
+        {
+          "$ref": "#/$defs/data_127973e2029faf12bbe127cba761a47af54e50e32ed44bd8c3c869e4377a33e5"
+        },
+        {
+          "$ref": "#/$defs/data_747272463296e4ba6fa7ffdaf4df09d07040cbe1450d0510652638276048f885"
+        },
+        {
+          "$ref": "#/$defs/data_6dc505b7a7ffc5c606f61f3d46d9df77e25214ff53e9fda084e8e8be17dc9865"
+        },
+        {
+          "$ref": "#/$defs/data_7eb985417dad6f908619ee8d5d63a8c96acb2248fce1a033d055dec9c1d9d7e2"
+        },
+        {
+          "$ref": "#/$defs/data_6d8364cb3900bd489a6e82b66598acd29d8370b594d704cccd22dd81836bd626"
+        },
+        {
+          "$ref": "#/$defs/data_2f16d94ce8168d2a52e73082b39c4cf9b624b43f915806fe52360d6a70b33447"
+        },
+        {
+          "$ref": "#/$defs/data_0b282b3e4e0eb728b17ece86aef213cf622daaa057da3bf9cd54e3de17d8358e"
+        },
+        {
+          "$ref": "#/$defs/data_849f7cb09c20016933b8e39bf01fa7e582cea475a0d9bb8edd6af0f60f542a6f"
+        },
+        {
+          "$ref": "#/$defs/data_72775a9490a621cce6d34e015057dec89fa20c3b8fffd8e8eb71eed3d18cdae9"
+        },
+        {
+          "$ref": "#/$defs/data_8ffd993d81c82d2610582173696dc03a16c1cca9cdae0ccdb58b6f3162f03f3a"
+        },
+        {
+          "$ref": "#/$defs/data_753aed05047c8dbcded8b29d44d43b2c25b83528f2064d001b3815f75f594f6b"
+        },
+        {
+          "$ref": "#/$defs/data_a7aa3052ad6c80422578fa18b9f97057410c4fcd183b45e811d5ae8c0128924b"
+        },
+        {
+          "$ref": "#/$defs/data_82681983a6497c1a95543ee8095f716b9ef55e3c80070ff159b8528cf5c27862"
+        },
+        {
+          "$ref": "#/$defs/data_ce92ed071a00c1362fd2f2111c7f4d5397212ac168a6be4255e15e84986c8c18"
+        },
+        {
+          "$ref": "#/$defs/data_aab643cf638ac45daa97d7e792938fca40e67e8545532c6231e52470631dd8c9"
+        },
+        {
+          "$ref": "#/$defs/data_56f4e1be2fa971aef5cc69e1a563e2df994a41cfd8dbe8688f88620d40344f2f"
+        }
+      ]
     },
     "data_f7aea47dd0c13a099f821dbf34948d27128cc3c7c07780e6635f72f846fca9ab": {
       "additionalProperties": false,
@@ -5729,6 +5729,54 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
         }
       ]
     },
+    "record_0c9abcf78ef91793d71b96803c2cafc263cea3a7f0a80c3a815f0d281e827d3f": {
+      "additionalProperties": false,
+      "properties": {
+        "current_version": {
+          "$ref": "#/$defs/current_version_31d561f27a38472e4989f0212ee8532f7437205a4a38f50e1e60bfa69ac7b214"
+        },
+        "metadata": {
+          "$ref": "#/$defs/metadata_047e642d38d480d252dc604b894a5533fc4c2c6d0183b6a73b144d137193187e"
+        },
+        "resource_id": {
+          "allOf": [
+            {
+              "type": "string",
+              "x-maxUtf8Bytes": 96
+            }
+          ],
+          "description": "Resolved local identity; aliases are not accepted."
+        },
+        "revision": {
+          "allOf": [
+            {
+              "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
+              "type": "string",
+              "x-maximumDecimal": "4611686018427387903"
+            }
+          ],
+          "description": "Positive canonical decimal revision or count."
+        },
+        "version_count": {
+          "allOf": [
+            {
+              "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
+              "type": "string",
+              "x-maximumDecimal": "4611686018427387903"
+            }
+          ],
+          "description": "Positive canonical decimal revision or count."
+        }
+      },
+      "required": [
+        "resource_id",
+        "revision",
+        "metadata",
+        "current_version",
+        "version_count"
+      ],
+      "type": "object"
+    },
     "record_1cb6e87acbc91a3975b5a59efb6dae89d002da87179485fe105d2ef00620c783": {
       "allOf": [
         {
@@ -6365,54 +6413,6 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
         "status",
         "last_observed_unix_ms",
         "evidence"
-      ],
-      "type": "object"
-    },
-    "record_52b1c213bdebf93469589f6206522bbb731d63a2a0a8141a39fa5b47aae40762": {
-      "additionalProperties": false,
-      "properties": {
-        "current_version": {
-          "$ref": "#/$defs/current_version_c3d28439239254fd7c8a230407c4d3a03c1935315037f13f3b4249f9ebb07991"
-        },
-        "metadata": {
-          "$ref": "#/$defs/metadata_047e642d38d480d252dc604b894a5533fc4c2c6d0183b6a73b144d137193187e"
-        },
-        "resource_id": {
-          "allOf": [
-            {
-              "type": "string",
-              "x-maxUtf8Bytes": 96
-            }
-          ],
-          "description": "Resolved local identity; aliases are not accepted."
-        },
-        "revision": {
-          "allOf": [
-            {
-              "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
-              "type": "string",
-              "x-maximumDecimal": "4611686018427387903"
-            }
-          ],
-          "description": "Positive canonical decimal revision or count."
-        },
-        "version_count": {
-          "allOf": [
-            {
-              "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
-              "type": "string",
-              "x-maximumDecimal": "4611686018427387903"
-            }
-          ],
-          "description": "Positive canonical decimal revision or count."
-        }
-      },
-      "required": [
-        "resource_id",
-        "revision",
-        "metadata",
-        "current_version",
-        "version_count"
       ],
       "type": "object"
     },
@@ -7174,14 +7174,6 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
       ],
       "description": "Explicit revisioned hierarchy policy with its exact audit reason."
     },
-    "record_c5b6c015cca7c4b2ddcfd80421d9d2b6eac1b4493f33f1234047bb28e667b8cb": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/record_52b1c213bdebf93469589f6206522bbb731d63a2a0a8141a39fa5b47aae40762"
-        }
-      ],
-      "description": "Current resource summary; identity, version, digest and counts remain complete under byte fitting."
-    },
     "record_d183b7aa6d5ca09737d85fc31e8c6f2abfa691b3c324b25752d6ffc6af42995d": {
       "additionalProperties": false,
       "properties": {
@@ -7249,6 +7241,14 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
         }
       ],
       "description": "Exact public communication record; bounded views disclose omissions separately."
+    },
+    "record_dc56f376ca0d9b12c59375cd7416c2c4194dba7194982a9b869457097b9492df": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/record_0c9abcf78ef91793d71b96803c2cafc263cea3a7f0a80c3a815f0d281e827d3f"
+        }
+      ],
+      "description": "Current resource summary; identity, version, digest and counts remain complete under byte fitting."
     },
     "record_ec03cc9c904b586cbb1f2cbb86c829f5f08ad8ec1c17ecb1ea7294645f479eef": {
       "allOf": [
@@ -9525,7 +9525,7 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
                         "x-maximumDecimal": "4611686018427387903"
                       },
                       "item": {
-                        "$ref": "#/$defs/data_b9781f1c0320e79fcd7714e57c700d7eef9462dc7bfbc72fd0ef31356707fd88"
+                        "$ref": "#/$defs/data_4db744f1b7a35733601c06bcf5eedd03840542664c42e17f66b7224baa562e30"
                       },
                       "workspace_revision": {
                         "allOf": [
@@ -9618,7 +9618,7 @@ For preconditions and a small example, run `workgraph help ticket.resume`. Use `
             },
             "items": {
               "items": {
-                "$ref": "#/$defs/data_b9781f1c0320e79fcd7714e57c700d7eef9462dc7bfbc72fd0ef31356707fd88"
+                "$ref": "#/$defs/data_4db744f1b7a35733601c06bcf5eedd03840542664c42e17f66b7224baa562e30"
               },
               "maxItems": 300,
               "type": "array"

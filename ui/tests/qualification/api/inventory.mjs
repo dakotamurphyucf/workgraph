@@ -43,8 +43,9 @@ const unique = (rows) => {
   assert.equal(new Set(names).size, names.length);
   return names.sort();
 };
-assert.deepEqual(unique(current.methods), unique(baseline.methods));
-assert.equal(current.methods.length, 269);
+const expected = new Set([...unique(baseline.methods), "daemon.load"]);
+assert.deepEqual(unique(current.methods), [...expected].sort());
+assert.equal(current.methods.length, 270);
 for (const kind of ["helper", "workflow"])
   assert.deepEqual(
     unique(catalogue.entries.filter((item) => item.kind === kind)),
@@ -57,9 +58,10 @@ const methods = current.methods.map((item) => {
   return {
     name: item.name,
     mode: item.mode,
-    modeChanged: old.mode !== item.mode,
-    requestChanged: !isEqual(old.request_schema, item.params),
-    responseChanged: !isEqual(old.result_schema, item.result),
+    added: old === undefined,
+    modeChanged: old !== undefined && old.mode !== item.mode,
+    requestChanged: !isEqual(old?.request_schema, item.params),
+    responseChanged: !isEqual(old?.result_schema, item.result),
     requestSha256: sha(JSON.stringify(item.params)),
     responseSha256: sha(JSON.stringify(item.result)),
   };

@@ -1,6 +1,34 @@
 open Core
 open Workgraph
 
+let%expect_test "SSH contexts retain an explicit authority and reject socket ambiguity" =
+  let check fields =
+    let value = Json.obj (("workspace_id", Json.string "demo") :: fields) in
+    match Cli_context.of_json value with
+    | Ok context -> Cli_context.to_json context |> Json.canonical |> print_endline
+    | Error error -> print_s [%sexp (error.kind : Problem.kind)]
+  in
+  let ssh = "ssh", Json.string "office.example/wg-primary" in
+  let socket = "socket", Json.string "/tmp/workgraph.sock" in
+  check [ ssh; "ssh_config", Json.string "/tmp/ssh-config" ];
+  check [ ssh; socket ];
+  check [ "ssh", Json.string "office.example" ];
+  check [ "ssh", Json.string "--fake/authority" ];
+  check [ "ssh", Json.string "office.example/extra;arg" ];
+  check [ "ssh", Json.string "office.example/authority/extra" ];
+  check [ ssh; "ssh_config", Json.string "relative" ];
+  [%expect
+    {|
+    {"ssh":"office.example/wg-primary","ssh_config":"/tmp/ssh-config","workspace_id":"demo"}
+    Invalid_argument
+    Invalid_argument
+    Invalid_argument
+    Invalid_argument
+    Invalid_argument
+    Invalid_argument
+    |}]
+;;
+
 let%expect_test "context decoders reject malformed durable defaults" =
   let base =
     [ "socket", Json.string "/tmp/workgraph.sock"

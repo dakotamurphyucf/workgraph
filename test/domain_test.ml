@@ -1318,6 +1318,182 @@ let%expect_test "lexical search reports stable source revisions across current m
     tombstone matches: 0 |}]
 ;;
 
+let%expect_test "search preserves stable source ordering through both paths and pages" =
+  let document key revision : Search.Document.t =
+    let ticket = Id.Ticket.of_string key |> Disk.unwrap in
+    { source = Ticket ticket
+    ; target = Ticket ticket
+    ; revision
+    ; fields = [ "title", "Needle title" ]
+    }
+  in
+  let first = document "a" 1 in
+  let b = document "b" 2 in
+  let b_same_source = document "b" 3 in
+  let last = document "c" 4 in
+  let page offset documents =
+    Search.matches documents ~text:"needle" ~kinds:(Some [ "ticket" ]) ~offset ~limit:2
+  in
+  List.iter [ 0; 1; 2; 4 ] ~f:(fun offset ->
+    let ordered = page offset [ first; b; b_same_source; last ] in
+    let unordered = page offset [ last; b; first; b_same_source ] in
+    assert (Int.equal ordered.total unordered.total);
+    assert (
+      List.equal
+        (fun a b -> String.equal (Json.canonical a) (Json.canonical b))
+        ordered.items
+        unordered.items);
+    printf "%d/%d " offset ordered.total;
+    List.map ordered.items ~f:(fun row ->
+      let source = Json.field row "source" in
+      Json.text (Json.field source "id"), Json.integer (Json.field source "revision"))
+    |> [%sexp_of: (string * int) list]
+    |> print_s);
+  [%expect
+    {|
+    0/4 ((a 1) (b 2))
+    1/4 ((b 2) (b 3))
+    2/4 ((b 3) (c 4))
+    4/4 ()
+    |}]
+;;
+
+let%expect_test "search first byte offsets agree with the original exact matcher" =
+  let ticket = Id.Ticket.of_string "search-reference" |> Disk.unwrap in
+  let check ~needle text =
+    let expected =
+      String.Search_pattern.create ~case_sensitive:false needle
+      |> String.Search_pattern.index ~in_:text
+    in
+    let document : Search.Document.t =
+      { source = Ticket ticket
+      ; target = Ticket ticket
+      ; revision = 1
+      ; fields = [ "body", text ]
+      }
+    in
+    let result =
+      Search.typed_matches [ document ] ~text:needle ~kinds:None ~offset:0 ~limit:1
+    in
+    let actual =
+      match result.items with
+      | [] when result.total = 0 -> None
+      | [ { matches = [ m ]; _ } ] when result.total = 1 ->
+        assert (Int.equal m.match_bytes (String.length needle));
+        Some m.match_offset
+      | _ -> failwith "expected one field in one search result"
+    in
+    if not (Option.equal Int.equal expected actual)
+    then
+      raise_s
+        [%message
+          "incorrect first search offset"
+            (needle : string)
+            (text : string)
+            (expected : int option)
+            (actual : int option)]
+  in
+  List.iter
+    [ "AbCd", "aaaaaaBCD ABCD"
+    ; "abab", "aaaaabbababab"
+    ; "aaab", "aaaaacaaab"
+    ; "ÉTÉ", "an été, an ÉTÉ and a later ÉTÉ"
+    ; "😀ab", "É😀aB"
+    ; "xxxxx", "xxxx"
+    ; "foo bar", ""
+    ]
+    ~f:(fun (needle, text) -> check ~needle text);
+  let random = Random.State.make [| 731 |] in
+  let alphabet = "aaaabbbccABCD0123" in
+  let random_text length =
+    String.init length ~f:(fun _ ->
+      alphabet.[Random.State.int random (String.length alphabet)])
+  in
+  for i = 1 to 800 do
+    let max_length = if i mod 50 = 0 then 256 else 36 in
+    let needle = random_text (1 + Random.State.int random max_length) in
+    let prefix = random_text (Random.State.int random 128) in
+    let suffix = random_text (Random.State.int random 128) in
+    let embedded = if i mod 2 = 0 then String.uppercase needle else "" in
+    check ~needle (prefix ^ embedded ^ suffix)
+  done
+;;
+
+let%expect_test "search target includes discussion on linked visible resources" =
+  let state =
+    apply
+      (empty ())
+      "transaction.apply"
+      {|
+    {"operations":[
+      {"method":"project.create","params":{"project_id":"p","title":"Project"}},
+      {"method":"project.create","params":{"project_id":"q","title":"Other project"}},
+      {"method":"ticket.create","params":{"ticket_id":"a","project_id":"p","title":"Ticket"}},
+      {"method":"ticket.create","params":{"ticket_id":"b","project_id":"q","title":"Other ticket"}},
+      {"method":"resource.put_text","params":{"resource_id":"r","expected_revision":"0","title":"Resource","text":"Text"}},
+      {"method":"resource.put_text","params":{"resource_id":"hidden","expected_revision":"0","title":"Archived resource","text":"Text"}},
+      {"method":"resource.link","params":{"resource_id":"r","expected_revision":"1","target":{"kind":"ticket","id":"a"}}},
+      {"method":"resource.link","params":{"resource_id":"hidden","expected_revision":"1","target":{"kind":"ticket","id":"a"}}},
+      {"method":"comment.add","params":{"comment_id":"z-direct","target":{"kind":"ticket","id":"a"},"body":"Needle"}},
+      {"method":"comment.add","params":{"comment_id":"a-linked","target":{"kind":"resource","id":"r"},"body":"Needle"}},
+      {"method":"comment.add","params":{"comment_id":"hidden","target":{"kind":"resource","id":"hidden"},"body":"Needle"}},
+      {"method":"comment.add","params":{"comment_id":"unrelated","target":{"kind":"ticket","id":"b"},"body":"Needle"}},
+      {"method":"comment.add","params":{"comment_id":"deleted","target":{"kind":"ticket","id":"a"},"body":"Needle"}},
+      {"method":"comment.tombstone","params":{"comment_id":"deleted","expected_revision":"1"}},
+      {"method":"resource.archive","params":{"resource_id":"hidden","expected_revision":"2","archived":true}}
+    ]}|}
+  in
+  let search target extras =
+    let params =
+      Json.obj
+        ([ "text", Json.string "needle"
+         ; "kinds", `Array [ Json.string "comment" ]
+         ; "target", target
+         ]
+         @ extras)
+    in
+    let data =
+      State.query state ~method_:"search.query" ~params
+      |> Disk.unwrap
+      |> fun result -> Json.field result "data"
+    in
+    let ids =
+      Json.list (Json.field data "items")
+      |> List.map ~f:(fun row ->
+        let version =
+          Api_codec.decode
+            Planning_context_wire.Search.Version.codec
+            (Json.field row "source")
+          |> Disk.unwrap
+        in
+        match version.source with
+        | Comment id -> Id.Comment.to_string id
+        | _ -> failwith "expected a comment match")
+    in
+    printf
+      "%d %s\n"
+      (Json.integer (Json.field data "sources_scanned"))
+      (String.concat ~sep:"," ids)
+  in
+  let ticket = Json.obj [ "kind", Json.string "ticket"; "ticket_id", Json.string "a" ] in
+  let resource =
+    Json.obj [ "kind", Json.string "resource"; "resource_id", Json.string "r" ]
+  in
+  search ticket [];
+  search ticket [ "include_archived", `True ];
+  search ticket [ "project_id", Json.string "p" ];
+  search ticket [ "project_id", Json.string "q" ];
+  search resource [];
+  [%expect
+    {|
+    4 a-linked,z-direct
+    6 a-linked,hidden,z-direct
+    4 a-linked,z-direct
+    0
+    2 a-linked
+    |}]
+;;
+
 let%expect_test "search rejects stale extracted resource versions and malformed filters" =
   let state =
     apply

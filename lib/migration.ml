@@ -72,6 +72,11 @@ let digest value =
 (* This source decoder is deliberately local to explicit offline conversion.
    Ordinary runtime decoders never admit these older history/session shapes. *)
 module Source_v062 = struct
+  let max_planning_transaction_bytes = 128 * 1024 * 1024
+  let max_planning_payload_bytes = 64 * 1024 * 1024
+  let max_history_batch_bytes = 64 * 1024 * 1024
+  let max_blob_bytes = 64 * 1024 * 1024
+
   let session json =
     Json.fields
       json
@@ -204,7 +209,7 @@ let run ~sw ~fs ~random ~source ~destination =
               if not (String.equal (Json.hash bytes) hash)
               then Json.fail Corrupt_store "source transaction digest mismatch";
               let total = total + String.length bytes in
-              if total > Admission.Limit.maximum Planning_transaction_bytes
+              if total > Source_v062.max_planning_transaction_bytes
               then Json.fail Corrupt_store "source planning metadata exceeds capacity";
               let json = Json.parse bytes |> Disk.unwrap in
               version json "5";
@@ -238,6 +243,14 @@ let run ~sw ~fs ~random ~source ~destination =
                 ( State.replay state (Storage.Transaction.events tx) |> Disk.unwrap
                 , Set.add keys key ))
           in
+          let planning_payload =
+            List.find (State.admission state) ~f:(fun meter ->
+              Admission.Limit.equal (Admission.limit meter) Planning_payload_bytes)
+            |> Option.value_exn
+            |> Admission.used
+          in
+          if planning_payload > Source_v062.max_planning_payload_bytes
+          then Json.fail Corrupt_store "source planning payload exceeds capacity";
           let history_head_path = Eio.Path.(src / "history/HEAD.json") in
           let source_history_bytes = ref None in
           let history_head =
@@ -271,7 +284,7 @@ let run ~sw ~fs ~random ~source ~destination =
               if not (String.equal (Json.hash bytes) hash)
               then Json.fail Corrupt_store "source history digest mismatch";
               let total = total + String.length bytes in
-              if total > Admission.Limit.maximum History_batch_bytes
+              if total > Source_v062.max_history_batch_bytes
               then Json.fail Corrupt_store "source history metadata exceeds capacity";
               let json = Json.parse bytes |> Disk.unwrap in
               version json "1";
@@ -412,9 +425,10 @@ let run ~sw ~fs ~random ~source ~destination =
                  Disk.ensure_directory Eio.Path.(stage_path / "history/batches"));
                Map.iteri blobs ~f:(fun ~key:hash ~data:sizes ->
                  let actual, size =
-                   Blob.copy
+                   File_content.copy
                      Eio.Path.(src / "blobs" / hash)
                      ~dst:Eio.Path.(stage_path / "blobs" / hash)
+                     ~max_bytes:Source_v062.max_blob_bytes
                    |> Disk.unwrap
                  in
                  if

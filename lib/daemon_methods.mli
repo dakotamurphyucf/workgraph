@@ -16,6 +16,7 @@ module Initialization : sig
 end
 
 val initialize : (unit, Initialization.t) Api_method.t
+val load : (unit, Daemon_load.t) Api_method.t
 val shutdown : (unit, bool) Api_method.t
 
 (** The same definitions used for routing, effect classification and discovery. *)

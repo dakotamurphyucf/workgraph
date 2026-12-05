@@ -58,6 +58,18 @@ val validate_references
   -> handoff_exists:(Id.Ticket.t -> revision:int -> bool)
   -> (unit, Problem.t) Result.t
 
+(** Check changed records of a successor. [previous] must have passed the full
+    reference check. The predicates must continue to accept every reference
+    accepted for [previous]. *)
+val validate_reference_successor
+  :  t
+  -> previous:t
+  -> ticket_exists:(Id.Ticket.t -> bool)
+  -> session_exists:(Session_id.t -> bool)
+  -> resource_version_exists:(Id.Resource.t -> revision:int -> bool)
+  -> handoff_exists:(Id.Ticket.t -> revision:int -> bool)
+  -> (unit, Problem.t) Result.t
+
 val validate_attempt_owner
   :  t
   -> Attempt.Id.t
@@ -78,8 +90,23 @@ val validate_reservation_owner
 val get_run : t -> Id.Run.t -> Record.t option
 val get_attempt : t -> Attempt.Id.t -> Attempt.t option
 val get_reservation : t -> Reservation.Name.t -> Reservation.t option
+
+(** Attempts in ascending attempt ID order, including terminal attempts. *)
 val attempts_for_ticket : t -> Id.Ticket.t -> Attempt.t list
+
+(** Nonterminal attempts grouped by ticket in this immutable snapshot. Each
+    group retains [attempts_for_ticket] order. Tickets with no active attempts
+    are absent. *)
+val active_attempts_by_ticket : t -> Attempt.t list Id.Ticket.Map.t
+
+(** Every previously registered nonterminal run retains its actor and remains
+    nonterminal. An existing run removal or actor change requires a full check. *)
+val preserves_active_owner_runs : t -> previous:t -> bool
+
 val pending_actions : t -> Runner_action.t list
+
+(** Distinct session references retained by run or attempt provenance, in
+    ascending session ID order. *)
 val session_references : t -> Session_id.t list
 
 module Liveness : sig
@@ -126,6 +153,7 @@ val runs : t -> Record.t list
 val attempts : t -> Attempt.t list
 val reservations : t -> Reservation.t list
 val pools : t -> Allocation.Definition.t list
+val has_pools : t -> bool
 val ticket_policies : t -> Allocation.Ticket_policy.t list
 
 module Start_blocker : sig

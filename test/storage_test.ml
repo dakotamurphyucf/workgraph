@@ -38,7 +38,22 @@ let%expect_test "independent current canonical bytes, digest and receipt" =
     State.empty ~workspace:(Storage.Transaction.workspace tx) ~name:"Fixture"
     |> Disk.unwrap
   in
+  let from_validated =
+    State.replay_validated state (Storage.Transaction.validated_events tx) |> Disk.unwrap
+  in
   let state = State.replay state (Storage.Transaction.events tx) |> Disk.unwrap in
+  assert (
+    String.equal
+      (Json.canonical (State.to_json state))
+      (Json.canonical (State.to_json from_validated)));
+  let payload_meter =
+    State.admission state
+    |> List.find_exn ~f:(fun meter ->
+      Admission.Limit.equal (Admission.limit meter) Planning_payload_bytes)
+  in
+  assert (
+    Admission.used payload_meter
+    = String.length (Json.canonical (Storage.Transaction.events tx)));
   print_endline
     (Json.canonical
        (State.query
@@ -98,6 +113,7 @@ let%expect_test
   in
   validate (update events "changes" (`Array [ change ]));
   validate (update events "run_id" `Null);
+  validate (update events "targets" (`Array []));
   let frozen = Storage_event.of_json events |> Disk.unwrap |> Storage_event.to_json in
   printf
     "current bytes retained: %b\n"
@@ -108,6 +124,7 @@ let%expect_test
     Corrupt_store
     Corrupt_store
     Corrupt_store
+    Invalid_argument
     Invalid_argument
     current bytes retained: true |}]
 ;;

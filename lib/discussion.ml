@@ -269,6 +269,13 @@ let since t ~target ~after =
 
 let targets t = Map.keys t.by_target
 
+let iter_added_targets t ~previous ~f =
+  Map.symmetric_diff previous.by_target t.by_target ~data_equal:(fun _ _ -> true)
+  |> Sequence.iter ~f:(function
+    | target, `Right _ -> f target
+    | _, (`Left _ | `Unequal _) -> ())
+;;
+
 let to_json t =
   `Array
     (Map.data t.entries
@@ -279,8 +286,10 @@ let to_json t =
          ]))
 ;;
 
-let search_documents t =
-  Map.data t.entries
+let search_documents ?targets t =
+  (match targets with
+   | None -> Map.data t.entries
+   | Some targets -> List.concat_map targets ~f:(entries_for_target t))
   |> List.filter_map ~f:(fun entry ->
     if entry.Entry.current.tombstone
     then None

@@ -104,6 +104,47 @@ let%expect_test "schema factoring preserves literals and existing reference scop
     |}]
 ;;
 
+let%expect_test
+    "schema factoring preserves canonical keys across shared and reordered shapes"
+  =
+  let literal =
+    Json.obj [ "$ref", Json.string "literal\n\"é"; "number", `Number "1e+01" ]
+  in
+  let fields =
+    [ "description", Json.string (String.make 500 'x')
+    ; "const", literal
+    ; "type", Json.string "object"
+    ]
+  in
+  let alpha = Json.obj fields in
+  let zeta = Json.obj (List.rev fields) in
+  let schema =
+    Json.obj
+      [ "properties", Json.obj [ "zeta", Json.obj [ "items", zeta ]; "alpha", alpha ] ]
+  in
+  let compact = Api_schema.compact schema in
+  let props = Json.field compact "properties" in
+  let name = "alpha_" ^ Json.hash (Json.canonical alpha) in
+  let expected = "#/$defs/" ^ name in
+  assert (String.equal (Json.text (Json.field (Json.field props "alpha") "$ref")) expected);
+  let items = Json.field (Json.field props "zeta") "items" in
+  assert (String.equal (Json.text (Json.field items "$ref")) expected);
+  assert (String.equal (Json.canonical schema) (Json.canonical (expand compact)));
+  let encode = Json.canonical_encoder () in
+  let check_invalid value =
+    match
+      Json.decode (fun () -> Json.canonical value), Json.decode (fun () -> encode value)
+    with
+    | Error reference, Error memoized ->
+      assert (String.equal reference.message memoized.message)
+    | _ -> failwith "expected both canonical encoders to reject invalid JSON"
+  in
+  check_invalid (Json.obj [ "const", Json.obj [ "key", `True; "key", `False ] ]);
+  check_invalid (Json.obj [ "const", `Array [ `Number "1e9999" ] ]);
+  check_invalid (Json.obj [ "const", Json.string "\255" ]);
+  assert (String.equal (encode schema) (Json.canonical schema))
+;;
+
 let%expect_test "brief discovery preserves every input and fits the initial ceiling" =
   List.iter Api_catalog.methods ~f:(fun (Api_method.Packed.Pack method_) ->
     let name = Api_method.name method_ in

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import * as d from "../../../src/core/protocol/decoders";
-import { adaptResourceChunk } from "../../../src/features/knowledge/resources/transfer";
+import { createHttpClient } from "../../../src/core/protocol/http";
+import { createResourcesClient } from "../../../src/features/knowledge/resources/client";
+import {
+  adaptResourceChunk,
+  createResourceTransfer,
+} from "../../../src/features/knowledge/resources/transfer";
 import type { ResourceChunk, ResourcePin } from "../../../src/features/knowledge/resources/types";
 import { decode } from "../../work/actions-fixtures";
 const id = (v: string) => decode(d.identifier, v),
@@ -33,6 +38,20 @@ const chunk: ResourceChunk = {
   eof: true,
 };
 describe("Resource immutable byte-range adapter", () => {
+  it("directs files over the browser memory limit to the streaming CLI", async () => {
+    const http = createHttpClient({ origin: "http://127.0.0.1", capability: "a".repeat(64) });
+    const transfer = createResourceTransfer(createResourcesClient(http));
+    const file = { ...pin, sizeBytes: dec("67108865") };
+    const result = await transfer.download(file, () => {
+      throw new Error("Oversized browser transfer began fetching bytes.");
+    });
+    expect(result).toEqual({
+      ok: false,
+      kind: "input",
+      message: "Use workgraph resource download for files over 64 MiB.",
+    });
+    transfer.dispose();
+  });
   it("adapts exact EOF to the existing worker protocol only after per-range SHA verification", async () => {
     const result = await adaptResourceChunk(pin, chunk, dec("0"));
     expect(result.ok).toBe(true);

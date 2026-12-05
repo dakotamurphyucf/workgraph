@@ -1099,18 +1099,10 @@ module Response = struct
             ; ("details_complete", if !locations <= 4 then `True else `False)
             ]
         in
-        let rec sized bytes =
-          let result =
-            Json.obj
-              [ "workspace_revision", Json.int workspace_revision
-              ; "data", value
-              ; "budget", budget bytes
-              ]
-          in
-          let actual = Api_response.encoded_size Planning_read result in
-          if actual = bytes then result, actual else sized actual
-        in
-        sized 0
+        Api_response.sized_planning_read
+          ~workspace_revision
+          ~data:value
+          ~budget:(budget 0)
       in
       let rec choose = function
         | [] ->

@@ -3,6 +3,7 @@ import base64
 import concurrent.futures
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -452,6 +453,7 @@ class Integration(unittest.TestCase):
             responses = list(pool.map(claim, ["agent1", "agent2"]))
         self.assertEqual(1, sum("result" in response for response in responses))
         winner = "agent1" if "result" in responses[0] else "agent2"
+        self.assertEqual(winner, self.context()["data"]["ticket"]["claim"]["actor_id"])
         self.assertEqual("Stale_claim", self.kind(self.mutation("ticket.complete", {"ticket_id": "a", "token": "1", "evidence": "passed"}, actor="outsider")))
         self.assertIn("result", self.mutation("ticket.release", {"ticket_id": "a", "token": "1"}, actor=winner))
         self.assertIn("result", self.mutation("ticket.claim", {"ticket_id": "a", "expected_revision": "3"}, actor="agent3"))
@@ -467,10 +469,18 @@ class Integration(unittest.TestCase):
         ]
         result = self.mutation("transaction.apply", {"operations": operations}, mutation="batch")
         self.assertIn("result", result)
+        self.assertIs(result["result"]["meta"]["durable"], True)
         self.assertEqual("1", result["result"]["meta"]["workspace_revision"])
         self.assertEqual(4, len(result["result"]["data"]["results"]))
         self.assertEqual("ticket.create", result["result"]["data"]["results"][0]["method"])
         self.assertEqual("a", result["result"]["data"]["results"][0]["data"]["ticket_id"])
+        current = self.context()
+        self.assertEqual("1", current["meta"]["workspace_revision"])
+        self.assertEqual("p", current["data"]["ticket"]["project_id"])
+        self.assertEqual(["One transaction"], [item["body"] for item in current["data"]["updates"]["items"]])
+        self.assertEqual("P", self.data("project.get", {"workspace_id": "demo", "project_id": "p"})["title"])
+        self.assertEqual("Resource in same commit", self.data("resource.read", {
+            "workspace_id": "demo", "resource_id": "r"})["text"])
         self.daemon.stop(kill=True)
         self.daemon.start()
         self.assertEqual(result, self.mutation("transaction.apply", {"operations": operations}, mutation="batch"))
@@ -905,7 +915,7 @@ class Integration(unittest.TestCase):
 
     def test_upload_bounds_actor_and_binary_corruption(self):
         params = {"workspace_id": "demo", "actor_id": "agent", "upload_id": "u"}
-        invalid = self.call("upload.begin", {**params, "size_bytes": str(64 * 1024 * 1024 + 1), "digest": "a" * 64})
+        invalid = self.call("upload.begin", {**params, "size_bytes": str(512 * 1024 * 1024 + 1), "digest": "a" * 64})
         self.assertEqual("Invalid_argument", self.kind(invalid))
         self.upload_begin("u", b"abc")
         self.assertEqual("Conflict", self.kind(self.call("upload.status", {**params, "actor_id": "other"})))
@@ -1195,7 +1205,7 @@ class Integration(unittest.TestCase):
         manifest = self.export({"workspace_id": "demo", "destination": str(root)})
         projection = root / "large-audit.bin"
         with projection.open("wb") as file:
-            file.truncate(65 * 1024 * 1024)
+            file.truncate(129 * 1024 * 1024)
         digest = hashlib.sha256()
         with projection.open("rb") as file:
             while block := file.read(256 * 1024):
@@ -1659,6 +1669,55 @@ class Integration(unittest.TestCase):
         self.assertFalse(health["workspaces"][0]["open"])
         self.assertEqual("Corrupt_store", health["workspaces"][0]["error"]["kind"])
 
+    def test_replay_checks_unmodified_dependents_before_a_repairing_suffix(self):
+        self.ticket("prerequisite")
+        self.ticket("dependent")
+        self.assertIn("result", self.mutation("dependency.add", {
+            "ticket_id": "dependent", "prerequisite_id": "prerequisite"}))
+        archived = self.mutation("ticket.archive", {
+            "ticket_id": "prerequisite", "expected_revision": "1", "archived": True})
+        self.assertEqual("Conflict", self.kind(archived))
+
+        update_params = {"ticket_id": "prerequisite", "expected_revision": "1",
+                         "title": "Intermediate"}
+        intermediate = self.mutation("ticket.update", update_params, mutation="middle")
+        self.assertIn("result", intermediate, intermediate)
+        capture = {"workspace_id": "demo", "at_revision": "4"}
+        before = self.ok("ticket.list", capture)
+        self.daemon.stop(kill=True)
+        self.daemon.start()
+        self.assertEqual(before, self.ok("ticket.list", capture))
+        self.assertEqual(intermediate, self.mutation("ticket.update", update_params, mutation="middle"))
+        self.assertIn("result", self.mutation("ticket.update", {
+            **update_params, "expected_revision": "2", "title": "Final"}))
+        self.daemon.stop()
+
+        workspace = self.root / "workspace"
+        head = workspace / "HEAD.json"
+        original_head = head.read_bytes()
+        directory = workspace / "transactions"
+        middle, final = [json.loads(next(directory.glob(f"{sequence:012}-*.json")).read_bytes())
+                         for sequence in (4, 5)]
+        changes = middle["events"]["changes"]
+        self.assertEqual(["Ticket_put"], [name for name, _ in changes])
+        changes[0][1]["archived"] = True
+
+        def write_rehashed(transaction):
+            raw = json.dumps(transaction, sort_keys=True, separators=(",", ":")).encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            (directory / f"{int(transaction['sequence']):012}-{digest}.json").write_bytes(raw)
+            return digest
+
+        final["previous"] = write_rehashed(middle)
+        # The final ticket version restores the original archive state. Even a
+        # fully rehashed chain must reject the broken earlier dependency.
+        head.write_text(json.dumps({**json.loads(original_head), "digest": write_rehashed(final)}))
+        self.daemon.start()
+        health = self.data("daemon.health", {})["workspaces"][0]
+        self.assertFalse(health["open"])
+        self.assertEqual("Conflict", health["error"]["kind"])
+        self.assertIn("archive would hide an unfinished prerequisite", health["error"]["message"])
+
     def test_recovery_rejects_rehashed_receipts_and_future_event_shapes(self):
         self.ticket()
         before = self.context()
@@ -1836,21 +1895,81 @@ class Integration(unittest.TestCase):
                 self.assertEqual(expected_id, response["id"], body)
         self.assertEqual("0", self.ok("workspace.get", {"workspace_id": "demo"})["meta"]["workspace_revision"])
 
-    def test_disconnect_after_admission_and_retry(self):
-        params = {"workspace_id": "demo", "actor_id": "agent", "mutation_id": "lost-reply",
-                  "ticket_id": "a", "title": "Persist despite disconnect"}
-        payload = json.dumps({"jsonrpc": "2.0", "workgraph_api": "0.7", "id": "disconnected", "method": "ticket.create", "params": params}).encode()
+    def test_immediate_disconnect_and_retry(self):
+        params = {"workspace_id": "demo", "actor_id": "agent", "mutation_id": "early-disconnect",
+                  "ticket_id": "a", "title": "Retry an interrupted call"}
         with socket.socket(socket.AF_UNIX) as client:
             client.connect(str(self.daemon.address))
-            client.sendall(struct.pack(">I", len(payload)) + payload)
-        # Retrying the exact same mutation is safe whether or not the first
-        # connection reached admission before it disconnected.
+            write_frame(client, {"jsonrpc": "2.0", "workgraph_api": "0.7", "id": "disconnected",
+                                 "method": "ticket.create", "params": params})
         result = self.ok("ticket.create", params)
         self.assertEqual("1", result["meta"]["workspace_revision"])
         self.daemon.stop(kill=True)
         self.daemon.start()
         self.assertEqual(result, self.ok("ticket.create", params))
         self.assertEqual("1", self.context()["meta"]["workspace_revision"])
+
+    def test_lost_mutation_reply_retry_after_restart(self):
+        params = {"workspace_id": "demo", "actor_id": "agent", "mutation_id": "lost-reply",
+                  "ticket_id": "a", "title": "Persist despite disconnect"}
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(self.daemon.address))
+            write_frame(client, {"jsonrpc": "2.0", "workgraph_api": "0.7", "id": "disconnected",
+                                 "method": "ticket.create", "params": params})
+            # Observe durable commitment on a different connection. The original
+            # connection is closed without reading any of the mutation response.
+            lookup = {key: params[key] for key in ("workspace_id", "actor_id", "mutation_id")}
+            deadline = time.monotonic() + 10
+            while True:
+                receipt = self.data("workspace.receipt", lookup)
+                if receipt["status"] == "committed":
+                    break
+                self.assertEqual("absent", receipt["status"])
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+        result = receipt["response"]
+        self.assertIs(result["meta"]["durable"], True)
+        self.assertEqual("1", result["meta"]["workspace_revision"])
+        self.assertEqual("1", self.context()["meta"]["workspace_revision"])
+        self.daemon.stop(kill=True)
+        self.daemon.start()
+        self.assertEqual(result, self.ok("ticket.create", params))
+        self.assertEqual("1", self.context()["meta"]["workspace_revision"])
+
+    @unittest.skipIf(os.geteuid() == 0, "workspace permission failure requires an unprivileged writer")
+    def test_failed_head_publication_fences_until_restart(self):
+        self.ticket()
+        root = self.root / "workspace"
+        head = root / "HEAD.json"
+        original_head = head.read_bytes()
+        original_transactions = set((root / "transactions").iterdir())
+        original_mode = stat.S_IMODE(root.stat().st_mode)
+        params = {"workspace_id": "demo", "actor_id": "agent", "mutation_id": "head-blocked",
+                  "target": {"kind": "ticket", "id": "a"}, "body": "Recover after the head write failed"}
+        lookup = {key: params[key] for key in ("workspace_id", "actor_id", "mutation_id")}
+
+        # The workspace root disallows HEAD replacement while its transactions
+        # directory remains writable. A prepared transaction can reach disk.
+        root.chmod(original_mode & ~0o222)
+        try:
+            rejected = self.call("comment.add", params)
+            self.assertEqual("Outcome_unknown", self.kind(rejected), rejected)
+        finally:
+            root.chmod(original_mode)
+        self.assertEqual(original_head, head.read_bytes())
+        self.assertEqual(1, len(set((root / "transactions").iterdir()) - original_transactions))
+        self.assertEqual("1", self.context()["meta"]["workspace_revision"])
+        self.assertEqual("Outcome_unknown", self.kind(self.call("workspace.receipt", lookup)))
+        self.assertEqual("Outcome_unknown", self.kind(self.call("comment.add", {
+            **params, "mutation_id": "while-fenced"})))
+
+        self.daemon.stop(kill=True)
+        self.daemon.start()
+        self.assertEqual("absent", self.data("workspace.receipt", lookup)["status"])
+        committed = self.ok("comment.add", params)
+        self.assertEqual("2", committed["meta"]["workspace_revision"])
+        self.assertEqual("2", self.context()["meta"]["workspace_revision"])
+        self.assertEqual(committed, self.ok("comment.add", params))
 
     def test_write_failure_preserves_published_state(self):
         self.ticket()

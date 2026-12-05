@@ -310,7 +310,7 @@ Use help METHOD for actual response fields; no universal id/status is invented.|
        --ticket-id ID.\n\
        Ticket linking is separate from publication. A failed link exits nonzero with\n\
        the exact committed publication receipt and saved retry plan; never reruns input.\n\
-       File bytes are bounded to 64MiB. Save the exact upload plan with --save-request\n\
+       File bytes are bounded to 512MiB. Save the exact upload plan with --save-request\n\
        ABS_NEW_FILE, a configured request directory, or supply a stable --mutation-id.\n\
        Retry only the saved plan with workgraph retry; changed source bytes reject.\n\
        Result paths: .result.data.resource_id; .revision is the entity guard,\n\
@@ -347,7 +347,8 @@ No automatic idle expiry; inspect upload.list and explicitly abort abandoned wor
       "retry [local helper]\n\
        Usage: workgraph retry [ABS_SOCKET] ABS_SAVED_REQUEST\n\
        [--timeout SECONDS] [--output json|text]\n\
-       --context/--socket may select transport. Retry preserves saved method, params,\n\
+       --context, --socket or --ssh may select transport. Retry preserves saved method, \
+       params,\n\
        mutation identity and attribution; parameter overrides and --self reject.\n\
        Understands saved resource upload plans. Never reruns an evidence command."
   | "serve" ->
@@ -362,7 +363,7 @@ No automatic idle expiry; inspect upload.list and explicitly abort abandoned wor
     Some
       "call [local helper]\n\
        Usage: workgraph call [ABS_SOCKET] METHOD PARAMS_JSON\n\
-       PARAMS_JSON is one object. Use --context/--socket for transport defaults.\n\
+       PARAMS_JSON is one object. Use --context, --socket or --ssh to select the endpoint.\n\
        Named parameter flags cannot be merged into the raw object. Read help METHOD\n\
        for the exact schema and skills/workgraph/references/cli-contract.md for retry \
        rules."

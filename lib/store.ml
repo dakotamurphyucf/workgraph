@@ -276,11 +276,9 @@ let finish_upload t ~id ~actor =
 let forget_upload t ~id = Upload.forget t.uploads ~id
 
 let validate_domain_history state capture =
-  let sessions = Session_store.Capture.sessions capture in
   State.validate_history
     state
-    ~session_exists:(fun id ->
-      List.exists sessions ~f:(fun session -> Session_id.equal id (Session.id session)))
+    ~session_exists:(fun id -> Option.is_some (Session_store.Capture.session capture id))
     ~event_exists:(fun ref_ -> Result.is_ok (Session_store.Capture.event capture ref_))
   |> Disk.unwrap
 ;;
@@ -359,8 +357,7 @@ let open_existing ~sw ~fs ~root =
                 let bytes = Disk.read Eio.Path.(root_path / "transactions" / name) in
                 let total_bytes = total_bytes + String.length bytes in
                 if total_bytes > Admission.Limit.maximum Planning_transaction_bytes
-                then
-                  Json.fail Corrupt_store "MVP retained transaction bytes exceed 128 MiB";
+                then Json.fail Corrupt_store "retained transaction bytes exceed 512MiB";
                 if not (String.equal (Json.hash bytes) digest)
                 then Json.fail Corrupt_store "transaction digest mismatch";
                 let tx =
@@ -384,7 +381,8 @@ let open_existing ~sw ~fs ~root =
                 ~init:(State.empty ~workspace ~name |> Disk.unwrap, String.Map.empty)
                 ~f:(fun (state, receipts) (_, _, tx) ->
                   let state =
-                    State.replay state (Storage.Transaction.events tx) |> Disk.unwrap
+                    State.replay_validated state (Storage.Transaction.validated_events tx)
+                    |> Disk.unwrap
                   in
                   let key = Storage.Transaction.key tx in
                   if Map.mem receipts key
@@ -434,8 +432,18 @@ let open_existing ~sw ~fs ~root =
             if
               Map.fold !verified ~init:0 ~f:(fun ~key:_ ~data:size total -> total + size)
               > Admission.Limit.maximum Referenced_resource_bytes
-            then Json.fail Corrupt_store "referenced blob storage exceeds 512MiB";
+            then Json.fail Corrupt_store "referenced blob storage exceeds 1GiB";
             validate_history_state state (Session_store.capture t.history |> Disk.unwrap);
+            (* After daemon exit, a replacement may be visible before its parent
+               was synced. Stabilize the validated Planning chain and HEAD before
+               serving a durable receipt under this writer lock. Transaction and
+               blob payloads installed by Workgraph were synced before rename. *)
+            if sequence > 0
+            then (
+              Platform.sync_directory (path t "blobs");
+              Platform.sync_directory (path t "transactions");
+              Disk.sync_existing (path t "HEAD.json");
+              Platform.sync_directory root_path);
             t, state)
         in
         match result with
@@ -514,15 +522,29 @@ let commit t ~prepared ~key ~request_hash =
                 ~used:t.retained_bytes
                 ~attempted:(t.retained_bytes + String.length bytes)
                 ~kind:Invalid_argument));
+      (* The current commit can reuse files it has already synchronized. A
+         pre-existing file outside that proof may be an interrupted publication. *)
+      let durable_blobs = ref String.Set.empty in
+      let verify_and_adopt_blob digest ~size_bytes =
+        ignore (verify_blob t ~digest ~size_bytes : int);
+        if not (Set.mem !durable_blobs digest)
+        then (
+          (* A complete-looking orphan can precede a failed installation sync. *)
+          Disk.sync_existing (path t ("blobs/" ^ digest));
+          Platform.sync_directory (path t "blobs");
+          durable_blobs := Set.add !durable_blobs digest)
+      in
       List.iter (State.blobs prepared) ~f:(fun (digest, bytes) ->
         let target = path t ("blobs/" ^ digest) in
         match Eio.Path.kind ~follow:false target with
-        | `Not_found -> Disk.replace target bytes
+        | `Not_found ->
+          Disk.replace target bytes;
+          durable_blobs := Set.add !durable_blobs digest
         | `Regular_file ->
-          ignore (verify_blob t ~digest ~size_bytes:(Some (String.length bytes)) : int)
+          verify_and_adopt_blob digest ~size_bytes:(Some (String.length bytes))
         | _ -> Json.fail Corrupt_store "invalid blob path");
       List.iter (State.required_blobs prepared) ~f:(fun (digest, size_bytes) ->
-        ignore (verify_blob t ~digest ~size_bytes : int));
+        verify_and_adopt_blob digest ~size_bytes);
       let digest = Json.hash bytes in
       let name = filename sequence digest in
       let target = path t ("transactions/" ^ name) in
@@ -530,7 +552,10 @@ let commit t ~prepared ~key ~request_hash =
        | `Not_found -> Disk.replace target bytes
        | `Regular_file ->
          if not (String.equal (Disk.read target) bytes)
-         then Json.fail Corrupt_store "transaction collision"
+         then Json.fail Corrupt_store "transaction collision";
+         (* The matching file is still outside the committed chain. *)
+         Disk.sync_existing target;
+         Platform.sync_directory (path t "transactions")
        | _ -> Json.fail Corrupt_store "invalid transaction path");
       let head_bytes = Json.canonical (head_json sequence (Some digest)) in
       attempted_head := true;

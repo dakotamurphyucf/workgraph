@@ -577,18 +577,10 @@ module Response = struct
             ; ("details_complete", if !locations <= 4 then `True else `False)
             ]
         in
-        let rec size returned_bytes =
-          let result =
-            Json.obj
-              [ "workspace_revision", Json.int workspace_revision
-              ; "data", value
-              ; "budget", metadata returned_bytes
-              ]
-          in
-          let actual = Api_response.encoded_size Planning_read result in
-          if Int.equal actual returned_bytes then result, actual else size actual
-        in
-        size 0
+        Api_response.sized_planning_read
+          ~workspace_revision
+          ~data:value
+          ~budget:(metadata 0)
       in
       let profiles =
         [ Int.max_value, 100

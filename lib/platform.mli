@@ -2,6 +2,10 @@
     in Eio system threads. No ordinary file IO uses Unix channels. *)
 val sync_directory : _ Eio.Path.t -> unit
 
+(** Sync an existing file through a read-only native handle. Requiring write
+    access here would prevent recovery of valid immutable entries. *)
+val sync_file : _ Eio.Path.t -> unit
+
 val lock_exclusive : _ Eio.File.rw -> bool
 val restrict_socket : string -> unit
 
@@ -12,6 +16,10 @@ val socket_path_max_bytes : unit -> int
 (** Validate an absolute, non-NUL pathname within the native byte bound before
     starting workers or attempting to connect/bind. Errors are Invalid_argument. *)
 val validate_socket_path : string -> (unit, Problem.t) result
+
+(** Verify native connects before transmission. A provider without an OS socket
+    descriptor supplies its own connect contract. *)
+val socket_connected : _ Eio.Resource.t -> bool
 
 (** Bind a validated pathname socket without Eio's pre-bind unlink hook. Native
     acquisition/bind/listen/stat calls run in a system thread; the imported Eio
@@ -34,6 +42,11 @@ module Socket_owner : sig
       bound by Workgraph. Graceful release clears the record before unlinking.
       This is cooperative local ownership, not an authentication boundary. *)
   type t
+
+  (** A socket's current native identity matches the daemon's last synchronized
+      marker. Read-only hint for bounded connection backoff. It neither acquires
+      the guard nor proves that a daemon still owns the socket. *)
+  val recognizes : fs:_ Eio.Path.t -> path:string -> bool
 
   (** Acquire before initializing a registry. Refuse held/replaced/symlink guards
       and unknown occupied paths. An abandoned socket is removed only when its
@@ -68,6 +81,8 @@ exception Broken_pipe
     Cancellation propagates. This resolves trusted local paths, not a race-proof
     filesystem security boundary. *)
 val realpath : string -> string
+
+val effective_user_id : unit -> int
 
 (** Atomic no-replacement publication primitive missing from Eio.Path. Both paths
     must be on one local filesystem. Does not sync or remove the source. *)

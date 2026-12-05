@@ -105,7 +105,7 @@ module Transaction = struct
     ; previous : string option
     ; key : string
     ; request_hash : string
-    ; events : Jsonaf.t
+    ; events : Storage_event.t
     ; response : Jsonaf.t
     }
 
@@ -115,7 +115,8 @@ module Transaction = struct
   let previous t = t.previous
   let key t = t.key
   let request_hash t = t.request_hash
-  let events t = t.events
+  let events t = Storage_event.to_json t.events
+  let validated_events t = t.events
   let response t = t.response
 
   let of_json json =
@@ -160,14 +161,6 @@ module Transaction = struct
        | `True -> ()
        | _ -> Json.fail Corrupt_store "stored receipt must be durable");
       ignore (Json.field response "result" : Jsonaf.t);
-      { json
-      ; workspace
-      ; sequence
-      ; previous
-      ; key
-      ; request_hash
-      ; events = Storage_event.to_json events
-      ; response
-      })
+      { json; workspace; sequence; previous; key; request_hash; events; response })
   ;;
 end
