@@ -141,3 +141,81 @@ Use `spread` with the first command for eight workspaces, or `pooled` with
 1,050 tickets for constrained selection. Each output includes the individual
 requests and aggregate measurements. Instrumentation timings and end-to-end
 timings came from separate runs.
+
+## Why a burst of 1,000 agents can take much longer than 500
+
+On the installed macOS ARM64 build at `9c094ec`, 500 agents averaged 0.32 s
+per ordinary request (p95 0.59 s). At 1,000 the mean was 2.47 s (p95 9.90 s).
+The oldest sampled queued request rose from 0.95 s to 20.89 s. This comparison
+also doubled workspace size. It describes the experience of these two runs,
+and does not establish a fixed slowdown per additional agent.
+
+We then held the workspace at 1,000 tickets and 2,000 comments. A diagnostic
+build timed the wait from enqueue to dispatch and the time inside dispatch
+for each individual RPC. In the 1,000-agent run we matched all 9,000 records
+to their corresponding browser-independent Unix socket requests.
+
+| Operation | Requests | Median queue wait | Median service |
+| --- | ---: | ---: | ---: |
+| Register a run | 1,000 | 11.34 s | 2.51 ms |
+| Claim work | 1,000 | 2.71 s | 2.67 ms |
+| Read ticket context | 3,000 | 1.43 s | 0.97 ms |
+| Record progress | 3,000 | 1.51 s | 2.09 ms |
+| Finish a ticket | 1,000 | 2.43 s | 3.54 ms |
+
+The dispatcher handles one planning operation at a time. A read arriving
+behind writes waits for their work, including durable publication. The time
+inside the commit worker accounted for a median 1.89 ms on progress writes.
+This timing includes validation, I/O and scheduling. It does not isolate fsync.
+A second instrumented run at 500 agents actually took longer overall under
+competing host load. The queue/service split is much more useful here than a
+ratio between the two total durations.
+
+### Which changes helped
+
+The runtime now checks changed run and attempt references, newly referenced
+discussion targets and affected ticket owners against the previous validated
+state when its existing references provably remain valid. It tracks referenced
+sessions as an immutable set and uses the history capture's session map to
+verify those references. Full validation still runs when the proof does not
+hold. This optimization applies to preparation and replay.
+
+We compared `9c094ec` with `0a2beed` in control, candidate, candidate,
+control order. The native CPU fixture contained 1,000 tickets, 2,000 comments,
+1,000 registered runs and a mixture of claimed and completed work. Each
+entry is the range of two median preparation times, with 401 samples per run.
+All 12 operations across both fixture sizes and phases produced identical
+result, event and replayed-state digests.
+
+| Operation on loaded fixture | Previous | Candidate |
+| --- | ---: | ---: |
+| Claim work | 628–659 µs | 254–257 µs |
+| Register a run | 571–587 µs | 202–203 µs |
+| Record progress | 572–596 µs | 17–18 µs |
+| Finish a ticket | 743–758 µs | 360–363 µs |
+
+The socket benchmark used fresh workspaces and the same ordering. Each run
+completed 1,000 distinct assignments, 1,000 finishes and 9,000 successful RPCs.
+
+| Measure | Previous, trials A and D | Candidate, trials B and C |
+| --- | ---: | ---: |
+| Mean ordinary request | 2.26 / 1.79 s | 1.75 / 3.17 s |
+| p95 ordinary request | 4.55 / 2.67 s | 3.52 / 4.93 s |
+| Whole workflow | 37.68 / 20.12 s | 19.57 / 29.10 s |
+| Restart the same 6,094-transaction workspace | 7.46 / 3.78 s | 4.81 / 4.02 s |
+
+The restart check compared two ticket contexts, two exact registration retries
+and the on-disk head. The stable CPU gain did not translate into a repeatable
+end-to-end gain on this shared machine. A separate ranked-ticket-index
+prototype also failed to show a consistent claim-time benefit.
+
+Two other pairs on the installed build compared simultaneous arrivals with a
+five-second ramp. Pacing eliminated all connection retries in both paced runs
+(3,625 and 3,940 in the burst runs). Mean ordinary latency still overlapped.
+Use `--arrival-window-ms 5000` with the hot workflow above to reproduce the
+arrival pattern. Keep the default zero to measure a simultaneous burst.
+
+The next high-value experiment is reducing how long unrelated reads wait
+behind durable writes. An immutable read capture needs a well-defined revision
+and bounded retention under backlog. Grouped writes need independent crash
+and exact-retry qualification before changing publication or acknowledgement.
