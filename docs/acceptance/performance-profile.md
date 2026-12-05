@@ -219,3 +219,40 @@ The next high-value experiment is reducing how long unrelated reads wait
 behind durable writes. An immutable read capture needs a well-defined revision
 and bounded retention under backlog. Grouped writes need independent crash
 and exact-retry qualification before changing publication or acknowledgement.
+
+### Further reduction in claim and finish work
+
+A second change at `cc43cc1` narrows the active-owner check when a run changes.
+It validates tickets whose claims or active attempts changed. Removing a run,
+changing its actor, or making a run terminal triggers the full check. A replay
+test strips a live claim from a transaction that also registers an unrelated
+run. Replay still rejects it, and a run with an active attempt still cannot
+become terminal.
+
+| Loaded operation at 1,000 tickets | After reference checks | After owner checks |
+| --- | ---: | ---: |
+| Claim work | 254–255 µs | 76–77 µs |
+| Register a run | 203–207 µs | 26 µs |
+| Record progress | About 17 µs | About 17 µs |
+| Finish a ticket | 354–364 µs | 181–182 µs |
+
+Each timing is a median of 701 preparations in each of two paired trials.
+The same 12 output and replay digests matched. Registration on the ready-only
+fixture cost up to 2 µs more. On the loaded fixture claim allocation fell by
+another 23%.
+
+Holding the fixture at 1,000 tickets and 2,000 comments, we ran the final
+owner checks at three client counts on the shared host. Each client finished
+a distinct ticket. These single observations include competing builds and
+should not be used to set a production latency target.
+
+| Agents | Successful RPCs | Mean ordinary | p95 ordinary | Last assignment | Whole workflow |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 | 4,500 | 0.28 s | 0.69 s | 5.99 s | 11.78 s |
+| 750 | 6,750 | 1.30 s | 2.14 s | 5.12 s | 17.43 s |
+| 1,000 | 9,000 | 4.20 s | 23.59 s | 7.09 s | 64.41 s |
+
+Across the earlier instrumented 1,000-client run, the commit worker accounted
+for 23.4 s of 31.0 s of total service, or 84% of service time for writes.
+202 commits took at least 25 ms and accounted for 8.3 s. Cutting CPU work in
+the planner helps, but users can still wait seconds behind durable writes.
