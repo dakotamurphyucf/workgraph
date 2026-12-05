@@ -1748,6 +1748,27 @@ let validate_projection ?previous ~ticket_changes t =
      List.iter changed ~f:(fun (ticket : Ticket.t) ->
        Option.iter (Map.find active ticket.id) ~f:(fun data ->
          validate_active_attempts ~key:ticket.id ~data))
+   | Some before, Some changed
+     when Agent_run.preserves_active_owner_runs t.agent_runs ~previous:before.agent_runs
+     ->
+     (* Every unchanged attempt still has the same live owner. Only the ticket
+        or the nonterminal attempt list can invalidate its previous check. *)
+     let changed_owners =
+       List.fold changed ~init:Id.Ticket.Set.empty ~f:(fun keys (ticket : Ticket.t) ->
+         if Map.mem active ticket.id then Set.add keys ticket.id else keys)
+     in
+     let changed_owners =
+       Map.fold_symmetric_diff
+         (Agent_run.active_attempts_by_ticket before.agent_runs)
+         active
+         ~data_equal:phys_equal
+         ~init:changed_owners
+         ~f:(fun keys -> function
+         | _, `Left _ -> keys
+         | key, (`Right _ | `Unequal _) -> Set.add keys key)
+     in
+     Set.iter changed_owners ~f:(fun key ->
+       validate_active_attempts ~key ~data:(Map.find_exn active key))
    | _ -> Map.iteri active ~f:validate_active_attempts);
   valid_title t.name;
   Option.iter t.settings.name ~f:valid_title;

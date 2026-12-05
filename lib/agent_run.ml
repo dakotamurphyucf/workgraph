@@ -68,6 +68,16 @@ let attempts_for_ticket t ticket =
 
 let active_attempts_by_ticket t = t.active_attempts_by_ticket
 
+let preserves_active_owner_runs t ~previous =
+  Map.symmetric_diff previous.runs t.runs ~data_equal:phys_equal
+  |> Sequence.for_all ~f:(function
+    | _, `Right _ -> true
+    | _, `Left _ -> false
+    | _, `Unequal (before, after) ->
+      Id.Actor.equal before.Record.actor after.Record.actor
+      && ((not (Status.terminal after.status)) || Status.terminal before.status))
+;;
+
 (* Validated run attachments append and validated attempt provenance is immutable. *)
 let add_session_references t sessions =
   List.fold sessions ~init:t.referenced_sessions ~f:Set.add

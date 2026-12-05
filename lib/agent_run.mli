@@ -99,6 +99,10 @@ val attempts_for_ticket : t -> Id.Ticket.t -> Attempt.t list
     are absent. *)
 val active_attempts_by_ticket : t -> Attempt.t list Id.Ticket.Map.t
 
+(** Every previously registered nonterminal run retains its actor and remains
+    nonterminal. An existing run removal or actor change requires a full check. *)
+val preserves_active_owner_runs : t -> previous:t -> bool
+
 val pending_actions : t -> Runner_action.t list
 
 (** Distinct session references retained by run or attempt provenance, in

@@ -446,3 +446,67 @@ let%expect_test
     Invalid_argument
   |}]
 ;;
+
+let%expect_test "incremental checks preserve active owner fencing and terminal rejection" =
+  let state = step (fixture ()) "ticket.create" {|{"ticket_id":"a","title":"A"}|} in
+  let selected = prepare state claim |> ok in
+  let running = State.candidate selected in
+  let terminal =
+    command
+      "run.transition"
+      {|{"target_run_id":"run","expected_revision":"1","status":"cancelled","evidence":"Stopped"}|}
+  in
+  let report_failure = function
+    | Ok _ -> failwith "accepted invalid active ownership"
+    | Error problem ->
+      printf "%s %s\n" (Problem.wire_name problem.Problem.kind) problem.message
+  in
+  report_failure (prepare running terminal);
+  let hold =
+    command "ticket.hold" {|{"ticket_id":"a","expected_revision":"2","reason":"Wait"}|}
+  in
+  let unrelated =
+    command "run.register" {|{"target_run_id":"extra","objective":"Other worker"}|}
+  in
+  let changed = prepare running (Domain_command.Batch [ hold; unrelated ]) |> ok in
+  let changed_events = State.events changed in
+  let resulting = State.replay running changed_events |> ok in
+  assert (
+    String.equal
+      (Json.canonical (State.to_json resulting))
+      (Json.canonical (State.to_json (State.candidate changed))));
+  let stripped = ref 0 in
+  let rec strip_claim = function
+    | `Object fields ->
+      Json.obj
+        (List.map fields ~f:(fun (name, value) ->
+           if String.equal name "claim"
+           then (
+             Int.incr stripped;
+             name, `Null)
+           else name, strip_claim value))
+    | `Array values -> `Array (List.map values ~f:strip_claim)
+    | value -> value
+  in
+  let corrupted = strip_claim changed_events in
+  assert (Int.equal !stripped 1);
+  report_failure (State.replay running corrupted);
+  let closed = step resulting "ticket.release" {|{"ticket_id":"a","token":"1"}|} in
+  let terminal_state = State.candidate (prepare closed terminal |> ok) in
+  let id = Id.Ticket.of_string "a" |> ok in
+  printf
+    "after release active=%d, new run count=%d\n"
+    (Option.value_map
+       (Map.find
+          (Agent_run.active_attempts_by_ticket (State.agent_runs terminal_state))
+          id)
+       ~default:0
+       ~f:List.length)
+    (List.length (Agent_run.runs (State.agent_runs terminal_state)));
+  [%expect
+    {|
+    Conflict terminal run retains an active attempt
+    Stale_claim ticket has no current claim
+    after release active=0, new run count=2
+    |}]
+;;
