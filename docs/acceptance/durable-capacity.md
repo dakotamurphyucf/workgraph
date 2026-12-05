@@ -117,6 +117,17 @@ as corrupt. One copy held the boundary resource with a shortened 512 MiB blob.
 The other held the boundary planning journal with a shortened referenced
 transaction. Startup checked raw file digests in both cases.
 
+### Integrated 256 MiB history recovery
+
+A fresh macOS registry opened the retained 457-batch history with the combined
+replay and capacity changes. Export took 37.61 s (1.41 GiB peak RSS), independent
+portable verification took 14.52 s (73 MiB), and restore into another fresh
+registry took 89.86 s (653 MiB). Opening and reading back the restored workspace
+took 37.88 s (688 MiB). All 457 file digests, both journal heads, receipt
+envelopes and the pinned final event matched. The readable and portable export
+together occupied 557,441,625 logical bytes. These timings include competing
+local jobs.
+
 ### 512 MiB History experiment
 
 A private binary raised the History guard to 512 MiB. The fixture retained

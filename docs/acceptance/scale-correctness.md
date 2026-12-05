@@ -75,8 +75,7 @@ python3 bench/fault_matrix.py "$PWD/_build/default/bin/main.exe" \
 ```
 
 This exercises process and syscall faults. Physical power-loss behavior remains
-outside these measurements. The local emulator stopped the pinned AlmaLinux 10
-x86_64 image before toolchain setup because its CPU lacked x86-64-v3 support.
+outside these measurements. The initial local emulator stopped the pinned AlmaLinux 10 x86_64 image before toolchain setup because its CPU lacked x86-64-v3 support. Later local packaging checks used QEMU with x86-64-v3 support. Native x86_64 release qualification is a separate check.
 
 The reviewed aarch64 executable was also packaged with 126 dependency notices.
 The native archive SHA-256 was

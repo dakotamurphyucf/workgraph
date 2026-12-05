@@ -7,10 +7,10 @@ five minutes of a common start signal. Mean ordinary request latency under
 sustained load should be within about 30 seconds. The measurements below include
 client queueing and connection time. Intentional waits are measured separately.
 
-The latest local profiling pass reduced mean ordinary request time to 2.16–2.19
+An earlier local profiling pass reduced mean ordinary request time to 2.16–2.19
 seconds in two matched 1,000-agent trials. Both finished all 1,000 tickets in
 under 26 seconds. The table below records the earlier qualification, including
-the remote measurements. [Matched performance and startup measurements](performance-profile.md)
+the remote measurements. A later mixed planning test on a busy host measured 4.13–5.44 seconds across two candidate runs at 1,000 clients. The final history tests cover both one long transcript and reads across multiple sessions. [Planning profile](performance-profile.md) · [History and concurrency results](history-scale.md)
 
 | Shared workspace on one daemon | Assigned and finished | Slowest assignment | Mean ordinary RPC |
 | --- | ---: | ---: | ---: |
@@ -69,7 +69,6 @@ The CLI retries transient local connect failures within its deadline. A client
 that loses a write reply must recover the exact original request.
 
 On the optimized executable the completed 1,000-ticket workspace reopened in
-4.02 seconds at the median across three local starts. Readable export of comment-heavy workspaces near
-the new planning limits used about 2.3 GB of daemon memory. Plan startup time,
+4.02 seconds at the median across three local starts. Across the expanded planning-capacity fixtures, the highest sampled daemon RSS during the fill, restart, export, verification and restore sequence was 3,454 MiB. Plan startup time,
 memory and backup disk space around the workload you intend to run.
 [Remote setup and recovery](../remote-cli.md) · [Release and upgrade notes](../releases/v0.9.0.md)
