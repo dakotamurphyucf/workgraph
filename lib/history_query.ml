@@ -18,30 +18,24 @@ let read capture ~session ~anchor ~direction ~limit ~max_bytes =
         Invalid_argument
         "history read requires limit 1..100 and budget 4KiB..1MiB";
     if anchor < 0 then Json.fail Invalid_argument "negative history anchor";
-    if
-      not
-        (List.exists (Session_store.Capture.sessions capture) ~f:(fun metadata ->
-           Session_id.equal (Session.id metadata) session))
+    if not (Session_store.Capture.has_session capture session)
     then Json.fail Not_found "session not found";
     let upper_bound = Session_store.Capture.upper_bound capture ~session in
     if anchor > upper_bound
     then Json.fail Invalid_argument "history anchor outside capture";
-    let events = Session_store.Capture.events capture ~session in
-    let candidates =
+    let first, step, available =
       match direction with
-      | After ->
-        List.filter events ~f:(fun event -> (Session_event.ref_ event).sequence > anchor)
-      | Before ->
-        List.filter events ~f:(fun event -> (Session_event.ref_ event).sequence < anchor)
-        |> List.rev
+      | After -> anchor + 1, 1, upper_bound - anchor
+      | Before -> anchor - 1, -1, Int.max 0 (anchor - 1)
       | Around ->
-        let start = Int.max 1 (anchor - (limit / 2)) in
-        List.filter events ~f:(fun event -> (Session_event.ref_ event).sequence >= start)
+        let first = Int.max 1 (anchor - (limit / 2)) in
+        first, 1, upper_bound - first + 1
     in
-    let selected = List.take candidates limit in
+    let count = Int.min limit available in
+    let captured = Session_store.Capture.to_json capture in
     let render items has_more next_anchor omitted =
       Json.obj
-        [ "capture", Session_store.Capture.to_json capture
+        [ "capture", captured
         ; "session_id", Session_id.jsonaf_of_t session
         ; "through", Json.int upper_bound
         ; "items", `Array items
@@ -50,21 +44,31 @@ let read capture ~session ~anchor ~direction ~limit ~max_bytes =
         ; "omitted_for_budget", Json.int omitted
         ]
     in
-    let rec fit acc last = function
-      | [] -> render (List.rev acc) (List.length candidates > List.length selected) last 0
-      | event :: rest ->
+    (* Project the fixed envelope once. An item's canonical length, a comma
+       after the first item, and the decimal anchor are the only varying bytes
+       in the trial response. The final response is also checked below. *)
+    let fixed = Api_response.encoded_size History (render [] true 0 0) - 1 in
+    let rec fit index items_bytes acc last =
+      if index = count
+      then render (List.rev acc) (available > count) last 0
+      else (
+        let sequence = first + (step * index) in
+        let event =
+          Session_store.Capture.event_at capture ~session ~sequence |> Option.value_exn
+        in
         let item = History_wire.event_json event in
-        let next_anchor = (Session_event.ref_ event).sequence in
-        let trial = render (List.rev (item :: acc)) true next_anchor 0 in
-        if Api_response.encoded_size History trial > max_bytes
+        let bytes =
+          items_bytes + String.length (Json.canonical item) + Bool.to_int (index > 0)
+        in
+        if fixed + bytes + String.length (Int.to_string sequence) > max_bytes
         then
-          if List.is_empty acc
+          if index = 0
           then
             Json.fail Blocked "one event metadata exceeds read budget; increase max_bytes"
-          else render (List.rev acc) true last (List.length (event :: rest))
-        else fit (item :: acc) next_anchor rest
+          else render (List.rev acc) true last (count - index)
+        else fit (index + 1) bytes (item :: acc) sequence)
     in
-    let result = fit [] anchor selected in
+    let result = fit 0 0 [] anchor in
     if Api_response.encoded_size History result > max_bytes
     then Json.fail Blocked "history read metadata exceeds budget; increase max_bytes";
     result)

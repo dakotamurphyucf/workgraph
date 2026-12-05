@@ -5,7 +5,8 @@ type t
 (** Rebuildable disk-backed lexical documents, one immutable file per event
     under .local/history-index/<identity_hash>. Search streams <=256KiB chunks
     with overlap; full searchable text is indexed, including beyond 64KiB.
-    One worker owns t. Source journal/blobs remain authoritative. *)
+    Each worker-owned index can retain up to 2MiB of verified small texts
+    across at most 2048 digests. Larger documents are searched on disk. Source journal/blobs remain authoritative. *)
 val create : fs:Eio.Fs.dir_ty Eio.Path.t -> root:string -> t
 
 val rebuild : t -> Session_store.Capture.t -> (unit, Problem.t) Result.t

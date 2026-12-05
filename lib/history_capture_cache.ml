@@ -39,7 +39,7 @@ let weight capture =
         Session_store.Capture.upper_bound capture ~session:(Session.id session))
   in
   (4 * Session_store.Capture.metadata_bytes capture)
-  + (192 * List.length (Session_store.Capture.portable_files capture))
+  + (192 * Session_store.Capture.file_count capture)
   + (256 * (List.length sessions + events))
 ;;
 

@@ -1766,9 +1766,9 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                  if not (Session_store.Capture.contains_head current head)
                  then Json.fail Conflict "history capture head is not an ancestor";
                  let capture =
-                   if Option.equal String.equal (Session_store.Capture.head current) head
-                   then current
-                   else
+                   match Session_store.Capture.recent_capture current head with
+                   | Some capture -> capture
+                   | None ->
                      Option.value
                        (History_capture_cache.find
                           history_cache

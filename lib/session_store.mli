@@ -13,6 +13,10 @@ module Capture : sig
   val head_bytes : t -> string
   val sequence : t -> int
 
+  (** Current or one of the last eight verified predecessor states. Each
+      predecessor shares immutable data and does not retain its own history. *)
+  val recent_capture : t -> string option -> t option
+
   (** Membership in the verified ancestor chain; no filesystem access. *)
   val contains_head : t -> string option -> bool
 
@@ -20,8 +24,18 @@ module Capture : sig
       not an estimate of OCaml heap size. *)
   val metadata_bytes : t -> int
 
+  val session : t -> Session_id.t -> Session.t option
   val sessions : t -> Session.t list
   val upper_bound : t -> session:Session_id.t -> int
+  val has_session : t -> Session_id.t -> bool
+
+  (** Look up a contiguous committed event by its 1-based session sequence without
+      materializing the transcript. Returns [None] outside the capture. *)
+  val event_at : t -> session:Session_id.t -> sequence:int -> Session_event.t option
+
+  (** Number of distinct portable files, including batch and blob objects. *)
+  val file_count : t -> int
+
   val events : t -> session:Session_id.t -> Session_event.t list
   val event : t -> Session.Event_ref.t -> (Session_event.t, Problem.t) Result.t
   val portable_files : t -> (string * string * int) list
@@ -67,7 +81,7 @@ val capture_at : t -> head:string option -> (Capture.t, Problem.t) Result.t
 
 (** Resolve an ancestor of an immutable capture without accessing the mutable
     journal owner. The caller must pin the root against close/restore throughout
-    this operation. Current/empty captures require no replay; older heads verify
+    this operation. Current, recent and empty captures require no replay. Cold heads verify
     their complete durable chain and blobs on the calling read worker. *)
 val resolve_capture
   :  Capture.t

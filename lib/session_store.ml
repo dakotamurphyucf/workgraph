@@ -2,12 +2,12 @@ open Core
 
 type session_state =
   { metadata : Session.t
-  ; events : Session_event.t list
+  ; events : Session_event.t Int.Map.t
   ; by_client : Session_event.t String.Map.t
   ; upper_bound : int
   }
 
-type inventory = (string * string * int) list
+type inventory = (string * int) String.Map.t
 
 module Capture = struct
   type t =
@@ -16,6 +16,8 @@ module Capture = struct
     ; sequence : int
     ; sessions : session_state Session_id.Map.t
     ; files : inventory
+    ; metadata_bytes : int
+    ; recent : t list
     ; activity : Jsonaf.t list
     }
 
@@ -23,22 +25,25 @@ module Capture = struct
   let head t = t.head
   let sequence t = t.sequence
 
+  let recent_capture t head =
+    let matches capture = Option.equal String.equal capture.head head in
+    if matches t then Some t else List.find t.recent ~f:matches
+  ;;
+
+  (* The snapshots share persistent maps. Drop each predecessor's own history to
+     bound the number of retained versions even after a long append stream. *)
+  let remember t = { t with recent = [] } :: List.take t.recent 7
+
   let contains_head t head =
     match head with
     | None -> true
     | Some digest ->
       Option.equal String.equal t.head head
-      || List.exists t.files ~f:(fun (name, _, _) ->
-        String.equal name ("history/batches/" ^ digest ^ ".json"))
+      || Map.mem t.files ("history/batches/" ^ digest ^ ".json")
   ;;
 
-  let metadata_bytes t =
-    List.sum
-      (module Int)
-      t.files
-      ~f:(fun (name, _, size) ->
-        if String.is_prefix name ~prefix:"history/batches/" then size else 0)
-  ;;
+  let metadata_bytes t = t.metadata_bytes
+  let file_count t = Map.length t.files
 
   let head_bytes t =
     History_storage.Head.create ~workspace:t.workspace ~sequence:t.sequence ~digest:t.head
@@ -54,24 +59,32 @@ module Capture = struct
       state.upper_bound)
   ;;
 
+  let has_session t id = Map.mem t.sessions id
+  let session t id = Option.map (Map.find t.sessions id) ~f:(fun state -> state.metadata)
+
   let events t ~session =
     Option.value_map (Map.find t.sessions session) ~default:[] ~f:(fun state ->
-      List.rev state.events)
+      Map.data state.events)
+  ;;
+
+  let event_at t ~session ~sequence =
+    Option.bind (Map.find t.sessions session) ~f:(fun state ->
+      Map.find state.events sequence)
   ;;
 
   let event t ref_ =
     match Map.find t.sessions ref_.Session.Event_ref.session with
     | None -> Error (Problem.create Not_found "session not found")
     | Some state ->
-      (match
-         List.find state.events ~f:(fun event ->
-           Int.equal (Session_event.ref_ event).sequence ref_.sequence)
-       with
+      (match Map.find state.events ref_.sequence with
        | None -> Error (Problem.create Not_found "event is outside committed capture")
        | Some event -> Ok event)
   ;;
 
-  let portable_files t = t.files
+  let portable_files t =
+    Map.to_alist t.files |> List.map ~f:(fun (name, (digest, size)) -> name, digest, size)
+  ;;
+
   let activity t = t.activity
 
   let to_json t =
@@ -197,20 +210,43 @@ let blob_inventory event =
 ;;
 
 let add_files files additions =
-  List.fold additions ~init:files ~f:(fun files ((name, digest, size) as entry) ->
-    match List.find files ~f:(fun (existing, _, _) -> String.equal name existing) with
-    | None -> entry :: files
-    | Some (_, existing_digest, existing_size) ->
+  List.fold additions ~init:files ~f:(fun files (name, digest, size) ->
+    match Map.find files name with
+    | None -> Map.set files ~key:name ~data:(digest, size)
+    | Some (existing_digest, existing_size) ->
       if (not (String.equal digest existing_digest)) || size <> existing_size
       then Json.fail Corrupt_store "inconsistent history inventory";
       files)
 ;;
 
-let apply capture change =
-  match Json.text (Json.field change "kind") with
-  | "create" ->
-    Json.fields change ~allowed:[ "kind"; "session" ];
-    let metadata = Session.of_json (Json.field change "session") |> Disk.unwrap in
+(* Retain decoded changes while walking the backwards hash chain. This releases
+   the frozen event envelopes before applying the batches in chronological order. *)
+type change =
+  | Create of Session.t
+  | Archive of Session_id.t
+  | Append of Session_id.t * int64 option * Session_event.t list
+
+let decode_change json =
+  match Json.text (Json.field json "kind") with
+  | "create" -> Create (Session.of_json (Json.field json "session") |> Disk.unwrap)
+  | "archive" -> Archive (Session_id.t_of_jsonaf (Json.field json "session_id"))
+  | "append" ->
+    let timestamp =
+      match Json.field json "committed_at_unix_ms" with
+      | `Null -> None
+      | value -> Some (Json.integer64 value)
+    in
+    Append
+      ( Session_id.t_of_jsonaf (Json.field json "session_id")
+      , timestamp
+      , List.map
+          (Json.list (Json.field json "events"))
+          ~f:(fun event -> Session_event.of_json event |> Disk.unwrap) )
+  | _ -> Json.fail Unsupported_version "unsupported history change kind"
+;;
+
+let apply capture = function
+  | Create metadata ->
     if not (Id.Workspace.equal capture.Capture.workspace (Session.workspace metadata))
     then Json.fail Corrupt_store "session belongs to another workspace";
     if
@@ -225,11 +261,14 @@ let apply capture change =
         Map.add_exn
           capture.sessions
           ~key:(Session.id metadata)
-          ~data:{ metadata; events = []; by_client = String.Map.empty; upper_bound = 0 }
+          ~data:
+            { metadata
+            ; events = Int.Map.empty
+            ; by_client = String.Map.empty
+            ; upper_bound = 0
+            }
     }
-  | "archive" ->
-    Json.fields change ~allowed:[ "kind"; "session_id" ];
-    let id = Session_id.t_of_jsonaf (Json.field change "session_id") in
+  | Archive id ->
     let state =
       match Map.find capture.sessions id with
       | Some state -> state
@@ -242,15 +281,7 @@ let apply capture change =
           ~key:id
           ~data:{ state with metadata = Session.archive state.metadata }
     }
-  | "append" ->
-    Json.fields
-      change
-      ~allowed:[ "kind"; "session_id"; "actor"; "run"; "events"; "committed_at_unix_ms" ];
-    ignore (Id.Actor.t_of_jsonaf (Json.field change "actor") : Id.Actor.t);
-    (match Json.field change "run" with
-     | `Null -> ()
-     | json -> ignore (Id.Run.t_of_jsonaf json : Id.Run.t));
-    let id = Session_id.t_of_jsonaf (Json.field change "session_id") in
+  | Append (id, timestamp, events) ->
     let state =
       match Map.find capture.sessions id with
       | Some state -> state
@@ -258,15 +289,6 @@ let apply capture change =
     in
     if Session.archived state.metadata
     then Json.fail Corrupt_store "append to archived session";
-    let events =
-      Json.list (Json.field change "events")
-      |> List.map ~f:(fun json -> Session_event.of_json json |> Disk.unwrap)
-    in
-    let timestamp =
-      match Json.field change "committed_at_unix_ms" with
-      | `Null -> None
-      | value -> Some (Json.integer64 value)
-    in
     let metadata =
       Session.with_last_event_at_unix_ms state.metadata timestamp |> Disk.unwrap
     in
@@ -280,7 +302,7 @@ let apply capture change =
           || Map.mem state.by_client (Session_event.client_id event)
         then Json.fail Corrupt_store "history event sequence/client identity inconsistent";
         { state with
-          events = event :: state.events
+          events = Map.add_exn state.events ~key:ref_.sequence ~data:event
         ; upper_bound = ref_.sequence
         ; by_client =
             Map.add_exn state.by_client ~key:(Session_event.client_id event) ~data:event
@@ -290,18 +312,10 @@ let apply capture change =
       sessions = Map.set capture.sessions ~key:id ~data:state
     ; files = add_files capture.files (List.concat_map events ~f:blob_inventory)
     }
-  | _ -> Json.fail Unsupported_version "unsupported history change kind"
 ;;
 
 let validate_response capture ~change ~response =
-  match Json.text (Json.field change "kind") with
-  | "create" | "archive" ->
-    let id =
-      match Json.text (Json.field change "kind") with
-      | "create" -> Session_id.t_of_jsonaf (Json.field (Json.field change "session") "id")
-      | "archive" -> Session_id.t_of_jsonaf (Json.field change "session_id")
-      | _ -> assert false
-    in
+  let validate_metadata id =
     let state = Map.find_exn capture.Capture.sessions id in
     if
       not
@@ -309,8 +323,11 @@ let validate_response capture ~change ~response =
            (Json.canonical (Json.field response "session"))
            (Json.canonical (Session.to_json state.metadata)))
     then Json.fail Corrupt_store "history receipt metadata differs from committed state"
-  | "append" ->
-    let id = Session_id.t_of_jsonaf (Json.field change "session_id") in
+  in
+  match change with
+  | Create session -> validate_metadata (Session.id session)
+  | Archive id -> validate_metadata id
+  | Append (id, _, events) ->
     let through = Capture.upper_bound capture ~session:id in
     if Json.integer (Json.field response "through") <> through
     then Json.fail Corrupt_store "history receipt watermark differs from committed state";
@@ -318,15 +335,16 @@ let validate_response capture ~change ~response =
       Json.list (Json.field response "events")
       |> List.map ~f:(fun json -> Session.Event_ref.of_json json |> Disk.unwrap)
     in
-    List.iter refs ~f:(fun ref_ ->
-      ignore (Capture.event capture ref_ |> Disk.unwrap : Session_event.t));
-    List.iter
-      (Json.list (Json.field change "events"))
-      ~f:(fun json ->
-        let ref_ = Session.Event_ref.of_json (Json.field json "ref") |> Disk.unwrap in
-        if not (List.mem refs ref_ ~equal:Session.Event_ref.equal)
-        then Json.fail Corrupt_store "history receipt omits a newly committed event")
-  | _ -> Json.fail Unsupported_version "unsupported history receipt change"
+    let sequences =
+      List.fold refs ~init:Int.Set.empty ~f:(fun seen reference ->
+        if not (Session_id.equal reference.session id)
+        then Json.fail Corrupt_store "receipt session mismatch";
+        ignore (Capture.event capture reference |> Disk.unwrap : Session_event.t);
+        Set.add seen reference.sequence)
+    in
+    List.iter events ~f:(fun event ->
+      if not (Set.mem sequences (Session_event.ref_ event).sequence)
+      then Json.fail Corrupt_store "history receipt omits a newly committed event")
 ;;
 
 let audit capture ~change ~key ~sequence ~digest =
@@ -336,18 +354,12 @@ let audit capture ~change ~key ~sequence ~digest =
     | None -> Json.fail Corrupt_store "history receipt lacks actor prefix"
   in
   let kind, id, fields =
-    match Json.text (Json.field change "kind") with
-    | "create" ->
-      let session = Session.of_json (Json.field change "session") |> Disk.unwrap in
-      "Session_created", Session.id session, []
-    | "archive" ->
-      "Session_archived", Session_id.t_of_jsonaf (Json.field change "session_id"), []
-    | "append" ->
-      let id = Session_id.t_of_jsonaf (Json.field change "session_id") in
-      let events = Json.list (Json.field change "events") in
+    match change with
+    | Create metadata -> "Session_created", Session.id metadata, []
+    | Archive id -> "Session_archived", id, []
+    | Append (id, _, events) ->
       let sequences =
-        List.map events ~f:(fun json ->
-          Json.integer (Json.field (Json.field json "ref") "sequence"))
+        List.map events ~f:(fun event -> (Session_event.ref_ event).sequence)
       in
       ( "Session_appended"
       , id
@@ -358,7 +370,6 @@ let audit capture ~change ~key ~sequence ~digest =
           , Option.value_map (List.last sequences) ~default:`Null ~f:Json.int )
         ; "through", Json.int (Capture.upper_bound capture ~session:id)
         ] )
-    | _ -> Json.fail Unsupported_version "unsupported history audit kind"
   in
   let state = Map.find_exn capture.Capture.sessions id in
   let entry =
@@ -386,7 +397,9 @@ let empty workspace =
   ; head = None
   ; sequence = 0
   ; sessions = Session_id.Map.empty
-  ; files = []
+  ; files = String.Map.empty
+  ; recent = []
+  ; metadata_bytes = 0
   ; activity = []
   }
 ;;
@@ -426,19 +439,6 @@ let recover ~fs ~root ~workspace ~sequence ~head =
           |> Disk.unwrap
           |> History_storage.Batch.to_json
         in
-        Json.fields
-          json
-          ~allowed:
-            [ "version"
-            ; "workspace_id"
-            ; "sequence"
-            ; "previous"
-            ; "key"
-            ; "request_hash"
-            ; "change"
-            ; "response"
-            ];
-        Current_format.validate History_batch json |> Disk.unwrap;
         if
           Json.integer (Json.field json "sequence") <> sequence
           || not
@@ -453,48 +453,62 @@ let recover ~fs ~root ~workspace ~sequence ~head =
         in
         let bytes_seen = bytes_seen + String.length bytes in
         if bytes_seen > Admission.Limit.maximum History_batch_bytes
-        then Json.fail Corrupt_store "history metadata exceeds 128MiB";
-        collect (sequence - 1) previous ((digest, bytes, json) :: batches) bytes_seen)
+        then Json.fail Corrupt_store "history metadata exceeds retained byte limit";
+        let batch =
+          ( digest
+          , String.length bytes
+          , Json.text (Json.field json "key")
+          , Json.text (Json.field json "request_hash")
+          , Json.field json "response"
+          , decode_change (Json.field json "change") )
+        in
+        collect (sequence - 1) previous (batch :: batches) bytes_seen)
   in
   let batches, bytes_seen = collect sequence head [] 0 in
   let capture, receipts =
     List.fold
       batches
       ~init:(empty workspace, String.Map.empty)
-      ~f:(fun (capture, receipts) (digest, bytes, json) ->
-        let key = Json.text (Json.field json "key") in
-        let request_hash = Json.text (Json.field json "request_hash") in
+      ~f:
+        (fun
+          (capture, receipts)
+          (digest, byte_length, key, request_hash, response, change) ->
         validate_receipt ~key ~request_hash;
         if Map.mem receipts key then Json.fail Corrupt_store "duplicate history receipt";
-        let response = Json.field json "response" in
-        (match Json.field response "durable" with
-         | `True -> ()
-         | _ -> Json.fail Corrupt_store "history response is not durable");
-        let capture = apply capture (Json.field json "change") in
-        validate_response capture ~change:(Json.field json "change") ~response;
+        let recent = Capture.remember capture in
+        let capture = apply capture change in
+        validate_response capture ~change ~response;
         let capture =
-          audit
-            capture
-            ~change:(Json.field json "change")
-            ~key
-            ~sequence:(capture.sequence + 1)
-            ~digest
+          audit capture ~change ~key ~sequence:(capture.sequence + 1) ~digest
         in
         let capture =
           { capture with
             head = Some digest
+          ; recent
           ; sequence = capture.sequence + 1
-          ; files =
-              add_files capture.files [ batch_name digest, digest, String.length bytes ]
+          ; files = add_files capture.files [ batch_name digest, digest, byte_length ]
+          ; metadata_bytes = capture.metadata_bytes + byte_length
           }
         in
         capture, Map.add_exn receipts ~key ~data:(request_hash, response))
   in
-  List.iter (Map.data capture.sessions) ~f:(fun state ->
-    List.iter state.events ~f:(fun event ->
-      List.iter (Session_event.blob_references event) ~f:(verify_blob_at ~fs ~root);
+  (* Many events can refer to the same content, including a payload reused as
+     searchable text. The inventory already rejected inconsistent sizes. *)
+  Map.iteri capture.files ~f:(fun ~key:name ~data:(digest, size_bytes) ->
+    if String.is_prefix name ~prefix:"blobs/"
+    then
+      verify_blob_at
+        ~fs
+        ~root
+        (Session_event.Blob_ref.create ~digest ~size_bytes |> Disk.unwrap));
+  let validated_text = String.Hash_set.create () in
+  Map.iter capture.sessions ~f:(fun state ->
+    Map.iter state.events ~f:(fun event ->
       Option.iter (Session_event.searchable_text event) ~f:(fun ref_ ->
-        History_text.validate (path ("blobs/" ^ ref_.digest)) |> Disk.unwrap)));
+        if not (Hash_set.mem validated_text ref_.digest)
+        then (
+          History_text.validate (path ("blobs/" ^ ref_.digest)) |> Disk.unwrap;
+          Hash_set.add validated_text ref_.digest))));
   capture, receipts, bytes_seen
 ;;
 
@@ -544,22 +558,22 @@ let capture t =
 
 let resolve_capture current ~fs ~root ~head =
   Disk.protect (fun () ->
-    if Option.equal String.equal (Capture.head current) head
-    then current
-    else (
-      match head with
-      | None -> empty (Capture.workspace current)
-      | Some digest ->
-        if not (Capture.contains_head current head)
-        then Json.fail Conflict "history capture head is not an ancestor";
-        let json =
-          Json.parse (Disk.read Eio.Path.(fs / root / batch_name digest)) |> Disk.unwrap
-        in
-        let sequence = Json.integer (Json.field json "sequence") in
-        let capture, _, _ =
-          recover ~fs ~root ~workspace:(Capture.workspace current) ~sequence ~head
-        in
-        capture))
+    match Capture.recent_capture current head with
+    | Some capture -> capture
+    | None ->
+      (match head with
+       | None -> empty (Capture.workspace current)
+       | Some digest ->
+         if not (Capture.contains_head current head)
+         then Json.fail Conflict "history capture head is not an ancestor";
+         let json =
+           Json.parse (Disk.read Eio.Path.(fs / root / batch_name digest)) |> Disk.unwrap
+         in
+         let sequence = Json.integer (Json.field json "sequence") in
+         let capture, _, _ =
+           recover ~fs ~root ~workspace:(Capture.workspace current) ~sequence ~head
+         in
+         capture))
 ;;
 
 let capture_at t ~head =
@@ -604,8 +618,9 @@ let commit t ~key ~request_hash ~change ~response =
             ~used:t.current.sequence
             ~attempted:sequence
             ~kind:Blocked));
-  let candidate = apply t.current change in
-  validate_response candidate ~change ~response;
+  let decoded = decode_change change in
+  let candidate = apply t.current decoded in
+  validate_response candidate ~change:decoded ~response;
   let json =
     History_storage.Batch.create
       ~workspace:t.workspace
@@ -631,11 +646,13 @@ let commit t ~key ~request_hash ~change ~response =
             ~attempted:(t.retained_bytes + String.length bytes)
             ~kind:Blocked));
   let digest = Json.hash bytes in
-  let candidate = audit candidate ~change ~key ~sequence ~digest in
+  let candidate = audit candidate ~change:decoded ~key ~sequence ~digest in
   let candidate =
     { candidate with
       head = Some digest
+    ; recent = Capture.remember t.current
     ; sequence
+    ; metadata_bytes = candidate.metadata_bytes + String.length bytes
     ; files = add_files candidate.files [ batch_name digest, digest, String.length bytes ]
     }
   in
@@ -818,18 +835,20 @@ let read_blob_range t ref_ ~offset ~length =
 
 let read_capture_blob capture ~fs ~root ref_ ~offset ~length =
   Disk.protect (fun () ->
-    if
-      not
-        (List.exists capture.Capture.files ~f:(fun (name, digest, size) ->
-           String.equal name ("blobs/" ^ ref_.Session_event.Blob_ref.digest)
-           && String.equal digest ref_.digest
-           && size = ref_.size_bytes))
-    then Json.fail Not_found "blob is outside immutable history capture";
+    (match
+       Map.find capture.Capture.files ("blobs/" ^ ref_.Session_event.Blob_ref.digest)
+     with
+     | Some (digest, size) when String.equal digest ref_.digest && size = ref_.size_bytes
+       -> ()
+     | None | Some _ -> Json.fail Not_found "blob is outside immutable history capture");
     let path = Eio.Path.(fs / root / "blobs" / ref_.digest) in
-    let digest, size = Blob.inspect path |> Disk.unwrap in
+    let digest, size, bytes =
+      File_content.inspect_range path ~max_bytes:Resource.max_blob_bytes ~offset ~length
+      |> Disk.unwrap
+    in
     if (not (String.equal digest ref_.digest)) || size <> ref_.size_bytes
     then Json.fail Corrupt_store "capture blob digest mismatch";
-    Blob.read_range path ~offset ~length |> Disk.unwrap)
+    bytes, size)
 ;;
 
 let cached_admission t =

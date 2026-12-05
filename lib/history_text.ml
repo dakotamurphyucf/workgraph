@@ -6,7 +6,13 @@ let validate path =
      | `Regular_file -> ()
      | _ -> Json.fail Corrupt_store "searchable text requires regular blob");
     Eio.Path.with_open_in path (fun file ->
-      let buffer = Cstruct.create (256 * 1024) in
+      let size = Eio.File.size file in
+      let capacity =
+        if Optint.Int63.compare size (Optint.Int63.of_int (256 * 1024)) < 0
+        then Int.max 1 (Optint.Int63.to_int size)
+        else 256 * 1024
+      in
+      let buffer = Cstruct.create capacity in
       let decoder = Uutf.decoder ~encoding:`UTF_8 `Manual in
       let rec loop () =
         match Uutf.decode decoder with

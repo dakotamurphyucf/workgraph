@@ -102,28 +102,30 @@ let payload_data (blob : Session_event.Blob_ref.t) ~offset ~length ~bytes_base64
     ]
 ;;
 
-let fit_payload blob ~offset ~requested ~max_bytes ~render =
-  if offset < 0 || offset > blob.Session_event.Blob_ref.size_bytes
+(* Relative to a zero-length item, only unescaped base64, the decimal next
+   offset, and true versus false in has_more change. This also holds when that
+   item is embedded in a batch; all surrounding JSON stays fixed. *)
+let extra_payload_bytes (blob : Session_event.Blob_ref.t) ~offset length =
+  ((length + 2) / 3 * 4)
+  + String.length (Int.to_string (offset + length))
+  - String.length (Int.to_string offset)
+  + Bool.to_int (length > 0 && offset + length = blob.size_bytes)
+;;
+
+let fit_payload (blob : Session_event.Blob_ref.t) ~offset ~requested ~available =
+  if offset < 0 || offset > blob.size_bytes
   then Json.fail Invalid_argument "history payload offset outside blob";
-  let trial length =
-    payload_data
-      blob
-      ~offset
-      ~length
-      ~bytes_base64:(String.make ((length + 2) / 3 * 4) 'A')
-    |> render
-    |> Api_response.encoded_size History
-  in
-  if trial 0 > max_bytes
-  then Json.fail Blocked "history payload metadata exceeds byte budget";
+  if available < 0 then Json.fail Blocked "history payload metadata exceeds byte budget";
+  let fits length = extra_payload_bytes blob ~offset length <= available in
   let rec fit low high =
     if low >= high
     then low
     else (
       let middle = low + ((high - low + 1) / 2) in
-      if trial middle <= max_bytes then fit middle high else fit low (middle - 1))
+      if fits middle then fit middle high else fit low (middle - 1))
   in
-  fit 0 (Int.min requested (blob.size_bytes - offset))
+  let wanted = Int.min requested (blob.size_bytes - offset) in
+  if fits wanted then wanted else fit 0 wanted
 ;;
 
 let read_payload capture ~fs ~root blob ~offset ~length =
@@ -145,10 +147,7 @@ let query capture ~fs ~root ~index ~method_ ~params =
     let result =
       match request.query with
       | History_api.Query.Session_get id ->
-        let metadata =
-          List.find (Session_store.Capture.sessions capture) ~f:(fun metadata ->
-            Session_id.equal (Session.id metadata) id)
-        in
+        let metadata = Session_store.Capture.session capture id in
         (match metadata with
          | None -> Json.fail Not_found "session not found"
          | Some metadata ->
@@ -169,31 +168,42 @@ let query capture ~fs ~root ~index ~method_ ~params =
         let selected =
           List.drop candidates offset |> fun candidates -> List.take candidates limit
         in
-        let render items =
+        let captured = Session_store.Capture.to_json capture in
+        let total = List.length candidates in
+        let render items next =
           Json.obj
-            [ "capture", Session_store.Capture.to_json capture
+            [ "capture", captured
             ; "items", `Array items
-            ; "next_offset", Json.int (offset + List.length items)
-            ; ( "has_more"
-              , if offset + List.length items < List.length candidates
-                then `True
-                else `False )
+            ; "next_offset", Json.int next
+            ; ("has_more", if next < total then `True else `False)
             ]
         in
-        let rec fit acc = function
-          | [] -> render (List.rev acc)
+        let fixed =
+          Api_response.encoded_size History (render [] offset)
+          - String.length (Int.to_string offset)
+          - if offset < total then 4 else 5
+        in
+        let rec fit acc next bytes = function
+          | [] -> render (List.rev acc) next
           | metadata :: rest ->
             let item = History_wire.session_json metadata in
+            let bytes =
+              bytes + String.length (Json.canonical item) + Bool.to_int (next > offset)
+            in
+            let following = next + 1 in
             if
-              Api_response.encoded_size History (render (List.rev (item :: acc)))
+              (fixed
+               + bytes
+               + String.length (Int.to_string following)
+               + if following < total then 4 else 5)
               > max_bytes
             then
               if List.is_empty acc
               then Json.fail Blocked "session list item exceeds budget"
-              else render (List.rev acc)
-            else fit (item :: acc) rest
+              else render (List.rev acc) next
+            else fit (item :: acc) following bytes rest
         in
-        fit [] selected
+        fit [] offset 0 selected
       | Get ref_ ->
         (match History_query.get capture ref_ |> Disk.unwrap with
          | `Object fields ->
@@ -237,14 +247,12 @@ let query capture ~fs ~root ~index ~method_ ~params =
             ; "items", `Array (Array.to_list items)
             ]
         in
-        if Api_response.encoded_size History (render ()) > max_bytes
+        let available = ref (max_bytes - Api_response.encoded_size History (render ())) in
+        if !available < 0
         then Json.fail Blocked "history payload batch metadata exceeds byte budget";
         Array.iteri blobs ~f:(fun index (event_ref, blob) ->
-          let length =
-            fit_payload blob ~offset:0 ~requested ~max_bytes ~render:(fun payload ->
-              items.(index) <- item event_ref payload;
-              render ())
-          in
+          let length = fit_payload blob ~offset:0 ~requested ~available:!available in
+          available := !available - extra_payload_bytes blob ~offset:0 length;
           items.(index)
           <- item event_ref (read_payload capture ~fs ~root blob ~offset:0 ~length));
         render ()
@@ -256,7 +264,9 @@ let query capture ~fs ~root ~index ~method_ ~params =
             Json.obj (("capture", Session_store.Capture.to_json capture) :: fields)
           | _ -> failwith "payload result must be an object"
         in
-        let length = fit_payload blob ~offset ~requested ~max_bytes ~render in
+        let empty = render (payload_data blob ~offset ~length:0 ~bytes_base64:"") in
+        let available = max_bytes - Api_response.encoded_size History empty in
+        let length = fit_payload blob ~offset ~requested ~available in
         if length = 0 && requested > 0 && offset < blob.size_bytes
         then Json.fail Blocked "history payload budget cannot fit one byte";
         read_payload capture ~fs ~root blob ~offset ~length |> render
