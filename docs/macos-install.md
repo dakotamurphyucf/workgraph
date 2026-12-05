@@ -136,7 +136,7 @@ repository tree, OCaml 5.3.0, Dune 3.21.1 and ocamlformat 0.28.1. They do not us
 or change developer switches. Linux's scheduled/manual job additionally compiles
 `bench/fault_shim.c` and runs `bench/fault_matrix.py`, a finite 60-case selection
 covering write, sync and rename boundaries before/after interception with error
-or process-exit outcomes. Its step has a 15-minute bound and preserves JSON and
-per-case daemon logs. These POSIX syscall failures establish retry/recovery
-behavior; they are not a power-loss simulation. The configured workflows must
-actually run before their results can count as qualification evidence.
+or process-exit outcomes. It also runs `bench/recovery_faults.py` to check retry
+and restart when an interrupted Planning or History publication leaves files
+visible. The step has a 15-minute bound and preserves JSON and per-case daemon
+logs. Hardware power-loss behavior requires separate qualification.

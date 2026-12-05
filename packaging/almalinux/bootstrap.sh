@@ -15,6 +15,8 @@ test "$(git -C "$repository" rev-parse HEAD)" = "$repository_commit"
 # Bubblewrap needs namespace privileges not granted to ordinary Docker builds.
 # Only this disposable container-owned opam root disables its nested sandbox.
 opam init --yes --bare --no-setup --disable-sandboxing workgraph-snapshot "$repository"
+# The local metadata checkout has no archive cache. Use opam's checksum-verified mirror.
+opam option --global 'archive-mirrors=["https://opam.ocaml.org/cache"]'
 opam switch create workgraph ocaml-base-compiler.5.3.0 --yes
 cd /opt/workgraph-deps
 # Dune is a build tool to install, not a root to exclude with --deps-only.

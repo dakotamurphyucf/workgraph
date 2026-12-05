@@ -31,6 +31,8 @@ test "$(npm --version)" = 10.9.2
 # Sandbox changes, if required by a disposable container, belong to that image's
 # own opam initialization; this native macOS path never changes host defaults.
 opam init --bare --no-setup --yes workgraph-snapshot "$owned_root/repository"
+# The local metadata checkout has no archive cache. Use opam's checksum-verified mirror.
+opam option --global 'archive-mirrors=["https://opam.ocaml.org/cache"]'
 opam switch create "$OPAMSWITCH" ocaml-base-compiler.5.3.0 --yes
 opam pin add --yes --no-action dune 3.21.1
 opam install --yes dune.3.21.1
