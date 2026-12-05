@@ -195,14 +195,15 @@ class Fixture:
 
 
 def resource(f):
-    limit = 128 * MIB
+    limit = f.args.limit_mib * MIB
+    expected_size = (f.args.resource_size_mib or f.args.limit_mib) * MIB
     source = f.root / 'source.bin'
     block = bytes(range(256)) * 1024
     with source.open('wb') as target:
-        for _ in range(limit // len(block)):
+        for _ in range(expected_size // len(block)):
             target.write(block)
     size, digest = file_identity(source)
-    assert size == limit
+    assert size == expected_size
     upload = dict(workspace_id=WORKSPACE, actor_id=ACTOR, upload_id='above', digest=digest)
     rejected = request(f.address, 'upload.begin', dict(upload, size_bytes=str(limit + 1)))
     assert rejected['error']['data']['kind'] == 'Invalid_argument', rejected
@@ -214,23 +215,23 @@ def resource(f):
                         '--actor-id', ACTOR, '--resource-id', 'asset', '--title', 'One binary resource',
                         '--file', source, '--expected-revision', '0', '--save-request', plan)['result']
         assert receipt['data']['version']['digest'] == digest
-        assert receipt['data']['version']['size_bytes'] == str(limit)
+        assert receipt['data']['version']['size_bytes'] == str(size)
     source.unlink()
     def validate():
         assert f.cli('retry', f.address, plan)['result'] == receipt
         record = f.ok('resource.get', dict(workspace_id=WORKSPACE, resource_id='asset'))['data']
         assert record['current_version']['digest'] == digest
-        assert record['current_version']['size_bytes'] == str(limit)
+        assert record['current_version']['size_bytes'] == str(size)
     download = f.root / 'download.bin'
     with f.measure('download'):
         f.cli('resource', 'download', f.address, '--workspace-id', WORKSPACE,
               '--resource-id', 'asset', '--destination', download, '--version', '1')
-        assert file_identity(download) == (limit, digest)
+        assert file_identity(download) == (size, digest)
     f.reopen_and_restore(validate)
     for path in [f.workspace / 'blobs' / digest,
                  f.root / 'export' / 'resources' / (digest + '.bin'),
                  f.root / 'restored' / 'blobs' / digest]:
-        assert file_identity(path) == (limit, digest), path
+        assert file_identity(path) == (size, digest), path
     emit(f.case, 'qualified', resources=f.meters()['referenced_resource_bytes'], sha256=digest)
 
 
@@ -303,9 +304,10 @@ def planning_payload(f):
         }) for i, size in enumerate(split(bytes_, 32, 65536))]
         return 'transaction.apply', f.mutation(f'planning-{index:05d}', operations=operations)
     meter = 'planning_payload_bytes'
+    limit = f.args.limit_mib * MIB
     with f.measure('fill'):
-        newest, used = consume_budget(f, meter, 128 * MIB, 2 * MIB, 1, params)
-    f.reopen_and_restore(lambda: f.assert_boundary(meter, used, 128 * MIB, newest))
+        newest, used = consume_budget(f, meter, limit, 2 * MIB, 1, params)
+    f.reopen_and_restore(lambda: f.assert_boundary(meter, used, limit, newest))
     emit(f.case, 'qualified', planning_payload=f.meters()[meter],
          planning_transaction=f.meters()['planning_transaction_bytes'])
 
@@ -317,9 +319,10 @@ def planning_transaction(f):
         return 'workspace.update', f.mutation(key, expected_revision=str(index),
                                              description=description, instructions=instructions, summary=summary)
     meter = 'planning_transaction_bytes'
+    limit = f.args.limit_mib * MIB
     with f.measure('fill'):
-        newest, used = consume_budget(f, meter, 256 * MIB, 3 * 65536, 2, params)
-    f.reopen_and_restore(lambda: f.assert_boundary(meter, used, 256 * MIB, newest))
+        newest, used = consume_budget(f, meter, limit, 3 * 65536, 2, params)
+    f.reopen_and_restore(lambda: f.assert_boundary(meter, used, limit, newest))
     emit(f.case, 'qualified', planning_payload=f.meters()['planning_payload_bytes'],
          planning_transaction=f.meters()[meter])
 
@@ -332,9 +335,10 @@ def history(f):
                   for i, size in enumerate(split(bytes_, 128, 4064))]
         return 'session.append', f.mutation(f'history-{index:05d}', session_id='transcript', events=events)
     meter = 'history_batch_bytes'
+    limit = f.args.limit_mib * MIB
     with f.measure('fill'):
-        newest, used = consume_budget(f, meter, 128 * MIB, 128 * 4064, 1, params)
-    f.reopen_and_restore(lambda: f.assert_boundary(meter, used, 128 * MIB, newest))
+        newest, used = consume_budget(f, meter, limit, 128 * 4064, 1, params)
+    f.reopen_and_restore(lambda: f.assert_boundary(meter, used, limit, newest))
     emit(f.case, 'qualified', history_batches=f.meters()[meter], history_commits=f.meters()['history_commits'])
 
 
@@ -344,7 +348,17 @@ def main():
     parser.add_argument('directory', type=Path)
     parser.add_argument('case', choices=['resource', 'planning-payload', 'planning-transaction', 'history'])
     parser.add_argument('--baseline', type=Path)
+    parser.add_argument('--limit-mib', type=int, help='Expected candidate ceiling for this case.')
+    parser.add_argument('--resource-size-mib', type=int, help='Exercise a smaller unsplit resource.')
     args = parser.parse_args()
+    if args.limit_mib is None:
+        args.limit_mib = {'resource': 512, 'planning-payload': 256,
+                          'planning-transaction': 512, 'history': 256}[args.case]
+    if args.limit_mib < 1:
+        parser.error('--limit-mib must be positive')
+    if args.resource_size_mib is not None and (
+            args.case != 'resource' or not 1 <= args.resource_size_mib <= args.limit_mib):
+        parser.error('--resource-size-mib is resource-only and must fit the expected limit')
     args.binary = args.binary.resolve(strict=True)
     args.baseline = args.baseline.resolve(strict=True) if args.baseline else None
     root = args.directory.resolve()

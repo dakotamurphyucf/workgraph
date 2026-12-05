@@ -563,8 +563,8 @@ proof of actual storage-device power-loss behavior.
 Current local-service ceilings include: 4MiB wire frames and authoritative planning JSON,
 JSON nesting 64, titles512 UTF-8 bytes, most planning text 64 KiB, 10000 tickets, 1000 projects,
 1000 milestones/actors/labels, 100 custom statuses, 100 labels or related links per ticket,
-10000 resources and 100 links per resource, 100000 planning transactions, 128 MiB resolved event
-data and 256 MiB stored planning transaction bytes per workspace. Specialized families have
+10000 resources and 100 links per resource, 100000 planning transactions, 256 MiB resolved event
+data and 512 MiB stored planning transaction bytes per workspace. Specialized families have
 their own limits stated inline. These are admission bounds, not measured capacity targets.
 Smaller query pages may be needed before a frame/byte budget is exhausted. The registry is
 bounded to 4 MiB and never evicts receipts. There is no automatic blob garbage collection,

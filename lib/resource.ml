@@ -57,7 +57,7 @@ module Change = struct
   [@@deriving sexp, jsonaf]
 end
 
-let max_blob_bytes = 128 * 1024 * 1024
+let max_blob_bytes = 512 * 1024 * 1024
 let require condition kind message = if not condition then Json.fail kind message
 
 let validate_filename filename =
@@ -121,7 +121,7 @@ let validate_version (v : Version.t) =
     require
       (n >= 0 && n <= max_blob_bytes)
       Invalid_argument
-      "resource size must be 0..128MiB");
+      "resource size must be 0..512MiB");
   validate_filename v.filename;
   validate_mime v.mime_type
 ;;

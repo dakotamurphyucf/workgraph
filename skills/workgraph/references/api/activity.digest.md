@@ -1173,15 +1173,15 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
       "maxItems": 200,
       "type": "array"
     },
-    "current_version_77ce627e96590e090d1812579d41139243384fe24b283d54f76d84d75b878163": {
+    "current_version_31d561f27a38472e4989f0212ee8532f7437205a4a38f50e1e60bfa69ac7b214": {
       "allOf": [
         {
-          "$ref": "#/$defs/current_version_af1e0ac9fe76ce26c144ee82707ac8c2e1b67ea5b1277c653927a667c719079e"
+          "$ref": "#/$defs/current_version_be24fbae72499fb9da2b93125ea81ccbf3da450d94859ad84b26b5068d9d1ec5"
         }
       ],
       "description": "Immutable content version, independent of resource metadata revision; filename and MIME validated."
     },
-    "current_version_af1e0ac9fe76ce26c144ee82707ac8c2e1b67ea5b1277c653927a667c719079e": {
+    "current_version_be24fbae72499fb9da2b93125ea81ccbf3da450d94859ad84b26b5068d9d1ec5": {
       "additionalProperties": false,
       "properties": {
         "actor_id": {
@@ -1225,7 +1225,7 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "134217728"
+              "x-maximumDecimal": "536870912"
             },
             {
               "type": "null"
@@ -2303,73 +2303,6 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
       ],
       "type": "object"
     },
-    "item_2d476b25a0f505065d7041d7f5c6b3113c915c4b486eee69ec84dd335a474120": {
-      "oneOf": [
-        {
-          "$ref": "#/$defs/item_bf7479e30fe1db47f9da6e27247fc944b2d09b9e778a55c2723c256a0e78bbfa"
-        },
-        {
-          "$ref": "#/$defs/item_e9d830ef259dc645f61f438b23c3be35e979b02f5f57f7f8f436ffdae77ffbb5"
-        },
-        {
-          "$ref": "#/$defs/item_cd8df8b53c68fdc3e77e52918fb74a864f166fb1426ec8f6af6bca8312498272"
-        },
-        {
-          "$ref": "#/$defs/item_f7aea47dd0c13a099f821dbf34948d27128cc3c7c07780e6635f72f846fca9ab"
-        },
-        {
-          "$ref": "#/$defs/item_5cf357b349de12392ea79fc3ff9ad09dc4c9a40dfe3f412d62dbfb46a2489ea5"
-        },
-        {
-          "$ref": "#/$defs/item_127973e2029faf12bbe127cba761a47af54e50e32ed44bd8c3c869e4377a33e5"
-        },
-        {
-          "$ref": "#/$defs/item_747272463296e4ba6fa7ffdaf4df09d07040cbe1450d0510652638276048f885"
-        },
-        {
-          "$ref": "#/$defs/item_6dc505b7a7ffc5c606f61f3d46d9df77e25214ff53e9fda084e8e8be17dc9865"
-        },
-        {
-          "$ref": "#/$defs/item_7eb985417dad6f908619ee8d5d63a8c96acb2248fce1a033d055dec9c1d9d7e2"
-        },
-        {
-          "$ref": "#/$defs/item_6d8364cb3900bd489a6e82b66598acd29d8370b594d704cccd22dd81836bd626"
-        },
-        {
-          "$ref": "#/$defs/item_2f16d94ce8168d2a52e73082b39c4cf9b624b43f915806fe52360d6a70b33447"
-        },
-        {
-          "$ref": "#/$defs/item_0b282b3e4e0eb728b17ece86aef213cf622daaa057da3bf9cd54e3de17d8358e"
-        },
-        {
-          "$ref": "#/$defs/item_849f7cb09c20016933b8e39bf01fa7e582cea475a0d9bb8edd6af0f60f542a6f"
-        },
-        {
-          "$ref": "#/$defs/item_72775a9490a621cce6d34e015057dec89fa20c3b8fffd8e8eb71eed3d18cdae9"
-        },
-        {
-          "$ref": "#/$defs/item_8ffd993d81c82d2610582173696dc03a16c1cca9cdae0ccdb58b6f3162f03f3a"
-        },
-        {
-          "$ref": "#/$defs/item_753aed05047c8dbcded8b29d44d43b2c25b83528f2064d001b3815f75f594f6b"
-        },
-        {
-          "$ref": "#/$defs/item_a7aa3052ad6c80422578fa18b9f97057410c4fcd183b45e811d5ae8c0128924b"
-        },
-        {
-          "$ref": "#/$defs/item_82681983a6497c1a95543ee8095f716b9ef55e3c80070ff159b8528cf5c27862"
-        },
-        {
-          "$ref": "#/$defs/item_ce92ed071a00c1362fd2f2111c7f4d5397212ac168a6be4255e15e84986c8c18"
-        },
-        {
-          "$ref": "#/$defs/item_aab643cf638ac45daa97d7e792938fca40e67e8545532c6231e52470631dd8c9"
-        },
-        {
-          "$ref": "#/$defs/item_56f4e1be2fa971aef5cc69e1a563e2df994a41cfd8dbe8688f88620d40344f2f"
-        }
-      ]
-    },
     "item_2f16d94ce8168d2a52e73082b39c4cf9b624b43f915806fe52360d6a70b33447": {
       "additionalProperties": false,
       "properties": {
@@ -2399,6 +2332,14 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
         "clipped_fields"
       ],
       "type": "object"
+    },
+    "item_4db744f1b7a35733601c06bcf5eedd03840542664c42e17f66b7224baa562e30": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/item_f24029c9e60d287036b74d2c87ef344c1da79beb3b5e3b78406090130bcd8c6d"
+        }
+      ],
+      "description": "Validated cooperative coordination record."
     },
     "item_56f4e1be2fa971aef5cc69e1a563e2df994a41cfd8dbe8688f88620d40344f2f": {
       "additionalProperties": false,
@@ -2880,7 +2821,7 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
       ],
       "type": "object"
     },
-    "item_e9d830ef259dc645f61f438b23c3be35e979b02f5f57f7f8f436ffdae77ffbb5": {
+    "item_dc743a1e2ffd0073f13af754a5d05596e1173251a0316c2a4fc282a41003c755": {
       "additionalProperties": false,
       "properties": {
         "clipped_fields": {
@@ -2891,7 +2832,7 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
           "type": "string"
         },
         "record": {
-          "$ref": "#/$defs/record_8f9fc9b1f01efc1cbb4cd568f1be04e0eb8647415628f75193c8acb64cdc9142"
+          "$ref": "#/$defs/record_dc56f376ca0d9b12c59375cd7416c2c4194dba7194982a9b869457097b9492df"
         },
         "sources": {
           "$ref": "#/$defs/sources_6b2f1a6550a1089b3c08c719f64e17d6d64a2d4c0f0aca173126f782e6afc3c7"
@@ -2910,13 +2851,72 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
       ],
       "type": "object"
     },
-    "item_f65ba31b8934c1572fb5795c42e9b9600c1b88ab44e79df1d7d2adf856280c86": {
-      "allOf": [
+    "item_f24029c9e60d287036b74d2c87ef344c1da79beb3b5e3b78406090130bcd8c6d": {
+      "oneOf": [
         {
-          "$ref": "#/$defs/item_2d476b25a0f505065d7041d7f5c6b3113c915c4b486eee69ec84dd335a474120"
+          "$ref": "#/$defs/item_bf7479e30fe1db47f9da6e27247fc944b2d09b9e778a55c2723c256a0e78bbfa"
+        },
+        {
+          "$ref": "#/$defs/item_dc743a1e2ffd0073f13af754a5d05596e1173251a0316c2a4fc282a41003c755"
+        },
+        {
+          "$ref": "#/$defs/item_cd8df8b53c68fdc3e77e52918fb74a864f166fb1426ec8f6af6bca8312498272"
+        },
+        {
+          "$ref": "#/$defs/item_f7aea47dd0c13a099f821dbf34948d27128cc3c7c07780e6635f72f846fca9ab"
+        },
+        {
+          "$ref": "#/$defs/item_5cf357b349de12392ea79fc3ff9ad09dc4c9a40dfe3f412d62dbfb46a2489ea5"
+        },
+        {
+          "$ref": "#/$defs/item_127973e2029faf12bbe127cba761a47af54e50e32ed44bd8c3c869e4377a33e5"
+        },
+        {
+          "$ref": "#/$defs/item_747272463296e4ba6fa7ffdaf4df09d07040cbe1450d0510652638276048f885"
+        },
+        {
+          "$ref": "#/$defs/item_6dc505b7a7ffc5c606f61f3d46d9df77e25214ff53e9fda084e8e8be17dc9865"
+        },
+        {
+          "$ref": "#/$defs/item_7eb985417dad6f908619ee8d5d63a8c96acb2248fce1a033d055dec9c1d9d7e2"
+        },
+        {
+          "$ref": "#/$defs/item_6d8364cb3900bd489a6e82b66598acd29d8370b594d704cccd22dd81836bd626"
+        },
+        {
+          "$ref": "#/$defs/item_2f16d94ce8168d2a52e73082b39c4cf9b624b43f915806fe52360d6a70b33447"
+        },
+        {
+          "$ref": "#/$defs/item_0b282b3e4e0eb728b17ece86aef213cf622daaa057da3bf9cd54e3de17d8358e"
+        },
+        {
+          "$ref": "#/$defs/item_849f7cb09c20016933b8e39bf01fa7e582cea475a0d9bb8edd6af0f60f542a6f"
+        },
+        {
+          "$ref": "#/$defs/item_72775a9490a621cce6d34e015057dec89fa20c3b8fffd8e8eb71eed3d18cdae9"
+        },
+        {
+          "$ref": "#/$defs/item_8ffd993d81c82d2610582173696dc03a16c1cca9cdae0ccdb58b6f3162f03f3a"
+        },
+        {
+          "$ref": "#/$defs/item_753aed05047c8dbcded8b29d44d43b2c25b83528f2064d001b3815f75f594f6b"
+        },
+        {
+          "$ref": "#/$defs/item_a7aa3052ad6c80422578fa18b9f97057410c4fcd183b45e811d5ae8c0128924b"
+        },
+        {
+          "$ref": "#/$defs/item_82681983a6497c1a95543ee8095f716b9ef55e3c80070ff159b8528cf5c27862"
+        },
+        {
+          "$ref": "#/$defs/item_ce92ed071a00c1362fd2f2111c7f4d5397212ac168a6be4255e15e84986c8c18"
+        },
+        {
+          "$ref": "#/$defs/item_aab643cf638ac45daa97d7e792938fca40e67e8545532c6231e52470631dd8c9"
+        },
+        {
+          "$ref": "#/$defs/item_56f4e1be2fa971aef5cc69e1a563e2df994a41cfd8dbe8688f88620d40344f2f"
         }
-      ],
-      "description": "Validated cooperative coordination record."
+      ]
     },
     "item_f7aea47dd0c13a099f821dbf34948d27128cc3c7c07780e6635f72f846fca9ab": {
       "additionalProperties": false,
@@ -5661,11 +5661,11 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
         }
       ]
     },
-    "record_1b54227af294373d8ba5a107b80165050a6cc019f1a8943e4374144bcf5adf48": {
+    "record_0c9abcf78ef91793d71b96803c2cafc263cea3a7f0a80c3a815f0d281e827d3f": {
       "additionalProperties": false,
       "properties": {
         "current_version": {
-          "$ref": "#/$defs/current_version_77ce627e96590e090d1812579d41139243384fe24b283d54f76d84d75b878163"
+          "$ref": "#/$defs/current_version_31d561f27a38472e4989f0212ee8532f7437205a4a38f50e1e60bfa69ac7b214"
         },
         "metadata": {
           "$ref": "#/$defs/metadata_047e642d38d480d252dc604b894a5533fc4c2c6d0183b6a73b144d137193187e"
@@ -6983,14 +6983,6 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
       ],
       "type": "object"
     },
-    "record_8f9fc9b1f01efc1cbb4cd568f1be04e0eb8647415628f75193c8acb64cdc9142": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/record_1b54227af294373d8ba5a107b80165050a6cc019f1a8943e4374144bcf5adf48"
-        }
-      ],
-      "description": "Current resource summary; identity, version, digest and counts remain complete under byte fitting."
-    },
     "record_9de27e60e5313f0700499908cb3263e1a2678451c86209ca10b0222034901c2e": {
       "allOf": [
         {
@@ -7181,6 +7173,14 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
         }
       ],
       "description": "Exact public communication record; bounded views disclose omissions separately."
+    },
+    "record_dc56f376ca0d9b12c59375cd7416c2c4194dba7194982a9b869457097b9492df": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/record_0c9abcf78ef91793d71b96803c2cafc263cea3a7f0a80c3a815f0d281e827d3f"
+        }
+      ],
+      "description": "Current resource summary; identity, version, digest and counts remain complete under byte fitting."
     },
     "record_ec03cc9c904b586cbb1f2cbb86c829f5f08ad8ec1c17ecb1ea7294645f479eef": {
       "allOf": [
@@ -9511,7 +9511,7 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
                         "x-maximumDecimal": "4611686018427387903"
                       },
                       "item": {
-                        "$ref": "#/$defs/item_f65ba31b8934c1572fb5795c42e9b9600c1b88ab44e79df1d7d2adf856280c86"
+                        "$ref": "#/$defs/item_4db744f1b7a35733601c06bcf5eedd03840542664c42e17f66b7224baa562e30"
                       },
                       "workspace_revision": {
                         "allOf": [
@@ -9547,7 +9547,7 @@ For preconditions and a small example, run `workgraph help activity.digest`. Use
             },
             "outstanding_requests": {
               "items": {
-                "$ref": "#/$defs/item_f65ba31b8934c1572fb5795c42e9b9600c1b88ab44e79df1d7d2adf856280c86"
+                "$ref": "#/$defs/item_4db744f1b7a35733601c06bcf5eedd03840542664c42e17f66b7224baa562e30"
               },
               "maxItems": 100,
               "type": "array"

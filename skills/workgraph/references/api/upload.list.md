@@ -529,12 +529,12 @@ For preconditions and a small example, run `workgraph help upload.list`. Use `--
                               "received": {
                                 "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                                 "type": "string",
-                                "x-maximumDecimal": "134217728"
+                                "x-maximumDecimal": "536870912"
                               },
                               "size_bytes": {
                                 "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                                 "type": "string",
-                                "x-maximumDecimal": "134217728"
+                                "x-maximumDecimal": "536870912"
                               },
                               "upload_id": {
                                 "allOf": [

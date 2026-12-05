@@ -359,7 +359,7 @@ let open_existing ~sw ~fs ~root =
                 let bytes = Disk.read Eio.Path.(root_path / "transactions" / name) in
                 let total_bytes = total_bytes + String.length bytes in
                 if total_bytes > Admission.Limit.maximum Planning_transaction_bytes
-                then Json.fail Corrupt_store "retained transaction bytes exceed 256MiB";
+                then Json.fail Corrupt_store "retained transaction bytes exceed 512MiB";
                 if not (String.equal (Json.hash bytes) digest)
                 then Json.fail Corrupt_store "transaction digest mismatch";
                 let tx =
@@ -383,7 +383,8 @@ let open_existing ~sw ~fs ~root =
                 ~init:(State.empty ~workspace ~name |> Disk.unwrap, String.Map.empty)
                 ~f:(fun (state, receipts) (_, _, tx) ->
                   let state =
-                    State.replay state (Storage.Transaction.events tx) |> Disk.unwrap
+                    State.replay_validated state (Storage.Transaction.validated_events tx)
+                    |> Disk.unwrap
                   in
                   let key = Storage.Transaction.key tx in
                   if Map.mem receipts key
@@ -433,7 +434,7 @@ let open_existing ~sw ~fs ~root =
             if
               Map.fold !verified ~init:0 ~f:(fun ~key:_ ~data:size total -> total + size)
               > Admission.Limit.maximum Referenced_resource_bytes
-            then Json.fail Corrupt_store "referenced blob storage exceeds 512MiB";
+            then Json.fail Corrupt_store "referenced blob storage exceeds 1GiB";
             validate_history_state state (Session_store.capture t.history |> Disk.unwrap);
             t, state)
         in

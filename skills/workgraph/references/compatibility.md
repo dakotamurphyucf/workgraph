@@ -108,7 +108,7 @@ The wire decimal parser accepts the nonnegative signed 64-bit range, 0 through
 9223372036854775807. Native-domain conversion is checked separately. Supported
 runtime builds are 64-bit; native counters cannot exceed 4611686018427387903.
 Operational bounds are smaller: 100000 workspace transactions, 128 commands per
-transaction, 128MiB resource files, 64MiB history blobs, and the documented
+transaction, 512MiB resource files, 64MiB history blobs, and the documented
 per-field/query limits. Values outside a field's supported range are rejected;
 arithmetic never relies on accepting the
 full int64 range for a sequence or allocation. JSON-RPC error codes and numeric

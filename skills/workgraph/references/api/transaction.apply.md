@@ -17352,7 +17352,7 @@ For preconditions and a small example, run `workgraph help transaction.apply`. U
                                           {
                                             "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                                             "type": "string",
-                                            "x-maximumDecimal": "134217728"
+                                            "x-maximumDecimal": "536870912"
                                           },
                                           {
                                             "type": "null"

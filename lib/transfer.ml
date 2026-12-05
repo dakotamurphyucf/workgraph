@@ -257,7 +257,7 @@ module Upload_plan = struct
             "upload plan requires version, digest and size together"
       in
       if size_bytes > Resource.max_blob_bytes
-      then Json.fail Invalid_argument "upload exceeds 128MiB";
+      then Json.fail Invalid_argument "upload exceeds 512MiB";
       let upload = stable_upload ~actor ~mutation ~resource ~digest ~size_bytes in
       (match
          Json.optional params "transfer_version", Json.optional params "upload_id"

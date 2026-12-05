@@ -915,7 +915,7 @@ class Integration(unittest.TestCase):
 
     def test_upload_bounds_actor_and_binary_corruption(self):
         params = {"workspace_id": "demo", "actor_id": "agent", "upload_id": "u"}
-        invalid = self.call("upload.begin", {**params, "size_bytes": str(128 * 1024 * 1024 + 1), "digest": "a" * 64})
+        invalid = self.call("upload.begin", {**params, "size_bytes": str(512 * 1024 * 1024 + 1), "digest": "a" * 64})
         self.assertEqual("Invalid_argument", self.kind(invalid))
         self.upload_begin("u", b"abc")
         self.assertEqual("Conflict", self.kind(self.call("upload.status", {**params, "actor_id": "other"})))

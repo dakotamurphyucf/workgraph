@@ -56,8 +56,8 @@ class Pin:
             raise CacheError("Invalid_argument", "version must be a positive canonical content version")
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise CacheError("Invalid_argument", "digest must be 64 lowercase SHA-256 characters")
-        if len(size_bytes) > 9 or not re.fullmatch(r"0|[1-9][0-9]*", size_bytes) or int(size_bytes) > 128 * 1024 * 1024:
-            raise CacheError("Invalid_argument", "size_bytes must be canonical 0..134217728 bytes")
+        if len(size_bytes) > 9 or not re.fullmatch(r"0|[1-9][0-9]*", size_bytes) or int(size_bytes) > 512 * 1024 * 1024:
+            raise CacheError("Invalid_argument", "size_bytes must be canonical 0..536870912 bytes")
         return cls(socket, workspace_id, resource_id, version, digest, int(size_bytes))
 
     def as_json(self):

@@ -35,7 +35,7 @@ digest mismatch remains an error; the UI never substitutes current content.
 
 The browser fetches bounded chunks at the same capture, validates their identity,
 range and digest, and verifies the complete file before enabling **Download
-verified file** for files up to 64 MiB. Files up to 128 MiB can be listed and
+verified file** for files up to 64 MiB. Files up to 512 MiB can be listed and
 managed in the library. Use `workgraph resource download` to retrieve and verify
 the complete contents of files over 64 MiB. Rendering uses a bounded preview;
 a partial preview is labeled and its download is distinct from the complete

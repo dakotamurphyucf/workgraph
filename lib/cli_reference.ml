@@ -310,7 +310,7 @@ Use help METHOD for actual response fields; no universal id/status is invented.|
        --ticket-id ID.\n\
        Ticket linking is separate from publication. A failed link exits nonzero with\n\
        the exact committed publication receipt and saved retry plan; never reruns input.\n\
-       File bytes are bounded to 128MiB. Save the exact upload plan with --save-request\n\
+       File bytes are bounded to 512MiB. Save the exact upload plan with --save-request\n\
        ABS_NEW_FILE, a configured request directory, or supply a stable --mutation-id.\n\
        Retry only the saved plan with workgraph retry; changed source bytes reject.\n\
        Result paths: .result.data.resource_id; .revision is the entity guard,\n\

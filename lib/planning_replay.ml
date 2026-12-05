@@ -632,11 +632,7 @@ let apply_event t = function
     { t with resources = Map.set t.resources ~key:id ~data:resource }
 ;;
 
-let audit_payload previous current payload changes =
-  let _, captures =
-    List.fold_map changes ~init:previous ~f:(fun state change ->
-      apply_event state change, (state, change))
-  in
+let audit_targets previous current captures =
   let direct =
     List.concat_map captures ~f:(fun (before, change) ->
       match change with
@@ -727,27 +723,16 @@ let audit_payload previous current payload changes =
         [ Entity_ref.Project m.Milestone.project ])
     | Workspace | Project _ | Resource _ -> []
   in
-  let targets =
-    Entity_ref.Workspace
-    :: List.concat_map direct ~f:(fun target ->
-      target :: (parents previous target @ parents current target))
-    |> List.dedup_and_sort ~compare:Entity_ref.compare
-  in
-  match payload with
-  | `Object fields ->
-    Json.obj (fields @ [ "targets", `Array (List.map targets ~f:Entity_ref.jsonaf_of_t) ])
-  | _ -> assert false
+  Entity_ref.Workspace
+  :: List.concat_map direct ~f:(fun target ->
+    target :: (parents previous target @ parents current target))
+  |> List.dedup_and_sort ~compare:Entity_ref.compare
 ;;
 
-let replay t payload =
+let replay_validated t wire =
   Json.decode (fun () ->
-    let wire =
-      match Storage_event.of_json payload with
-      | Ok wire -> wire
-      | Error error -> raise (Json.Decode_error error)
-    in
     let payload = Storage_event.to_json wire in
-    expected (Json.integer (Json.field payload "revision")) (t.revision + 1);
+    expected (Storage_event.revision wire) (t.revision + 1);
     let events =
       try List.map (Json.list (Json.field payload "changes")) ~f:Event.t_of_jsonaf with
       | Jsonaf_kernel.Conv.Of_jsonaf_error (exn, _) ->
@@ -761,6 +746,7 @@ let replay t payload =
               state
               pending_completion
               (pending_paths : Claim_path_transition.t option)
+              captures
       = function
       | [] ->
         require
@@ -771,7 +757,7 @@ let replay t payload =
           (Option.is_none pending_completion)
           Corrupt_store
           "ticket completion lacks immutable evidence";
-        state
+        state, List.rev captures
       | event :: remaining ->
         let pending_paths =
           let open Claim_path_transition in
@@ -1142,9 +1128,10 @@ let replay t payload =
           (apply_event state event)
           pending_completion
           pending_paths
+          ((state, event) :: captures)
           remaining
     in
-    let state = apply_resolved t None None events in
+    let state, captures = apply_resolved t None None [] events in
     validate_successor ~previous:t state;
     List.iter events ~f:(function
       | Event.Project_put project when Domain_command.Status.equal project.status Done ->
@@ -1193,7 +1180,23 @@ let replay t payload =
          | Ok () -> ()
          | Error error -> raise (Json.Decode_error error))
       | _ -> ());
-    let retained_bytes = t.retained_bytes + String.length (Json.canonical payload) in
+    let targets = audit_targets t state captures in
+    let target_array = `Array (List.map targets ~f:Entity_ref.jsonaf_of_t) in
+    let audit =
+      match payload with
+      | `Object fields -> Json.obj (fields @ [ "targets", target_array ])
+      | _ -> assert false
+    in
+    let activity_index, audit_size =
+      Planning_lineage.Index.append_with_size t.activity_index ~event:audit
+      |> unwrap_domain
+    in
+    (* Validated payloads have required object fields and exclude [targets]. The
+       canonical audit adds one comma, the field key, a colon and its value. *)
+    let extra_bytes =
+      String.length ",\"targets\":" + String.length (Json.canonical target_array)
+    in
+    let retained_bytes = t.retained_bytes + audit_size - extra_bytes in
     if retained_bytes > Admission.Limit.maximum Planning_payload_bytes
     then
       raise
@@ -1203,21 +1206,18 @@ let replay t payload =
               ~used:t.retained_bytes
               ~attempted:retained_bytes
               ~kind:Invalid_argument));
-    let audit = audit_payload t state payload events in
     let activity_by_target =
-      List.fold
-        (Json.list (Json.field audit "targets"))
-        ~init:t.activity_by_target
-        ~f:(fun index json ->
-          Map.update index (Entity_ref.t_of_jsonaf json) ~f:(fun previous ->
-            audit :: Option.value previous ~default:[]))
+      List.fold targets ~init:t.activity_by_target ~f:(fun index target ->
+        Map.update index target ~f:(fun previous ->
+          audit :: Option.value previous ~default:[]))
     in
     { state with
       revision = t.revision + 1
     ; activity = audit :: t.activity
     ; activity_by_target
-    ; activity_index =
-        Planning_lineage.Index.append t.activity_index ~event:audit |> unwrap_domain
+    ; activity_index
     ; retained_bytes
     })
 ;;
+
+let replay t payload = Result.bind (Storage_event.of_json payload) ~f:(replay_validated t)

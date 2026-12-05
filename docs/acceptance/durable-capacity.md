@@ -1,13 +1,13 @@
 # Durable workspace capacity
 
-One immutable resource version accepts up to 128 MiB. The daemon stores it as one
+One immutable resource version accepts up to 512 MiB. The daemon stores it as one
 file named by its SHA-256 digest. The standalone CLI hashes, stages and retrieves
 it in ranges of at most 256 KiB. A successful finish acknowledges the planning
 receipt after durable publication, and its exact saved plan can recover that
 receipt after the source file is removed.
 
-The workspace retains up to 128 MiB of resolved planning payloads, 256 MiB of
-encoded planning transactions, and 128 MiB of encoded history batches. These are
+The workspace retains up to 256 MiB of resolved planning payloads, 512 MiB of
+encoded planning transactions, and 256 MiB of encoded history batches. These are
 independent cumulative limits. Receipts take space in their owning chain. The
 versions, hashes and retry identity in the storage format are unchanged. The
 explicit offline 0.6.2 migration continues to enforce that release's source bounds.
@@ -17,13 +17,13 @@ explicit offline 0.6.2 migration continues to enforce that release's source boun
 | Owner | Bounds | What reaches the bound |
 | --- | --- | --- |
 | Socket and command decoding | 4 MiB per frame or ordinary JSON document, depth 64. Most query budgets are 4 KiB–1 MiB. | Encoded requests and responses, including Base64, punctuation and metadata. CLI collection can stop after 1,000 pages or 64 MiB of accumulated JSON. |
-| Planning | 128 expanded operations, 4 MiB per encoded transaction, 100,000 retained transactions, 128 MiB of resolved payloads and 256 MiB of encoded transactions. | The resolved payload cap counts admitted changes and their envelopes. The stored cap also counts the durable response, receipt identity and chain metadata. The transaction count includes receipt-bearing commands with small event bodies. |
+| Planning | 128 expanded operations, 4 MiB per encoded transaction, 100,000 retained transactions, 256 MiB of resolved payloads and 512 MiB of encoded transactions. | The resolved payload cap counts admitted changes and their envelopes. The stored cap also counts the durable response, receipt identity and chain metadata. The transaction count includes receipt-bearing commands with small event bodies. |
 | Planning entities | 10,000 tickets, resources and fact keys per category, 1,000 projects, milestones, actors and labels per category, 100 custom statuses, 100 labels per ticket and 100 links per resource. Fact versions share 16 MiB retained value bytes. | Retained state, including archived entities and retained versions where the owner counts them. Fields and relationship counts have individual schema limits. |
-| History | 128 events per append, 4 MiB per encoded batch, 1,000,000 retained commits, 128 MiB retained encoded batch metadata, 4 KiB provenance per event. | Batches include exact receipts and event references. Inline content has a 16 MiB logical append limit, with the wire frame binding earlier on a single socket request. A payload, searchable-text blob or attachment can be up to 64 MiB. An event can pin a larger resource as a resource version. |
-| Resource transfer and storage | 128 MiB per resource version, 256 KiB per range, eight concurrent stages and 256 MiB reserved staging per workspace, 512 MiB distinct referenced resource bytes. | Declared sizes occupy staging headroom until finish, abort or restart. Deduplicated resource blob references include retained versions. Unreferenced files and history-only blobs can occupy additional disk. Inline `resource.put_text` uses its 64 KiB field cap. |
+| History | 128 events per append, 4 MiB per encoded batch, 1,000,000 retained commits, 256 MiB retained encoded batch metadata, 4 KiB provenance per event. | Batches include exact receipts and event references. Inline content has a 16 MiB logical append limit, with the wire frame binding earlier on a single socket request. A payload, searchable-text blob or attachment can be up to 64 MiB. An event can pin a larger resource as a resource version. |
+| Resource transfer and storage | 512 MiB per resource version, 256 KiB per range, eight concurrent stages and 512 MiB reserved staging per workspace, 1 GiB distinct referenced resource bytes. | Declared sizes occupy staging headroom until finish, abort or restart. Deduplicated resource blob references include retained versions. Unreferenced files and history-only blobs can occupy additional disk. Inline `resource.put_text` uses its 64 KiB field cap. |
 | Portable export | 1 GiB per listed file, 4 GiB aggregate listed file bytes, 64 MiB manifest, 500,000 verified tree nodes and up to eight active jobs. The writer also reserves inventory headroom with a 499,990-file guard. | Readable projections and portable files both count. A resource occupies one portable copy and one readable-export copy. The export verifier hashes listed files before restore replays canonical transactions and history. An export-all restore request can map up to 1,000 workspace roots. |
 | Registry and administration | 4 MiB total registry JSON, including jobs, roots, receipts, and outstanding intents. Full responses still have the socket frame bound. | Registry receipts and completed job records remain in the local registry. A retry reuses its original identity. Portable restore recovers workspace receipts with their chains; local registry receipts live in the registry that accepted them. |
-| Browser companion | 64 MiB per staged resource and per complete browser download, with 128 MiB of retained staged sources. | The browser assembles whole verified files in memory. Core resources up to 128 MiB remain listable and manageable. Retrieve files over 64 MiB with the standalone CLI. |
+| Browser companion | 64 MiB per staged resource and per complete browser download, with 128 MiB of retained staged sources. | The browser assembles whole verified files in memory. Core resources up to 512 MiB remain listable and manageable. Retrieve files over 64 MiB with the standalone CLI. |
 
 The next constraint depends on workload shape. Resource-heavy workloads can reach
 reserved staging or distinct referenced bytes first. Large planning receipts can
@@ -48,13 +48,57 @@ python3 bench/durable_capacity.py "$PWD/_build/default/bin/main.exe" \
 Repeat with fresh paths and cases `planning-payload`, `planning-transaction`, and
 `history`. The driver checks the exact ceiling, refusal at one byte above it,
 old and boundary receipt replay after restart and restore, and export verification.
+Use `--limit-mib` to reproduce a prior ceiling with its matching executable.
+The resource case can also check a smaller unsplit file with `--resource-size-mib`.
 The resource case independently hashes the source, CLI download, export and restored
 blob. `daemon_peak_rss_bytes` is sampled with `ps` every 100 ms, with bytes in the
 process's resident set. Disk measurements count regular file sizes and allocated
 blocks. Phase times include requests and subprocess checks executed during that
 phase.
 
-## Observed on macOS 14.5 ARM64
+## Expanded ceilings measured on macOS 14.5 ARM64
+
+The earlier binary at `bbbc7110f457983dafe67d42b905e97a13682860` seeded both a
+planning receipt and a History receipt in each workspace. Its SHA-256 was
+`ac5ee6f2d55064590b60e383b84ebb2d101944c840e36b848d5ae65d69b9f5b2`. The
+capacity test binary had SHA-256
+`4cc6750a72f245bfdca96fa16ce0b824e426c7a9f5504990c6dc430cad4b29b6`.
+The old and boundary receipts matched exactly after restart and restore, and the
+planning and History heads matched in the workspace, export and restored root.
+The guards refused a one-byte excess over each new limit.
+
+| Fixture | Fill or upload | Restart | Export | Verify | Restore and open | Peak daemon RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 MiB resource | 48.49 s | 2.26 s | 5.01 s | 4.48 s | 16.69 s | 119 MiB |
+| 512 MiB resource | 59.75 s | 8.58 s | 25.45 s | 14.59 s | 38.96 s | 124 MiB |
+| 256 MiB resolved planning | 19.25 s | 10.11 s | 29.70 s | 14.91 s | 56.84 s | 3,022 MiB |
+| 512 MiB encoded planning | 87.02 s | 29.54 s | 20.00 s | 7.70 s | 60.88 s | 3,454 MiB |
+| 256 MiB encoded History | 97.02 s | 21.81 s | 8.49 s | 5.07 s | 62.14 s | 2,513 MiB |
+
+The single-file 512 MiB download took 67.25 seconds. Its independent SHA-256 was
+`c047731a3c134f3d34286d608e9c173027d50f43ab9d2064f3c360939977e908`. The
+256 MiB file downloaded in 34.13 seconds with SHA-256
+`486cc817b95d853d3c357ff283b204c0144bd255e73fe2deb1389493b257e3c0`.
+Two distinct 512 MiB resource files reached exactly 1 GiB of referenced bytes.
+Publishing a third one-byte file failed with the `referenced_resource_bytes`
+meter and left the planning head unchanged. The two-file export verified and
+restored both digests with a peak daemon RSS of 139 MiB during the check.
+
+The resolved planning fixture retained 268,877,031 encoded transaction bytes.
+The encoded planning fixture reached 536,870,912 bytes with 268,302,974 resolved
+bytes across 1,366 transactions. The History fixture reached 268,435,456 bytes of
+encoded metadata in 457 batches. The runs used a shared 32 GiB host with other
+local jobs active. The peaks include export, verification and restore.
+
+| Fixture | Workspace logical / allocated | Export logical / allocated | Restored logical / allocated |
+| --- | ---: | ---: | ---: |
+| 512 MiB resource | 536,874,205 / 537,952,256 | 1,073,755,203 / 1,074,610,176 | 536,874,735 / 538,738,688 |
+| 256 MiB resolved planning | 268,878,211 / 269,348,864 | 1,614,595,954 / 1,645,924,352 | 268,878,751 / 269,348,864 |
+| 512 MiB encoded planning | 536,872,093 / 541,601,792 | 805,804,387 / 810,926,080 | 536,872,634 / 541,601,792 |
+| 256 MiB encoded History | 268,436,769 / 268,513,280 | 557,441,625 / 566,435,840 | 268,437,297 / 268,513,280 |
+| 1 GiB referenced resources | 1,073,746,374 / 1,074,044,928 | 2,147,501,429 / 2,157,535,232 | 1,073,746,915 / 1,099,993,088 |
+
+## Earlier ceilings measured on macOS 14.5 ARM64
 
 The baseline was built from `3098a0cf394003560bda8543e19f9ca81d12bda0`
 with executable SHA-256 `9970832f42b6ca6d05dbff6ea698d99d9bd98f4914477143cc45213d96250612`.

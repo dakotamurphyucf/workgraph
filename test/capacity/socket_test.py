@@ -114,12 +114,12 @@ class CapacityTest(unittest.TestCase):
         self.assertEqual(self.health()['capacity']['highest_severity'], 'warning')
         self.create('bytes')
         for index in range(4):
-            self.write('upload.begin', 'bytes', upload_id='large-' + str(index), size_bytes=str(64 * 1024 * 1024),
+            self.write('upload.begin', 'bytes', upload_id='large-' + str(index), size_bytes=str(128 * 1024 * 1024),
                        digest=hashlib.sha256(b'x').hexdigest())
         rejected = self.call('upload.begin', {'workspace_id': 'bytes', 'actor_id': 'operator', 'upload_id': 'extra',
                                              'size_bytes': '1', 'digest': hashlib.sha256(b'x').hexdigest()}, failure=True)
         self.assertEqual(rejected['details']['meter'], 'reserved_upload_bytes')
-        self.assertEqual(rejected['details']['attempted'], str(256 * 1024 * 1024 + 1))
+        self.assertEqual(rejected['details']['attempted'], str(512 * 1024 * 1024 + 1))
 
     def test_selected_rollover_preserves_context_without_inherited_authority(self):
         self.create()

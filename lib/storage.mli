@@ -39,5 +39,10 @@ module Transaction : sig
   val key : t -> string
   val request_hash : t -> string
   val events : t -> Jsonaf.t
+
+  (** Expose the validated event envelope so replay can reuse its attribution
+      and version checks. The original JSON is available through [events]. *)
+  val validated_events : t -> Storage_event.t
+
   val response : t -> Jsonaf.t
 end

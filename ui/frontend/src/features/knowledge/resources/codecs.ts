@@ -36,8 +36,8 @@ const bounded = (maximum: number) =>
   );
 export const resourceSizeCodec = c.refine(
   d.decimal,
-  (value) => BigInt(value) <= 134_217_728n,
-  "resource byte count at most 128 MiB",
+  (value) => BigInt(value) <= 536_870_912n,
+  "resource byte count at most 512 MiB",
 );
 const filename = c.refine(
   bounded(255),

@@ -30,6 +30,9 @@ module Index : sig
   val revision : t -> int
   val append : t -> event:Jsonaf.t -> (t, Problem.t) Result.t
 
+  (** Also return the number of canonical bytes in the audit entry. *)
+  val append_with_size : t -> event:Jsonaf.t -> (t * int, Problem.t) Result.t
+
   (** Read retained digests without hashing the corresponding audit entries. *)
   val with_checkpoint
     :  t

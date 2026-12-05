@@ -45,8 +45,8 @@ let%expect_test
     ; "", "0"
     ; "aA==", "-1"
     ; "aA==", "01"
-    ; "aA==", "134217727"
-    ; "aA==", "134217728"
+    ; "aA==", "536870911"
+    ; "aA==", "536870912"
     ]
     ~f:(fun (encoded, offset) ->
       report Upload_api.Chunk_request.codec (bytes encoded offset));

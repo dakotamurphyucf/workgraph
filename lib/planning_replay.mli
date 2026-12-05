@@ -7,3 +7,10 @@ open Core
 val apply_event : Planning_state.t -> Planning_state.Event.t -> Planning_state.t
 
 val replay : Planning_state.t -> Jsonaf.t -> (Planning_state.t, Problem.t) Result.t
+
+(** Apply an already decoded storage event envelope. Domain transition and
+    successor validation still run, including for intermediate commits. *)
+val replay_validated
+  :  Planning_state.t
+  -> Storage_event.t
+  -> (Planning_state.t, Problem.t) Result.t

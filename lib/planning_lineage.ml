@@ -10,10 +10,14 @@ let through t = t.through
 let digest t = t.digest
 let initial_digest = Json.hash "workgraph-feed-lineage-v1"
 
-let append_digest ~next ~previous event =
+let encode_event ~next event =
   if Json.integer (Json.field event "revision") <> next
   then Json.fail Corrupt_store "audit prefix revisions are not contiguous";
-  Json.hash (previous ^ Json.canonical event)
+  Json.canonical event
+;;
+
+let extend_digest ~previous bytes =
+  Digestif.SHA256.(digestv_string [ previous; bytes ] |> to_hex)
 ;;
 
 let validate_capture ~through ~checkpoint =
@@ -32,7 +36,8 @@ let with_checkpoint activity ~through ~checkpoint =
         match entries with
         | [] -> Json.fail Corrupt_store "audit prefix unavailable"
         | event :: rest ->
-          let digest = append_digest ~next ~previous:digest event in
+          let bytes = encode_event ~next event in
+          let digest = extend_digest ~previous:digest bytes in
           let observed =
             if Option.exists checkpoint ~f:(Int.equal next) then Some digest else observed
           in
@@ -61,14 +66,18 @@ module Index = struct
   let empty = { tip = { through = 0; digest = initial_digest }; entries = Int.Map.empty }
   let revision t = t.tip.through
 
-  let append t ~event =
+  let append_with_size t ~event =
     Json.decode (fun () ->
       let through = revision t + 1 in
-      let digest = append_digest ~next:through ~previous:t.tip.digest event in
-      { tip = { through; digest }
-      ; entries = Map.set t.entries ~key:through ~data:(digest, event)
-      })
+      let bytes = encode_event ~next:through event in
+      let digest = extend_digest ~previous:t.tip.digest bytes in
+      ( { tip = { through; digest }
+        ; entries = Map.set t.entries ~key:through ~data:(digest, event)
+        }
+      , String.length bytes ))
   ;;
+
+  let append t ~event = Result.map (append_with_size t ~event) ~f:fst
 
   let digest_at t through =
     if through = revision t

@@ -121,6 +121,11 @@ val blobs : prepared -> (string * string) list
     targets captured at commit time, including both sides of project moves. *)
 val replay : t -> Jsonaf.t -> (t, Problem.t) Result.t
 
+(** Reuse the storage decoder's envelope validation when replaying a verified
+    transaction. Applies the same domain transitions and successor validation
+    as [replay]. *)
+val replay_validated : t -> Storage_event.t -> (t, Problem.t) Result.t
+
 (** Lists default to 50 items (maximum 100); subsequent offsets require the
     observed workspace revision. Ready work is ordered by priority (1..4, then
     unspecified 0), creation order (including within a batch), then ID. Other lists

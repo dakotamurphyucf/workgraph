@@ -330,8 +330,8 @@ A failed metadata revision check can leave such an orphan and no visible version
 You may retry finish with corrected metadata and a new mutation ID while the upload
 remains live. Publication is currently a standalone mutation, outside batch groups.
 
-Limits are 128 MiB per file, eight active uploads and 256 MiB reserved upload bytes
-per workspace, and 512 MiB of distinct referenced blob bytes. Resource history and
+Limits are 512 MiB per file, eight active uploads and 512 MiB reserved upload bytes
+per workspace, and 1 GiB of distinct referenced blob bytes. Resource history and
 orphan blobs are retained; the referenced-byte limit is not a total disk quota.
 Streaming verification, export and downloads use buffers no larger than 256 KiB.
 Empty files and arbitrary non-UTF-8 bytes are supported. Multiple resources may
@@ -578,8 +578,8 @@ Process-kill tests do not prove hardware power-loss behavior.
 Current bounds: 4 MiB wire frames/authoritative JSON files, nesting depth 64, 512-byte titles,
 64 KiB text bodies, 10,000 tickets, 1,000 projects/milestones/actors/labels,
 100 custom statuses, 100 labels per ticket, 10,000 resources and 100 links per resource,
-100,000 transactions, 128 MiB
-resolved event data and 256 MiB stored transaction bytes per workspace. The limits
+100,000 transactions, 256 MiB
+resolved event data and 512 MiB stored transaction bytes per workspace. The limits
 are enforced to bound the local service, not measured capacity claims. Large responses
 require smaller query pages. There is no history pruning or blob garbage collection.
 The [durable capacity qualification](acceptance/durable-capacity.md) lists the

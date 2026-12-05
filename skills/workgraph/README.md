@@ -1309,8 +1309,8 @@ rollover, not silent pruning or an automatic migration.
   old data with its matching executable. New registries, contexts and journals are separate.
 - Planning and history have separate lifetime admission limits and named meters;
   inspect `workspace.metrics`. Current named maxima include 100000 planning commits,
-  256MiB planning transaction bytes, 128MiB planning payload bytes, 1000000 history
-  commits and 128MiB history batch bytes. The original guide's roughly 40000 writes
+  512MiB planning transaction bytes, 256MiB planning payload bytes, 1000000 history
+  commits and 256MiB history batch bytes. The original guide's roughly 40000 writes
   and 50000 events were average-size estimates against byte budgets, not count
   limits. Other resource/fact/upload meters apply independently; no retained data
   is silently deleted.
