@@ -92,3 +92,13 @@ including invalid or stale filters and a constrained response budget. Another
 facts, archived targets, current and tombstoned comments, scope-wide counts,
 and pagination. The focused tests compare first-match byte offsets against the
 original matcher and verify stable source ties under either ordering path.
+
+## Standalone API schema discovery
+
+The standalone CLI now reuses canonical encodings of shared schema subtrees
+inside a single full-catalog request. On macOS ARM64 the median user CPU time
+for three full `workgraph schema` calls fell from 8.20 to 2.62 seconds.
+Median peak RSS rose from 195 to 281 MiB. The command produced byte-identical
+output against a control built with the same API limits. Individual-method
+queries and task-oriented discovery remain available when a client needs less
+than the full catalog.

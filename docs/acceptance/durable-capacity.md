@@ -126,6 +126,11 @@ took 96.32 seconds and sampled 3.40 GiB of daemon RSS. Restore and open took
 188.34 seconds. Export recorded the highest RSS at 4.38 GiB. The production
 History limit for this qualification is 256 MiB.
 
+Reopening that same experimental 512 MiB fixture with the improved history
+replay took 70.47 seconds at a sampled 1.23 GiB peak RSS. Both durable heads
+and receipt replay matched. This second measurement covers restart only.
+The export and restore figures above were measured on the earlier build.
+
 ## Earlier ceilings measured on macOS 14.5 ARM64
 
 The baseline was built from `3098a0cf394003560bda8543e19f9ca81d12bda0`

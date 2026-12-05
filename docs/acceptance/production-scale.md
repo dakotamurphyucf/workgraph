@@ -53,6 +53,8 @@ work, resource use and commands for reproducing each measurement.
 - [Local workflow, parked observers, dependency fanout and recovered state](scale-workload.md)
 - [Remote workflow, network failures and authenticated client recovery](remote-scale.md)
 - [Larger workspace limits, restore verification, disk and peak memory](durable-capacity.md)
+- [History read latency, concurrent readers and journal startup](history-scale.md)
+- [Planning search latency, memory allocation and scope](search-scale.md)
 - [Claim races, atomicity, exact receipts and Linux syscall failures](scale-correctness.md)
 
 ## Operating implications
