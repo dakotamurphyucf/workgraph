@@ -1,8 +1,10 @@
 """Path ownership and real bootstrap readiness, including detached child lifetime."""
 import concurrent.futures
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import struct
 import subprocess
@@ -14,6 +16,25 @@ import unittest
 
 EXE = Path(sys.argv.pop(1)).resolve()
 FIXTURE = Path(sys.argv.pop(1)).resolve()
+
+
+def process_parents():
+    proc = Path("/proc")
+    if sys.platform == "linux" and proc.is_dir():
+        # Read live parent PIDs without adding another process launch to the race.
+        parents = {}
+        for status in proc.glob("[0-9]*/status"):
+            try:
+                lines = status.read_bytes().splitlines()
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            for line in lines:
+                if line.startswith(b"PPid:"):
+                    parents[int(status.parent.name)] = int(line.split()[1])
+                    break
+        return parents
+    rows = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True)
+    return {int(pid): int(parent) for pid, parent in (row.split() for row in rows.splitlines())}
 
 
 class StartupTest(unittest.TestCase):
@@ -294,34 +315,64 @@ class StartupTest(unittest.TestCase):
         observed = {}
 
         def observe_tree(cli):
-            deadline = time.monotonic() + .4
-            while time.monotonic() < deadline:
-                rows = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True)
-                parents = {int(pid): int(parent) for pid, parent in
-                           (row.split() for row in rows.splitlines())}
+            deadline = time.monotonic() + 8
+            while cli.poll() is None and time.monotonic() < deadline:
+                parents = process_parents()
                 supervisors = [pid for pid, parent in parents.items() if parent == cli.pid]
                 if len(supervisors) == 1:
                     children = [pid for pid, parent in parents.items() if parent == supervisors[0]]
                     if len(children) == 1:
-                        observed.update(supervisor=supervisors[0], daemon=children[0])
+                        observed.update(supervisor=supervisors[0], daemon=children[0],
+                                        chain_observed_at=time.monotonic())
                         return
                 time.sleep(.01)
-            self.fail("did not observe exact CLI/supervisor/daemon process chain")
 
-        before = time.monotonic()
         response = self.init(address, registry, executable=FIXTURE, env=env, timeout=".5",
                              observer=observe_tree)
-        self.assertNotEqual(0, response.returncode)
-        self.assertLess(time.monotonic() - before, 2)
-        self.assertIn("startup deadline exceeded", response.stdout)
-        self.assertIn("daemon may still start", response.stdout)
-        self.assertFalse((self.root / "context.json").exists())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(observed["supervisor"], 0)
-        os.kill(observed["daemon"], 0)
-        # The exact child survives; no supervisor remains to leak or kill it.
-        self.ready(address)
-        os.kill(observed["daemon"], 0)
+        try:
+            self.assertNotEqual(0, response.returncode)
+            self.assertIn("startup deadline exceeded", response.stdout)
+            self.assertIn("daemon may still start", response.stdout)
+            self.assertFalse((self.root / "context.json").exists())
+            self.assertTrue(observed, "did not observe exact CLI/supervisor/daemon process chain")
+            self.assertLess(time.monotonic() - observed["chain_observed_at"], 2)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(observed["supervisor"], 0)
+            os.kill(observed["daemon"], 0)
+            self.detached_daemon_request(address, "daemon.health")
+            os.kill(observed["daemon"], 0)
+        finally:
+            try:
+                self.detached_daemon_request(address, "daemon.shutdown")
+            except Exception:
+                if "daemon" in observed:
+                    with suppress(ProcessLookupError):
+                        os.kill(observed["daemon"], signal.SIGTERM)
+                raise
+            finally:
+                self.sockets.remove(address)
+
+    def detached_daemon_request(self, address, method):
+        # Verify the detached daemon over its real socket without launching a second CLI.
+        payload = json.dumps({"jsonrpc": "2.0", "workgraph_api": "0.7", "id": "bootstrap-test",
+                              "method": method, "params": {}}).encode()
+        frame = struct.pack(">I", len(payload)) + payload
+        deadline = time.monotonic() + 8
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(min(1, remaining))
+                    client.connect(str(address))
+                    client.sendall(frame)
+                    with client.makefile("rb") as reader:
+                        size, = struct.unpack(">I", reader.read(4))
+                        response = json.loads(reader.read(size))
+                self.assertEqual("bootstrap-test", response["id"])
+                self.assertIn("result", response)
+                return
+            except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                time.sleep(.02)
+        self.fail(f"detached daemon did not answer {method}: " + (self.root / "bootstrap.log").read_text())
 
     def test_registry_failure_is_visible_in_bootstrap_diagnostics(self):
         address, registry = self.root / "s", self.root / "registry"
