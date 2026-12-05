@@ -52,6 +52,9 @@ def options():
     parser.add_argument("--rounds", type=int, default=2, help="Context/progress pairs per agent.")
     parser.add_argument("--work-ms", type=int, default=0,
                         help="Mean non-RPC work time per round with deterministic 50–150%% jitter.")
+    parser.add_argument("--arrival-window-ms", type=int, default=0,
+                        help="Spread agent starts evenly over this window in hot, spread and pooled "
+                             "workflows. Zero starts all agents together.")
     parser.add_argument("--fixture-comments", type=int, default=2, help="Preseeded comments per ticket.")
     parser.add_argument("--fanout", type=int, default=256)
     parser.add_argument("--wait-counts", type=int, nargs="+", default=[0, 63, 64, 80])
@@ -74,6 +77,9 @@ def options():
         parser.error("rounds and fanout must be positive and fixture-comments nonnegative")
     if args.work_ms < 0 or args.connect_retries < 0:
         parser.error("work-ms and connect-retries must be nonnegative")
+    if args.arrival_window_ms < 0 or (args.arrival_window_ms and args.scenario not in
+                                      ("all", "hot", "spread", "pooled")):
+        parser.error("arrival-window-ms requires a nonnegative window for an agent workflow")
     if not (0 < args.wait_settle_ms < args.wait_ms <= 25000
             and math.isfinite(args.rpc_timeout) and args.rpc_timeout > args.wait_ms / 1000
             and all(count >= 0 for count in args.wait_counts)):
@@ -480,8 +486,15 @@ async def traffic(rpc, daemon, args, report, topology, has_daemon_load):
     monitor = asyncio.create_task(daemon.sample_rss(rss, finished))
     load = LoadSampler(rpc, has_daemon_load, "agent_burst")
     measure_load = asyncio.create_task(load.run(finished))
+
+    async def start_agent(agent):
+        if args.arrival_window_ms and len(agents) > 1:
+            offset = args.arrival_window_ms * agent.index / (len(agents) - 1)
+            await asyncio.sleep(max(0, offset - milliseconds(began)) / 1000)
+        await agent.work(args.rounds, args.work_ms)
+
     try:
-        await asyncio.gather(*(agent.work(args.rounds, args.work_ms) for agent in agents))
+        await asyncio.gather(*(start_agent(agent) for agent in agents))
         elapsed_ms = milliseconds(began)
     finally:
         finished.set()
