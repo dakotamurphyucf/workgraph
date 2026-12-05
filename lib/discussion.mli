@@ -89,4 +89,6 @@ val since : t -> target:Entity_ref.t -> after:int -> Jsonaf.t list
 val targets : t -> Entity_ref.t list
 
 val to_json : t -> Jsonaf.t
-val search_documents : t -> Search.Document.t list
+
+(** Current, live documents, optionally restricted to distinct indexed targets. *)
+val search_documents : ?targets:Entity_ref.t list -> t -> Search.Document.t list

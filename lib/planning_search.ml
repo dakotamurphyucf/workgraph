@@ -1,7 +1,7 @@
 open Core
 open Planning_state
 
-let search_scope t params =
+let search_scope_filter t params =
   let include_archived =
     match Json.optional params "include_archived" with
     | None | Some `False -> false
@@ -36,7 +36,7 @@ let search_scope t params =
     | Ticket id -> (find_ticket t id).project
     | Resource _ -> None
   in
-  fun entity ->
+  let scope entity =
     visible entity
     && Option.for_all target ~f:(fun target ->
       Entity_ref.equal entity target
@@ -56,7 +56,11 @@ let search_scope t params =
           Option.equal Id.Project.equal (belongs target) (Some project))
       | Workspace | Project _ | Milestone _ | Ticket _ ->
         Option.equal Id.Project.equal (belongs entity) (Some project))
+  in
+  target, scope
 ;;
+
+let search_scope t params = snd (search_scope_filter t params)
 
 let search_kinds params =
   Option.map (Json.optional params "kinds") ~f:(fun value ->
@@ -132,7 +136,17 @@ let search_resources t ~params =
 ;;
 
 let search_documents t ~params ~resource_texts =
-  let scope = search_scope t params in
+  let target, scope = search_scope_filter t params in
+  let resources = Map.data t.resources in
+  let comment_targets =
+    Option.map target ~f:(fun target ->
+      target
+      :: List.filter_map resources ~f:(fun resource ->
+        let entity = Entity_ref.Resource resource.Resource.id in
+        if (not (Entity_ref.equal entity target)) && scope entity
+        then Some entity
+        else None))
+  in
   let doc source target revision fields =
     { Search.Document.source; target; revision; fields }
   in
@@ -175,7 +189,7 @@ let search_documents t ~params ~resource_texts =
            ; "description", ticket.description
            ; "acceptance_criteria", ticket.acceptance_criteria
            ]))
-    @ Discussion.search_documents t.discussion
+    @ Discussion.search_documents ?targets:comment_targets t.discussion
     @ (Map.data t.handoffs
        |> List.map ~f:(fun h ->
          doc
@@ -191,7 +205,7 @@ let search_documents t ~params ~resource_texts =
            ; "evidence", h.evidence
            ]))
     @ Facts.search_documents t.facts
-    @ (Map.data t.resources
+    @ (resources
        |> List.map ~f:(fun r ->
          doc
            (Resource r.Resource.id)

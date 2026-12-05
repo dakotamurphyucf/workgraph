@@ -279,8 +279,10 @@ let to_json t =
          ]))
 ;;
 
-let search_documents t =
-  Map.data t.entries
+let search_documents ?targets t =
+  (match targets with
+   | None -> Map.data t.entries
+   | Some targets -> List.concat_map targets ~f:(entries_for_target t))
   |> List.filter_map ~f:(fun entry ->
     if entry.Entry.current.tombstone
     then None

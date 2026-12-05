@@ -132,15 +132,64 @@ module Results = struct
     }
 end
 
+module Pattern = struct
+  type t =
+    { exact : String.Search_pattern.t
+    ; shifts : int array option
+    ; last : int
+    }
+
+  let byte_index char = Char.to_int (Char.lowercase char)
+
+  let create text =
+    let length = String.length text in
+    let last = length - 1 in
+    let exact = String.Search_pattern.create ~case_sensitive:false text in
+    let shifts =
+      if length < 4
+      then None
+      else (
+        let shifts = Array.create ~len:256 length in
+        String.iteri text ~f:(fun index char -> shifts.(byte_index char) <- last - index);
+        Some shifts)
+    in
+    { exact; shifts; last }
+  ;;
+
+  let index t ~in_:text =
+    match t.shifts with
+    | None -> String.Search_pattern.index t.exact ~in_:text
+    | Some shifts ->
+      let length = String.length text in
+      (* Align the window's last byte with its rightmost position in the pattern,
+         or skip the window if the byte is absent. Once that byte can match,
+         KMP handles the remaining search, including repetitive text, in linear time. *)
+      let rec seek right =
+        if right >= length
+        then None
+        else (
+          let shift = shifts.(byte_index text.[right]) in
+          if shift = 0
+          then String.Search_pattern.index t.exact ~pos:(right - t.last) ~in_:text
+          else seek (right + shift))
+      in
+      seek t.last
+  ;;
+end
+
 let typed_matches documents ~text ~kinds ~offset ~limit : Results.t =
   if String.is_empty (String.strip text) || String.length text > 256
   then Json.fail Invalid_argument "search text requires 1..256 bytes";
   if offset < 0 || limit < 1 || limit > 100
   then Json.fail Invalid_argument "invalid search page";
-  let needle = String.Search_pattern.create ~case_sensitive:false text in
+  let needle = Pattern.create text in
   let match_bytes = String.length text in
+  let compare a b = Source.compare a.Document.source b.Document.source in
+  let documents =
+    if List.is_sorted documents ~compare then documents else List.sort documents ~compare
+  in
   let items, total =
-    List.sort documents ~compare:(fun a b -> Source.compare a.Document.source b.source)
+    documents
     |> List.fold ~init:([], 0) ~f:(fun (items, total) document ->
       if
         not
@@ -150,7 +199,7 @@ let typed_matches documents ~text ~kinds ~offset ~limit : Results.t =
       else (
         let matches =
           List.filter_map document.fields ~f:(fun (field, text) ->
-            Option.map (String.Search_pattern.index needle ~in_:text) ~f:(fun position ->
+            Option.map (Pattern.index needle ~in_:text) ~f:(fun position ->
               field, text, position))
         in
         if List.is_empty matches
