@@ -38,7 +38,7 @@ def queries(heads):
     def event(number):
         return dict(session_id="events", sequence=str(number))
 
-    # Older pin is ten batches back and includes the complete selected page.
+    # Older pin is nine batches back and includes the complete selected page.
     start = (len(heads) - 11) * 50
     page = dict(session_id="events", direction="after", anchor=str(start), limit="100",
                 max_bytes="1048576")

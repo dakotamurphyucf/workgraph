@@ -141,6 +141,16 @@ for 500 clients took 38.5 s before and 33.7 s after. With 1,000 clients it took
 local compilation and emulation. There is no demonstrated general speedup for
 a thousand workers contending on the same planning writer.
 
+An additional four-run comparison interleaved the previous and growth
+executables in baseline, candidate, candidate, baseline order. Each trial used
+a freshly seeded workspace, 1,000 clients and 16 rounds. All 64,000 RPCs
+succeeded across the four trials. The checks counted unique durable revisions
+and verified the resulting head. Mean times per trial were 7.36 and 10.28 s
+on the baseline, and 5.44 and 4.13 s on the candidate. The p95 ranges
+(14.37–18.62 s and 6.55–15.40 s) overlapped. These results cover ticket
+context, list, search and durable comments. The table above for concurrent
+history readers uses a different workload.
+
 ## Reproduce
 
 Build the two executable versions separately. Give the script a new directory
