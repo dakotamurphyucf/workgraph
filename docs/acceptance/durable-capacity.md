@@ -98,6 +98,34 @@ local jobs active. The peaks include export, verification and restore.
 | 256 MiB encoded History | 268,436,769 / 268,513,280 | 557,441,625 / 566,435,840 | 268,437,297 / 268,513,280 |
 | 1 GiB referenced resources | 1,073,746,374 / 1,074,044,928 | 2,147,501,429 / 2,157,535,232 | 1,073,746,915 / 1,099,993,088 |
 
+### Planning restart comparison
+
+The candidate with single-pass audit encoding had SHA-256
+`96ddeae4cf68160daafea373a1eb00a27705986734d1c3542dee284b993b8965`.
+Each binary initialized two private copies of each earlier planning fixture in
+interleaved order. Every run reproduced both stored heads and the exact earliest
+and latest receipts. RSS is the maximum sampled through receipt readback across
+the two runs. The filesystem cache was available throughout.
+
+| Fixture | Earlier median | Candidate median | Earlier peak RSS | Candidate peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 128 MiB resolved planning | 5.69 s | 5.07 s | 809,808 KiB | 649,264 KiB |
+| 256 MiB encoded planning | 9.97 s | 8.89 s | 1,336,320 KiB | 1,089,904 KiB |
+
+Opening two private copies with a one-byte truncation quarantined each workspace
+as corrupt. One copy held the boundary resource with a shortened 512 MiB blob.
+The other held the boundary planning journal with a shortened referenced
+transaction. Startup checked raw file digests in both cases.
+
+### 512 MiB History experiment
+
+A private binary raised the History guard to 512 MiB. The fixture retained
+exactly 536,870,912 bytes in 912 batches, rejected one byte over the guard, and
+passed exact receipt replay, restart, export verification and restore. Restart
+took 96.32 seconds and sampled 3.40 GiB of daemon RSS. Restore and open took
+188.34 seconds. Export recorded the highest RSS at 4.38 GiB. The production
+History limit for this qualification is 256 MiB.
+
 ## Earlier ceilings measured on macOS 14.5 ARM64
 
 The baseline was built from `3098a0cf394003560bda8543e19f9ca81d12bda0`
