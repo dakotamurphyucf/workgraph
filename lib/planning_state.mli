@@ -356,6 +356,17 @@ module Allocation_capture : sig
     -> now_unix_ms:int64 option
     -> (t, Problem.t) Result.t
 
+  (** First ticket in the same order as [eligible_tickets] on a validated snapshot.
+      Only candidates that can outrank the best eligible ticket are assessed.
+      Build a full capture for exclusion details when the selection is empty. *)
+  val select
+    :  state
+    -> run:Id.Run.t
+    -> project:Id.Project.t option
+    -> leaf_only:bool
+    -> now_unix_ms:int64 option
+    -> (Ticket.t option, Problem.t) Result.t
+
   val assess_ticket
     :  state
     -> run:Id.Run.t
@@ -365,7 +376,6 @@ module Allocation_capture : sig
 
   val entries : t -> Entry.t list
   val eligible_tickets : t -> Ticket.t list
-  val selected : t -> Ticket.t option
 
   (** Only valid for an empty capture; counts and examples are exact/bounded. *)
   val explanation : t -> (Allocation.Explanation.t, Problem.t) Result.t
@@ -409,6 +419,11 @@ val validate_history
 (** [previous] supplies the pre-write accounting for capacity diagnostics. Without
     it, usage describes the projection being validated. All guards are unchanged. *)
 val validate : ?previous:t -> t -> unit
+
+(** Validate a staged or replayed transaction given its already validated
+    predecessor. Persistent ticket maps allow reusing validation for unchanged
+    records when their dependencies are also unchanged. *)
+val validate_successor : previous:t -> t -> unit
 
 val validate_new_claim_run : t -> Claim.t -> unit
 

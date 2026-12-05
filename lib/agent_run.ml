@@ -12,6 +12,8 @@ type t =
   ; contention : Reservation_contention.t
   ; runs : Record.t Id.Run.Map.t
   ; attempts : Attempt.t Attempt.Id.Map.t
+  ; attempts_by_ticket : Attempt.t Attempt.Id.Map.t Id.Ticket.Map.t
+  ; active_attempts_by_ticket : Attempt.t list Id.Ticket.Map.t
   ; attempt_started : int Attempt.Id.Map.t
   ; reservations : Reservation.t Reservation.Name.Map.t
   ; path_reservations : Path_reservation.t Path_scope.Map.t
@@ -34,6 +36,8 @@ let empty =
   ; contention = Reservation_contention.empty
   ; runs = Id.Run.Map.empty
   ; attempts = Attempt.Id.Map.empty
+  ; attempts_by_ticket = Id.Ticket.Map.empty
+  ; active_attempts_by_ticket = Id.Ticket.Map.empty
   ; attempt_started = Attempt.Id.Map.empty
   ; reservations = Reservation.Name.Map.empty
   ; path_reservations = Path_scope.Map.empty
@@ -57,16 +61,29 @@ let get_reservation t id = Map.find t.reservations id
 let pending_actions t = t.actions
 
 let attempts_for_ticket t ticket =
-  List.filter (Map.data t.attempts) ~f:(fun a -> Id.Ticket.equal a.Attempt.ticket ticket)
+  Option.value_map (Map.find t.attempts_by_ticket ticket) ~default:[] ~f:Map.data
 ;;
 
-let active_attempts_by_ticket t =
-  Map.data t.attempts
-  |> List.filter_map ~f:(fun attempt ->
-    if Attempt.State.terminal attempt.Attempt.state
-    then None
-    else Some (attempt.ticket, attempt))
-  |> Map.of_alist_multi (module Id.Ticket)
+let active_attempts_by_ticket t = t.active_attempts_by_ticket
+
+(* Attempt validation fixes the ticket and ID on update and allows at most one
+   nonterminal attempt per ticket. Both indexes are derived from these updates. *)
+let put_attempt t (attempt : Attempt.t) =
+  let attempts_by_ticket =
+    Map.update t.attempts_by_ticket attempt.ticket ~f:(fun attempts ->
+      let attempts = Option.value attempts ~default:Attempt.Id.Map.empty in
+      Map.set attempts ~key:attempt.id ~data:attempt)
+  in
+  let active_attempts_by_ticket =
+    if Attempt.State.terminal attempt.state
+    then Map.remove t.active_attempts_by_ticket attempt.ticket
+    else Map.set t.active_attempts_by_ticket ~key:attempt.ticket ~data:[ attempt ]
+  in
+  { t with
+    attempts = Map.set t.attempts ~key:attempt.id ~data:attempt
+  ; attempts_by_ticket
+  ; active_attempts_by_ticket
+  }
 ;;
 
 let require condition kind message = if not condition then Json.fail kind message
@@ -522,10 +539,7 @@ let rec apply_exn ?started_at t (change : Change.t) =
       { t with pools = Map.set t.pools ~key:pool.name ~data:pool }
     | Ticket_policy_put policy ->
       require
-        (not
-           (Map.exists t.attempts ~f:(fun a ->
-              Id.Ticket.equal a.Attempt.ticket policy.ticket
-              && not (Attempt.State.terminal a.state))))
+        (not (Map.mem t.active_attempts_by_ticket policy.ticket))
         Conflict
         "Cannot change allocation policy while ticket has an active attempt";
       expected
@@ -693,17 +707,13 @@ let rec apply_exn ?started_at t (change : Change.t) =
            (* Planning owns pool admission across claims and attempts. *)
            ());
          require
-           (not
-              (Map.exists t.attempts ~f:(fun a ->
-                 Id.Ticket.equal a.Attempt.ticket attempt.ticket
-                 && not (Attempt.State.terminal a.state))))
+           (not (Map.mem t.active_attempts_by_ticket attempt.ticket))
            Already_claimed
            "Ticket has an active attempt"
        | Some _ -> ());
       owner record change.actor change.actor_run;
-      { t with
-        attempts = Map.set t.attempts ~key:attempt.id ~data:attempt
-      ; attempt_started =
+      { (put_attempt t attempt) with
+        attempt_started =
           (match previous with
            | None -> Map.set t.attempt_started ~key:attempt.id ~data:change.revision
            | Some _ -> t.attempt_started)
@@ -893,10 +903,7 @@ let rec apply_exn ?started_at t (change : Change.t) =
       }
     | Ticket_paths_put policy ->
       require
-        (not
-           (Map.exists t.attempts ~f:(fun a ->
-              Id.Ticket.equal a.Attempt.ticket policy.ticket_id
-              && not (Attempt.State.terminal a.state))))
+        (not (Map.mem t.active_attempts_by_ticket policy.ticket_id))
         Conflict
         "Cannot change required paths while ticket has an active attempt";
       Ticket_paths.validate policy;
@@ -1957,15 +1964,15 @@ let query t ~method_ ~params =
              |> List.map ~f:Agent_run_api.reservation_json)
         | Actions bounds -> page bounds (List.map t.actions ~f:Agent_run_api.action_json)
         | Attempts { page = bounds; ticket; run } ->
+          let attempts =
+            match ticket with
+            | Some ticket -> attempts_for_ticket t ticket
+            | None -> Map.data t.attempts
+          in
           page
             bounds
-            (List.filter_map (Map.data t.attempts) ~f:(fun attempt ->
-               if
-                 Option.value_map
-                   ticket
-                   ~default:true
-                   ~f:(Id.Ticket.equal attempt.Attempt.ticket)
-                 && Option.value_map run ~default:true ~f:(Id.Run.equal attempt.run)
+            (List.filter_map attempts ~f:(fun attempt ->
+               if Option.value_map run ~default:true ~f:(Id.Run.equal attempt.Attempt.run)
                then Some (Agent_run_api.attempt_json attempt)
                else None))))
 ;;
@@ -2017,12 +2024,12 @@ let runs t = Map.data t.runs
 let attempts t = Map.data t.attempts
 let reservations t = Map.data t.reservations
 let pools t = Map.data t.pools
+let has_pools t = not (Map.is_empty t.pools)
 let ticket_policies t = Map.data t.ticket_policies
 
 let latest_attempt_for_ticket t ~ticket ~token =
-  Map.data t.attempts
-  |> List.filter ~f:(fun a ->
-    Id.Ticket.equal a.Attempt.ticket ticket && Int.equal a.token token)
+  attempts_for_ticket t ticket
+  |> List.filter ~f:(fun a -> Int.equal a.Attempt.token token)
   |> List.max_elt ~compare:(fun a b ->
     Int.compare
       (Map.find_exn t.attempt_started a.Attempt.id)
@@ -2061,8 +2068,5 @@ let cancel_recovered_attempts t (request : Ticket_lifecycle.Recovery.t) =
           }
         in
         Attempt.validate_transition ~previous:(Some attempt) cancelled;
-        { current with
-          revision = current.revision + 1
-        ; attempts = Map.set current.attempts ~key:attempt.id ~data:cancelled
-        })))
+        { (put_attempt current cancelled) with revision = current.revision + 1 })))
 ;;

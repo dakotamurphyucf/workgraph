@@ -45,11 +45,47 @@ let start id ticket =
     }
 ;;
 
-let%expect_test "grouped active attempts agree with per-ticket validation scans" =
+let%expect_test "attempt indexes agree with the ordered inventory through replay" =
+  let tickets = List.map [ "first"; "second"; "third"; "unused" ] ~f:ticket_id in
+  let check t =
+    let grouped =
+      List.filter_map tickets ~f:(fun ticket ->
+        let history =
+          List.filter (Agent_run.attempts t) ~f:(fun attempt ->
+            Id.Ticket.equal ticket attempt.Attempt.ticket)
+        in
+        assert (List.equal Attempt.equal history (Agent_run.attempts_for_ticket t ticket));
+        match List.filter history ~f:(fun a -> not (Attempt.State.terminal a.state)) with
+        | [] -> None
+        | active -> Some (ticket, active))
+    in
+    let equal (left_ticket, left_attempts) (right_ticket, right_attempts) =
+      Id.Ticket.equal left_ticket right_ticket
+      && List.equal Attempt.equal left_attempts right_attempts
+    in
+    assert (
+      List.equal equal grouped (Map.to_alist (Agent_run.active_attempts_by_ticket t)))
+  in
+  let replayed = ref Agent_run.empty in
+  let apply t command =
+    let prepared = ok (prepare t command) in
+    let candidate = Agent_run.candidate prepared in
+    replayed
+    := List.fold (Agent_run.changes prepared) ~init:!replayed ~f:(fun state event ->
+         let decoded =
+           Agent_run.Change.jsonaf_of_t event |> Agent_run.Change.t_of_jsonaf
+         in
+         ok (Agent_run.apply state decoded));
+    check candidate;
+    check !replayed;
+    candidate
+  in
   let t = apply Agent_run.empty (register "worker") in
   let t = apply t (start "z-active" "first") in
   let t = apply t (start "b-terminal" "second") in
   let t = apply t (start "a-terminal" "third") in
+  report (prepare t (start "rejected" "second"));
+  let before_finish = t in
   let finish t id =
     apply
       t
@@ -58,32 +94,24 @@ let%expect_test "grouped active attempts agree with per-ticket validation scans"
   in
   let t = finish (finish t "b-terminal") "a-terminal" in
   let t = apply t (start "a-active" "second") in
-  let tickets = List.map [ "first"; "second"; "third"; "unused" ] ~f:ticket_id in
-  let reference =
-    List.filter_map tickets ~f:(fun ticket ->
-      match
-        Agent_run.attempts_for_ticket t ticket
-        |> List.filter ~f:(fun a -> not (Attempt.State.terminal a.state))
-      with
-      | [] -> None
-      | active -> Some (ticket, active))
-  in
+  check before_finish;
   let grouped = Agent_run.active_attempts_by_ticket t |> Map.to_alist in
-  let equal (left_ticket, left_attempts) (right_ticket, right_attempts) =
-    Id.Ticket.equal left_ticket right_ticket
-    && List.equal Attempt.equal left_attempts right_attempts
-  in
-  print_s [%sexp (List.equal equal reference grouped : bool)];
   let order =
     List.map grouped ~f:(fun (ticket, attempts) ->
       ( Id.Ticket.to_string ticket
       , List.map attempts ~f:(fun a -> Attempt.Id.to_string a.Attempt.id) ))
   in
   print_s [%sexp (order : (string * string list) list)];
+  let latest =
+    Agent_run.latest_attempt_for_ticket t ~ticket:(ticket_id "second") ~token:1
+    |> Option.value_exn
+  in
+  print_s [%sexp (Attempt.Id.to_string latest.id : string)];
   [%expect
     {|
-    true
+    Already_claimed
     ((first (z-active)) (second (a-active)))
+    a-active
     |}]
 ;;
 

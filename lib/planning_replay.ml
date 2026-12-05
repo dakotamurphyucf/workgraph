@@ -1145,7 +1145,7 @@ let replay t payload =
           remaining
     in
     let state = apply_resolved t None None events in
-    validate ~previous:t state;
+    validate_successor ~previous:t state;
     List.iter events ~f:(function
       | Event.Project_put project when Domain_command.Status.equal project.status Done ->
         let current = find_project state project.id in
@@ -1171,16 +1171,14 @@ let replay t payload =
       | Comment_changed _
       | Handoff_put _
       | Resource_changed _ -> ());
-    Map.iter state.tickets ~f:(fun ticket ->
-      if
-        Domain_command.Status.equal ticket.Ticket.status Done
-        && not
-             (Option.value_map
-                (Map.find t.tickets ticket.id)
-                ~default:false
-                ~f:(fun previous ->
-                  Domain_command.Status.equal previous.Ticket.status Done))
-      then check_complete state ticket);
+    let done_ (ticket : Ticket.t) = Domain_command.Status.equal ticket.status Done in
+    Sequence.iter
+      (Map.symmetric_diff t.tickets state.tickets ~data_equal:phys_equal)
+      ~f:(function
+      | _, `Right ticket when done_ ticket -> check_complete state ticket
+      | _, `Unequal (previous, ticket) when done_ ticket && not (done_ previous) ->
+        check_complete state ticket
+      | _ -> ());
     List.iter events ~f:(function
       | Event.Agent_run_changed { update = Agent_run_event.Update.Attempt_put attempt; _ }
         when Attempt.State.equal attempt.state Completed ->

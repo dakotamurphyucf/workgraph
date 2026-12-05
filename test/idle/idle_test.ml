@@ -237,6 +237,47 @@ let%expect_test "run attempt budget and terminal status exclude preview and sele
   |}]
 ;;
 
+let%expect_test "claim-next selects the first ticket in the full run-aware ranking" =
+  let state =
+    List.fold
+      [ "a-unrated", 0; "z-older", 2; "b-newer", 2; "held", 1; "low", 4 ]
+      ~init:(fixture ())
+      ~f:(fun state (id, priority) ->
+        let state =
+          step state "ticket.create" (sprintf {|{"ticket_id":"%s","title":"Work"}|} id)
+        in
+        step
+          state
+          "ticket.metadata"
+          (sprintf
+             {|{"ticket_id":"%s","expected_revision":"1","priority":"%d"}|}
+             id
+             priority))
+  in
+  let state =
+    step
+      state
+      "ticket.hold"
+      {|{"ticket_id":"held","expected_revision":"2","reason":"Needs an answer"}|}
+  in
+  let ready = ids state "ticket.ready" {|{"target_run_id":"run"}|} in
+  let selected = prepare state claim |> ok |> State.result in
+  let batched =
+    prepare state (Domain_command.Batch [ claim ])
+    |> ok
+    |> State.result
+    |> fun result ->
+    Json.list (Json.field result "results")
+    |> List.hd_exn
+    |> fun result -> Json.field result "data"
+  in
+  assert (String.equal (Json.canonical selected) (Json.canonical batched));
+  let id = Json.text (Json.field (Json.field selected "claim") "ticket_id") in
+  assert (String.equal id (List.hd_exn ready));
+  print_s [%sexp (id : string), (ready : string list)];
+  [%expect {| (z-older (z-older b-newer low a-unrated)) |}]
+;;
+
 let%expect_test
     "leaf filter preserves unfiltered default; claimed and canceled diagnoses are \
      explicit"

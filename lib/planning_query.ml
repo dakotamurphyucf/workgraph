@@ -272,6 +272,10 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
           (if remaining = 0 then None else Some (Q.offset request + List.length items))
       }
     in
+    let map_page records ~f =
+      let selected = page records in
+      { selected with items = List.map selected.items ~f }
+    in
     let summary (ticket : Ticket.t) : Planning_ticket_wire.Summary.t =
       { ticket_id = ticket.id
       ; display_key = ticket.display_key
@@ -290,8 +294,7 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
       |> List.filter ~f:(fun value ->
         (include_archived || not value.Resource.metadata.archived)
         && List.mem value.metadata.targets target ~equal:Entity_ref.equal)
-      |> List.map ~f:Resource_wire.summary_json
-      |> page
+      |> map_page ~f:Resource_wire.summary_json
     in
     let communication target : Planning_context_wire.Communication.t =
       let threads =
@@ -307,12 +310,11 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
         Communication_id.Thread.Set.of_list
           (List.map threads ~f:(fun thread -> thread.Communication.Thread.id))
       in
-      { threads = List.map threads ~f:Communication_wire.thread_json |> page
+      { threads = map_page threads ~f:Communication_wire.thread_json
       ; requests =
           Communication.requests t.communication
           |> List.filter ~f:(fun value -> Set.mem ids value.Communication.Request.thread)
-          |> List.map ~f:Communication_wire.request_json
-          |> page
+          |> map_page ~f:Communication_wire.request_json
       }
     in
     let scoped_activity target =
@@ -542,8 +544,7 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
                 && not
                      (Workflow.Category.equal project.status Done
                       || Workflow.Category.equal project.status Canceled))
-              |> List.map ~f:project_view
-              |> page
+              |> map_page ~f:project_view
           ; held_work =
               tickets
               |> List.filter ~f:(fun ticket ->
@@ -551,11 +552,9 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
                   Option.for_all actor_id ~f:(Id.Actor.equal claim.Claim.actor)
                   && Option.for_all run_id ~f:(fun run ->
                     Option.exists claim.run_id ~f:(Id.Run.equal run))))
-              |> List.map ~f:summary
-              |> page
-          ; blocked_work =
-              tickets |> List.filter ~f:blocked |> List.map ~f:summary |> page
-          ; recent_changes = List.map t.activity ~f:event_summary |> page
+              |> map_page ~f:summary
+          ; blocked_work = tickets |> List.filter ~f:blocked |> map_page ~f:summary
+          ; recent_changes = map_page t.activity ~f:event_summary
           ; resources = resources Entity_ref.Workspace
           }
       | Project_brief id ->
@@ -586,16 +585,14 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
           ; ready_work =
               List.filter tickets ~f:(ready ?now_unix_ms t)
               |> sort_ready
-              |> List.map ~f:summary
-              |> page
+              |> map_page ~f:summary
           ; in_progress_work =
               List.filter tickets ~f:(fun ticket ->
                 Workflow.Category.equal ticket.Ticket.status In_progress)
-              |> List.map ~f:summary
-              |> page
-          ; blocked_work = List.filter tickets ~f:blocked |> List.map ~f:summary |> page
-          ; tickets = List.map tickets ~f:ticket_view |> page
-          ; milestones = List.map milestones ~f:milestone_view |> page
+              |> map_page ~f:summary
+          ; blocked_work = List.filter tickets ~f:blocked |> map_page ~f:summary
+          ; tickets = map_page tickets ~f:ticket_view
+          ; milestones = map_page milestones ~f:milestone_view
           }
       | Ticket_context id ->
         let ticket = find_ticket t id in
@@ -667,14 +664,12 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
               Map.data t.tickets
               |> List.filter ~f:(fun child ->
                 Option.exists child.Ticket.parent ~f:(Id.Ticket.equal id))
-              |> List.map ~f:ticket_view
-              |> page
+              |> map_page ~f:ticket_view
           ; blocker_ticket_ids = blockers t ticket
           ; handoff = Option.map handoff ~f:handoff_view
           ; updates =
               Discussion.since t.discussion ~target:(Entity_ref.Ticket id) ~after
-              |> List.map ~f:Discussion_wire.comment_json
-              |> page
+              |> map_page ~f:Discussion_wire.comment_json
           ; activity_since_handoff =
               scoped_activity (Some (Entity_ref.Ticket id))
               |> List.rev
@@ -689,8 +684,7 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
                             Id.Ticket.equal value.ticket id
                             && Int.equal value.revision current.revision
                           | _ -> false)))
-              |> List.map ~f:event_summary
-              |> page
+              |> map_page ~f:event_summary
           }
       | Ticket_list filter | Ticket_ready { filter; _ } ->
         let only_ready =
@@ -722,7 +716,9 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
           | Ticket_list _ -> Map.data t.tickets
           | _ -> assert false
         in
-        let search = Option.value filter.text ~default:"" |> String.lowercase in
+        let search =
+          Option.map filter.text ~f:(String.Search_pattern.create ~case_sensitive:false)
+        in
         let tickets =
           selected_tickets
           |> List.filter ~f:(fun (ticket : Ticket.t) ->
@@ -737,12 +733,13 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
               List.mem ticket.labels id ~equal:Id.Label.equal)
             && Option.for_all filter.status ~f:(Domain_command.Status.equal ticket.status)
             && Option.for_all filter.priority ~f:(Int.equal ticket.priority)
-            && String.is_substring
-                 (String.lowercase (ticket.title ^ "\n" ^ ticket.description))
-                 ~substring:search)
+            && Option.for_all search ~f:(fun pattern ->
+              String.Search_pattern.matches
+                pattern
+                (ticket.title ^ "\n" ^ ticket.description)))
         in
         let tickets = if only_ready then sort_ready tickets else tickets in
-        let selected = List.map tickets ~f:ticket_view |> page in
+        let selected = map_page tickets ~f:ticket_view in
         (match Q.query request with
          | Ticket_ready { selector; _ } ->
            Ready

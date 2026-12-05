@@ -133,11 +133,12 @@ module Results = struct
 end
 
 let typed_matches documents ~text ~kinds ~offset ~limit : Results.t =
-  let needle = String.lowercase text in
   if String.is_empty (String.strip text) || String.length text > 256
   then Json.fail Invalid_argument "search text requires 1..256 bytes";
   if offset < 0 || limit < 1 || limit > 100
   then Json.fail Invalid_argument "invalid search page";
+  let needle = String.Search_pattern.create ~case_sensitive:false text in
+  let match_bytes = String.length text in
   let items, total =
     List.sort documents ~compare:(fun a b -> Source.compare a.Document.source b.source)
     |> List.fold ~init:([], 0) ~f:(fun (items, total) document ->
@@ -149,9 +150,8 @@ let typed_matches documents ~text ~kinds ~offset ~limit : Results.t =
       else (
         let matches =
           List.filter_map document.fields ~f:(fun (field, text) ->
-            Option.map
-              (String.substr_index (String.lowercase text) ~pattern:needle)
-              ~f:(fun position -> field, text, position))
+            Option.map (String.Search_pattern.index needle ~in_:text) ~f:(fun position ->
+              field, text, position))
         in
         if List.is_empty matches
         then items, total
@@ -169,7 +169,7 @@ let typed_matches documents ~text ~kinds ~offset ~limit : Results.t =
               in
               { Match.field
               ; match_offset = position
-              ; match_bytes = String.length needle
+              ; match_bytes
               ; snippet_offset = start
               ; snippet
               })

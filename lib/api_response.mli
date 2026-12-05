@@ -48,3 +48,12 @@ val project : Layout.t -> Jsonaf.t -> t
 (** Size of the public result, excluding the JSON-RPC transport envelope. Query
     fitters must measure this shape to keep byte budgets and omission counts true. *)
 val encoded_size : Layout.t -> Jsonaf.t -> int
+
+(** Assemble a planning read and measure its public projection once. [budget]
+    must contain exactly one [returned_bytes] field with the canonical decimal
+    string ["0"]. The result replaces it with the exact final byte count. *)
+val sized_planning_read
+  :  workspace_revision:int
+  -> data:Jsonaf.t
+  -> budget:Jsonaf.t
+  -> Jsonaf.t * int

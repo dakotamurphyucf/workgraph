@@ -26,6 +26,8 @@ import subprocess
 import tempfile
 import time
 
+import production_scale_pool as pool
+
 
 FRAME_HEADER = struct.Struct(">I")
 FRAME_LIMIT = 4 * 1024 * 1024
@@ -41,7 +43,8 @@ def options():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("directory", type=Path, help="Fresh absolute output directory.")
-    parser.add_argument("--scenario", choices=["all", "parked", "fanout", "hot", "spread"],
+    parser.add_argument("--scenario", choices=["all", "parked", "fanout", "hot", "spread", "pooled",
+                                               "reads", "writes", "mixed"],
                         default="all")
     parser.add_argument("--clients", type=int, default=256, help="Concurrent active agents.")
     parser.add_argument("--tickets", type=int, default=500, help="Aggregate planning tickets.")
@@ -60,8 +63,13 @@ def options():
     args = parser.parse_args()
     if not args.directory.is_absolute():
         parser.error("output directory must be absolute")
-    if not (1 <= args.shards <= args.clients <= args.tickets <= 10000):
-        parser.error("require 1 <= shards <= clients <= tickets <= 10000")
+    if not (1 <= args.clients <= args.tickets <= 10000 and 1 <= args.shards <= 10000):
+        parser.error("clients must fit the ticket population, with counts from 1 to 10000")
+    if args.scenario in ("spread", "all") and args.shards > args.clients:
+        parser.error("spread requires at least one client per shard")
+    if args.scenario == "pooled" and args.tickets < max(pool.POOL_TICKETS,
+                                                       args.clients + pool.POOL_TICKETS - pool.POOL_LIMIT):
+        parser.error("pooled requires 50 tickets and enough unpooled or pool-admissible work for all clients")
     if args.rounds < 1 or args.fixture_comments < 0 or not 1 <= args.fanout <= 9999:
         parser.error("rounds and fanout must be positive and fixture-comments nonnegative")
     if args.work_ms < 0 or args.connect_retries < 0:
@@ -394,12 +402,15 @@ async def seed(rpc, daemon, workspace, operations):
 
 
 async def setup_traffic(rpc, daemon, args, report, topology):
-    workspace_count = 1 if topology == "hot" else args.shards
+    workspace_count = args.shards if topology == "spread" else 1
     ticket_counts = spread(args.tickets, workspace_count)
     seed_start = time.perf_counter()
     for shard, ticket_count in enumerate(ticket_counts):
-        await seed(rpc, daemon, f"team-{shard}", [seed_ticket(index) for index in range(ticket_count)]
-                   + list(seed_comments(ticket_count, args.fixture_comments)))
+        operations = [seed_ticket(index) for index in range(ticket_count)]
+        operations.extend(seed_comments(ticket_count, args.fixture_comments))
+        if topology == "pooled":
+            operations.extend(pool.seed_operations())
+        await seed(rpc, daemon, f"team-{shard}", operations)
     report.emit("seeded", scenario=topology, workspaces=workspace_count, ticket_counts=ticket_counts,
                 comments=args.tickets * args.fixture_comments, elapsed_ms=milliseconds(seed_start))
 
@@ -461,7 +472,7 @@ async def traffic(rpc, daemon, args, report, topology, has_daemon_load):
     report.emit("seeded_restart", scenario=topology, ready_ms=ready_ms)
     begin_samples = len(rpc.samples)
     began = time.perf_counter()
-    workspace_count = 1 if topology == "hot" else args.shards
+    workspace_count = args.shards if topology == "spread" else 1
     agents = [Agent(index, f"team-{index % workspace_count}", rpc)
               for index in range(args.clients)]
     rss = []
@@ -525,6 +536,9 @@ async def traffic(rpc, daemon, args, report, topology, has_daemon_load):
                 peak_sampled_daemon_rss_bytes=max(rss, default=None), rss_samples=len(rss))
     if len(claimed) != len(assigned):
         raise RuntimeError("duplicate assignments detected")
+    if topology == "pooled" and all(budgets.values()):
+        checked = pool.verify_assignments(daemon.root / "team-0", args.tickets, args.clients)
+        report.emit("pool_selection", scenario=topology, **checked)
     return all(budgets.values())
 
 
@@ -628,6 +642,77 @@ async def fanout(rpc, daemon, args, report):
     return correct
 
 
+async def measure_request_mix(rpc, daemon, args, report, mode, has_daemon_load):
+    """Separate lookup, durable publication, and discovery costs on a populated project."""
+    workspace = "request-mix"
+    project = "project"
+    operations = [dict(method="project.create", params=dict(project_id=project, title="Request mix"))]
+    for index in range(args.tickets):
+        ticket = seed_ticket(index)
+        ticket["params"]["project_id"] = project
+        operations.append(ticket)
+    operations.extend(seed_comments(args.tickets, args.fixture_comments))
+    await seed(rpc, daemon, workspace, operations)
+    captured = await rpc.call("workspace.get", dict(workspace_id=workspace))
+    initial_revision = int(captured["meta"]["workspace_revision"])
+    rpc.samples.clear()
+    revisions = []
+
+    async def worker(index):
+        for turn in range(args.rounds):
+            number = turn * args.clients + index
+            ticket = f"t-{number % args.tickets:04}"
+            params = dict(workspace_id=workspace)
+            # All populations exercise the same four-operation mix over enough rounds.
+            op = number % 4
+            if mode == "writes" or (mode == "mixed" and op == 3):
+                result = await rpc.mutate("comment.add", workspace, f"write-{number}",
+                                          actor=f"actor-{index}", target=dict(kind="ticket", id=ticket),
+                                          body=f"Measured checkpoint {number} for {ticket}.")
+                if not result["meta"]["durable"] or not result["data"]["comment_id"]:
+                    raise ValueError("missing durable comment acknowledgement")
+                revisions.append(int(result["meta"]["workspace_revision"]))
+            elif op == 1:
+                result = await rpc.call("ticket.list", params | dict(project_id=project, limit="5"))
+                if len(result["data"]["items"]) != min(5, args.tickets):
+                    raise ValueError("ticket list returned the wrong number of items")
+            elif op == 2:
+                result = await rpc.call("search.query", params | dict(text=f"synthetic ticket {number % args.tickets}",
+                                                                     limit="5"))
+                if not result["data"]["items"]:
+                    raise ValueError("seeded ticket was absent from search")
+            else:
+                result = await rpc.call("ticket.context", params | dict(ticket_id=ticket, limit="5"))
+                if result["data"]["ticket"]["ticket_id"] != ticket:
+                    raise ValueError("ticket context returned the wrong ticket")
+
+    done = asyncio.Event()
+    load = LoadSampler(rpc, has_daemon_load, mode)
+    monitoring = asyncio.create_task(load.run(done))
+    began = time.perf_counter()
+    try:
+        async with asyncio.TaskGroup() as group:
+            for index in range(args.clients):
+                group.create_task(worker(index))
+        elapsed = milliseconds(began)
+    finally:
+        done.set()
+        await monitoring
+    samples = list(rpc.samples)
+    final = await rpc.call("workspace.get", dict(workspace_id=workspace))
+    head = int(final["meta"]["workspace_revision"])
+    expected = range(initial_revision + 1, head + 1)
+    if sorted(revisions) != list(expected):
+        raise ValueError("durable replies do not cover the exact committed revisions")
+    report.emit("request_mix", scenario=mode, concurrency=args.clients, tickets=args.tickets,
+                rounds=args.rounds, elapsed_ms=elapsed, committed=len(revisions),
+                successful_rpcs_per_second=len(samples) * 1000 / elapsed,
+                all=summarize(samples), daemon_load=load.summary(),
+                methods={method: summarize([s for s in samples if s.method == method])
+                         for method in sorted({s.method for s in samples})})
+    return len(samples) == args.clients * args.rounds
+
+
 async def run_scenario(name, args, report, has_daemon_load):
     root = args.directory / name
     root.mkdir(mode=0o700)
@@ -642,6 +727,8 @@ async def run_scenario(name, args, report, has_daemon_load):
                 return await parked(rpc, daemon, args, report, has_daemon_load)
             if name == "fanout":
                 return await fanout(rpc, daemon, args, report)
+            if name in ("reads", "writes", "mixed"):
+                return await measure_request_mix(rpc, daemon, args, report, name, has_daemon_load)
             return await traffic(rpc, daemon, args, report, name, has_daemon_load)
         finally:
             await daemon.stop()

@@ -68,14 +68,7 @@ let fields value ~allowed =
 ;;
 
 let utf8 text =
-  if
-    not
-      (Uutf.String.fold_utf_8
-         (fun valid _ -> function
-            | `Uchar _ -> valid
-            | `Malformed _ -> false)
-         true
-         text)
+  if not (String.Utf8.is_valid text)
   then fail Invalid_argument "JSON requires valid UTF-8"
 ;;
 

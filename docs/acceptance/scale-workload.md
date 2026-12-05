@@ -153,6 +153,54 @@ and answered initialize in 82.77 s. Paging through tickets at the recovered
 workspace revision verified that all 1,000 expected ticket IDs were marked done
 by 83.08 s from launch. The daemon had 274.6 MiB RSS after readback.
 
+### Matched replay comparison
+
+A separate comparison reopened a private copy of the same 6,094-transaction
+workspace three times with each executable. Each series started a fresh process,
+shut it down normally, reopened it, killed the process after readback, and
+reopened it again. The host filesystem cache remained available. Readback
+covered all 1,000 done tickets at the exact revision and the receipts from the
+first and final transactions. Both executables returned identical ticket records,
+receipt responses and request hashes, and the same durable head digest.
+
+| Executable | Initialize (s), median and range | Through readback (s), median | RSS at readback (MiB), median |
+| --- | ---: | ---: | ---: |
+| Frozen candidate above | 18.41 (17.73–18.43) | 18.91 | 341.9 |
+| Successor validation, `df55cf3282134211eb53bd7971ee6cc48303fc46114756b92104ba61cb0dd12b` | 7.01 (6.09–7.22) | 7.48 | 298.9 |
+
+At transaction 3,000, both versions recovered the same 1,000 in-progress tickets
+and exact first and last receipts for that prefix. The optimized version also
+recovered that prefix after a hard kill. The integration suite forges a valid
+digest chain in which an archived prerequisite temporarily breaks an unchanged
+dependent and a later record repairs it. Startup quarantines the workspace at
+the invalid intermediate transaction. The live archive operation also rejects
+the dependency violation before publication.
+
+The optimized executable also exported and restored the full fixture into a new
+registry. Export finished in 5.21 s and restore in 21.63 s. The restored workspace
+reopened in 6.79 s. A subsequent daemon start recovered the same durable head,
+all 1,000 tickets and both saved receipts.
+
+Private instrumented runs on the full fixture measured ordered planning replay
+and receipt reconstruction at 17.40 s before the change and 5.49 s afterward.
+Within replay, validation fell from 15.75 s to 4.24 s and the activity and lineage
+index work took 0.80 s and 0.67 s. Durable record reading, hashing, and decoding
+took 2.28 s and 3.30 s in those runs. Resource verification and canonical history
+validation were under 0.01 s for this planning-only fixture.
+
+Preparation and replay share successor validation. They recheck changed tickets
+against an already validated predecessor and fall back to a full ticket and
+hierarchy walk when earlier guarantees can change. The fallback covers removed
+IDs, changed display-key bindings, changed scope or workflow metadata, changed
+hierarchy policy or edges, and changes to a prerequisite's visibility or loss
+of completed status. Replay still checks every transaction in order, including
+its hash, typed events, receipt identity, and completion guards. An optional
+disk snapshot would require trusted binding between its projection and the
+journal prefix to safely skip replay. Establishing that binding would require
+deriving the projection from the verified prefix or introducing an independent
+trusted attestation. The optimization reuses the validated in-memory
+predecessor within the existing durable format.
+
 ## Reproduction
 
 Use an absolute path to each executable and a new output directory for each

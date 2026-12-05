@@ -232,7 +232,7 @@ let instantiate_plan t ~template ~template_revision ~id ~parameters ~bindings =
   plan, commands
 ;;
 
-let rec stage t command ~actor ~run ~timestamp ~now_unix_ms =
+let rec stage ?(validated_snapshot = false) t command ~actor ~run ~timestamp ~now_unix_ms =
   let update (ticket : Ticket.t) =
     Event.Ticket_put
       { ticket with Ticket.revision = ticket.revision + 1; updated_at = timestamp }
@@ -1123,12 +1123,22 @@ let rec stage t command ~actor ~run ~timestamp ~now_unix_ms =
         Conflict
         "attempt ID already exists";
       let capture =
-        Allocation_capture.create t ~run:target_run ~project ~leaf_only ~now_unix_ms
-        |> unwrap_domain
+        lazy
+          (Allocation_capture.create t ~run:target_run ~project ~leaf_only ~now_unix_ms
+           |> unwrap_domain)
       in
-      (match Allocation_capture.selected capture with
+      let selected =
+        if validated_snapshot
+        then
+          Allocation_capture.select t ~run:target_run ~project ~leaf_only ~now_unix_ms
+          |> unwrap_domain
+        else List.hd (Allocation_capture.eligible_tickets (Lazy.force capture))
+      in
+      (match selected with
        | None ->
-         let explanation = Allocation_capture.explanation capture |> unwrap_domain in
+         let explanation =
+           Allocation_capture.explanation (Lazy.force capture) |> unwrap_domain
+         in
          ( [ Event.Allocation_empty { run = target_run; attempt } ]
          , Json.obj
              [ "kind", Json.string "empty"
@@ -2474,7 +2484,16 @@ let prepare_outcome t ?run ?now_unix_ms command ~actor ~timestamp ~observe_empty
                "expanded transaction exceeds %d atomic operations"
                Transaction_limit.max_operations);
           let state, changes, result, new_blobs =
-            stage state command ~actor ~run ~timestamp ~now_unix_ms
+            (* Explicit batches can contain intermediate projections that only
+               satisfy all invariants after their last command. *)
+            stage
+              ~validated_snapshot:(not is_batch)
+              state
+              command
+              ~actor
+              ~run
+              ~timestamp
+              ~now_unix_ms
           in
           ( state
           , List.rev_append changes events
@@ -2494,7 +2513,7 @@ let prepare_outcome t ?run ?now_unix_ms command ~actor ~timestamp ~observe_empty
         { Observation.workspace_revision = t.revision; result = List.hd_exn results }
     else (
       require (t.revision < 100_000) Invalid_argument "MVP transaction limit is 100000";
-      validate ~previous:t staged;
+      validate_successor ~previous:t staged;
       List.iter changes ~f:(function
         | Event.Agent_run_changed
             { update = Agent_run_event.Update.Attempt_put attempt; _ }

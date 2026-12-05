@@ -78,9 +78,11 @@ val validate_reservation_owner
 val get_run : t -> Id.Run.t -> Record.t option
 val get_attempt : t -> Attempt.Id.t -> Attempt.t option
 val get_reservation : t -> Reservation.Name.t -> Reservation.t option
+
+(** Attempts in ascending attempt ID order, including terminal attempts. *)
 val attempts_for_ticket : t -> Id.Ticket.t -> Attempt.t list
 
-(** Group nonterminal attempts from this immutable snapshot in one scan. Each
+(** Nonterminal attempts grouped by ticket in this immutable snapshot. Each
     group retains [attempts_for_ticket] order. Tickets with no active attempts
     are absent. *)
 val active_attempts_by_ticket : t -> Attempt.t list Id.Ticket.Map.t
@@ -132,6 +134,7 @@ val runs : t -> Record.t list
 val attempts : t -> Attempt.t list
 val reservations : t -> Reservation.t list
 val pools : t -> Allocation.Definition.t list
+val has_pools : t -> bool
 val ticket_policies : t -> Allocation.Ticket_policy.t list
 
 module Start_blocker : sig

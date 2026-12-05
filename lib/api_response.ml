@@ -174,3 +174,33 @@ let project layout json =
 let encoded_size layout json =
   String.length (Json.canonical (to_json (project layout json)))
 ;;
+
+let sized_planning_read ~workspace_revision ~data ~budget =
+  let result budget =
+    Json.obj
+      [ "workspace_revision", Json.int workspace_revision
+      ; "data", data
+      ; "budget", budget
+      ]
+  in
+  let fields =
+    match budget with
+    | `Object fields ->
+      (match
+         List.partition_tf fields ~f:(fun (key, _) -> String.equal key "returned_bytes")
+       with
+       | [ (_, `String "0") ], rest -> rest
+       | _ -> Json.fail Invalid_argument "expected exactly one zero returned_bytes field")
+    | _ -> Json.fail Invalid_argument "expected a planning read budget object"
+  in
+  (* The public projection contains this decimal string once. Only its digit
+     count varies, including the case where adding digits crosses a power of ten. *)
+  let fixed_bytes = encoded_size Planning_read (result budget) - 1 in
+  let rec settle bytes =
+    let size = fixed_bytes + String.length (Int.to_string bytes) in
+    if Int.equal size bytes then size else settle size
+  in
+  let bytes = settle (fixed_bytes + 1) in
+  let budget = Json.obj (("returned_bytes", Json.int bytes) :: fields) in
+  result budget, bytes
+;;

@@ -613,14 +613,18 @@ module Acquisition = struct
   end
 
   let allocated_tickets t =
-    let claimed =
-      Map.fold t.tickets ~init:Id.Ticket.Set.empty ~f:(fun ~key ~data ids ->
-        if Option.is_some data.Ticket.claim then Set.add ids key else ids)
-    in
-    List.fold (Agent_run.attempts t.agent_runs) ~init:claimed ~f:(fun ids attempt ->
-      if Attempt.State.terminal attempt.Attempt.state
-      then ids
-      else Set.add ids attempt.ticket)
+    (* Only pool usage depends on the union of claims and active attempts. *)
+    if not (Agent_run.has_pools t.agent_runs)
+    then Id.Ticket.Set.empty
+    else (
+      let claimed =
+        Map.fold t.tickets ~init:Id.Ticket.Set.empty ~f:(fun ~key ~data ids ->
+          if Option.is_some data.Ticket.claim then Set.add ids key else ids)
+      in
+      Map.fold
+        (Agent_run.active_attempts_by_ticket t.agent_runs)
+        ~init:claimed
+        ~f:(fun ~key ~data:_ ids -> Set.add ids key))
   ;;
 
   let increment count = if count = Int.max_value then count else count + 1
@@ -872,16 +876,17 @@ let ready ?run ?now_unix_ms t ticket =
   List.is_empty (eligibility_reasons ?run ?now_unix_ms t ticket)
 ;;
 
-let sort_ready tickets =
-  List.sort tickets ~compare:(fun a b ->
-    let rank priority = if priority = 0 then 5 else priority in
-    match Int.compare (rank a.Ticket.priority) (rank b.Ticket.priority) with
-    | 0 ->
-      (match Int.compare a.created_order b.created_order with
-       | 0 -> Id.Ticket.compare a.id b.id
-       | order -> order)
-    | order -> order)
+let compare_ready a b =
+  let rank priority = if priority = 0 then 5 else priority in
+  match Int.compare (rank a.Ticket.priority) (rank b.Ticket.priority) with
+  | 0 ->
+    (match Int.compare a.created_order b.created_order with
+     | 0 -> Id.Ticket.compare a.id b.id
+     | order -> order)
+  | order -> order
 ;;
+
+let sort_ready tickets = List.sort tickets ~compare:compare_ready
 
 let unfinished_children t (ticket : Ticket.t) =
   Map.data t.tickets
@@ -991,12 +996,21 @@ module Allocation_capture = struct
     |> sort_ready
   ;;
 
-  let selected t = List.hd (eligible_tickets t)
-
   let registered state run =
     match Agent_run.get_run state.agent_runs run with
     | Some record -> record
     | None -> Json.fail Not_found "run is not registered"
+  ;;
+
+  let scope state ~run ~project =
+    let registered = registered state run in
+    Option.iter project ~f:(fun id -> ignore (find_project state id : Project.t));
+    registered, Acquisition.capture state ~run:(Some run)
+  ;;
+
+  let in_project (ticket : Ticket.t) project =
+    Option.for_all project ~f:(fun id ->
+      Option.exists ticket.project ~f:(Id.Project.equal id))
   ;;
 
   let assess_entry state ~allocation ~registered ~leaf_only ~now_unix_ms ticket =
@@ -1036,18 +1050,29 @@ module Allocation_capture = struct
 
   let create state ~run ~project ~leaf_only ~now_unix_ms =
     Json.decode (fun () ->
-      let registered = registered state run in
-      Option.iter project ~f:(fun id -> ignore (find_project state id : Project.t));
-      let allocation = Acquisition.capture state ~run:(Some run) in
+      let registered, allocation = scope state ~run ~project in
       let entries =
         Map.data state.tickets
-        |> List.filter ~f:(fun ticket ->
-          Option.for_all project ~f:(fun id ->
-            Option.exists ticket.Ticket.project ~f:(Id.Project.equal id)))
+        |> List.filter ~f:(fun ticket -> in_project ticket project)
         |> List.map
              ~f:(assess_entry state ~allocation ~registered ~leaf_only ~now_unix_ms)
       in
       { revision = state.revision; entries; limits = allocation.attempt_limits })
+  ;;
+
+  let select state ~run ~project ~leaf_only ~now_unix_ms =
+    Json.decode (fun () ->
+      let registered, allocation = scope state ~run ~project in
+      Map.fold state.tickets ~init:None ~f:(fun ~key:_ ~data:(ticket : Ticket.t) best ->
+        (* A non-Todo ticket always has a graph exclusion. *)
+        if
+          Domain_command.Status.equal ticket.status Todo
+          && in_project ticket project
+          && Option.for_all best ~f:(fun current -> compare_ready ticket current < 0)
+          && Entry.eligible
+               (assess_entry state ~allocation ~registered ~leaf_only ~now_unix_ms ticket)
+        then Some ticket
+        else best))
   ;;
 
   let explanation t =
@@ -1491,7 +1516,65 @@ let validate_initial_instance t (instance : Workflow_template.Instance.t) =
       "instance local review policy differs from plan")
 ;;
 
-let validate ?previous t =
+let ticket_changes_for_validation ~previous t =
+  let done_ (ticket : Ticket.t) = Domain_command.Status.equal ticket.status Done in
+  let waiver_targets_equal (left : Waiver.t) (right : Waiver.t) =
+    Id.Ticket.equal left.prerequisite right.prerequisite
+  in
+  (* Unchanged tickets can refer back to a changed one. Reuse their checks only
+     when their references, visibility guarantees and graph edges still hold.
+     An isolated addition cannot be referenced by an already valid predecessor. *)
+  if
+    t.revision < previous.revision
+    || (not
+          (phys_equal t.settings previous.settings
+           && phys_equal t.workflow previous.workflow
+           && phys_equal t.projects previous.projects
+           && phys_equal t.milestones previous.milestones
+           && phys_equal t.hierarchy_policies previous.hierarchy_policies))
+    || not
+         (Sequence.for_all
+            (Map.symmetric_diff
+               previous.ticket_keys
+               t.ticket_keys
+               ~data_equal:Id.Ticket.equal)
+            ~f:(function
+            | _, `Right _ -> true
+            | _, (`Left _ | `Unequal _) -> false))
+  then None
+  else (
+    let changes =
+      Map.symmetric_diff previous.tickets t.tickets ~data_equal:phys_equal
+      |> Sequence.to_list
+    in
+    if
+      List.for_all changes ~f:(function
+        | _, `Left _ -> false
+        | id, `Right ticket ->
+          Id.Ticket.equal id ticket.id
+          && Option.is_none ticket.parent
+          && List.is_empty ticket.prerequisites
+          && List.is_empty ticket.waivers
+          && List.is_empty ticket.related
+        | _, `Unequal (before, after) ->
+          Id.Ticket.equal before.id after.id
+          && Option.equal Id.Project.equal before.project after.project
+          && Option.equal Id.Milestone.equal before.milestone after.milestone
+          && Option.equal Id.Ticket.equal before.parent after.parent
+          && List.equal Id.Ticket.equal before.prerequisites after.prerequisites
+          && List.equal waiver_targets_equal before.waivers after.waivers
+          && List.equal Id.Ticket.equal before.related after.related
+          && Bool.equal before.archived after.archived
+          && ((not (done_ before)) || done_ after))
+    then
+      Some
+        (List.filter_map changes ~f:(function
+           | _, `Left _ -> None
+           | _, (`Right ticket | `Unequal (_, ticket)) -> Some ticket))
+    else None)
+;;
+
+let validate_projection ?previous ~ticket_changes t =
   let capacity limit ~used ~attempted =
     if attempted > Admission.Limit.maximum limit
     then
@@ -1718,7 +1801,7 @@ let validate ?previous t =
       Invalid_argument
       "reason cannot be empty"
   in
-  Map.iter t.tickets ~f:(fun ticket ->
+  let validate_ticket ticket =
     Option.iter ticket.Ticket.hold ~f:(fun hold ->
       valid_reason hold.Hold.reason;
       bounded hold.timestamp 128);
@@ -1868,11 +1951,16 @@ let validate ?previous t =
       require
         (Int.equal claim.token (Allocation_lease.epoch claim.lease))
         Corrupt_store
-        "claim lease epoch differs from fencing token"));
-  (* Preserve the direct-edge cycle paths above before checking the additional
-     edges introduced by inheritance. Both checks validate the final state. *)
-  Hierarchy_graph.validate (hierarchy_graph t) ~tickets:(Map.keys t.tickets)
-  |> unwrap_domain;
+        "claim lease epoch differs from fencing token")
+  in
+  (match ticket_changes with
+   | Some tickets -> List.iter tickets ~f:validate_ticket
+   | None ->
+     Map.iter t.tickets ~f:validate_ticket;
+     (* Preserve the direct-edge cycle paths above before checking the additional
+        edges introduced by inheritance. Both checks validate the final state. *)
+     Hierarchy_graph.validate (hierarchy_graph t) ~tickets:(Map.keys t.tickets)
+     |> unwrap_domain);
   Map.iter t.handoffs ~f:(fun handoff ->
     require
       (List.length handoff.Handoff.resources <= 100)
@@ -1890,6 +1978,15 @@ let validate ?previous t =
     Referenced_resource_bytes
     ~used:(previous_used (fun state -> resource_admission_bytes state.resources))
     ~attempted:(resource_admission_bytes t.resources)
+;;
+
+let validate ?previous t = validate_projection ?previous ~ticket_changes:None t
+
+let validate_successor ~previous t =
+  validate_projection
+    ~previous
+    ~ticket_changes:(ticket_changes_for_validation ~previous t)
+    t
 ;;
 
 let validate_new_claim_run t (claim : Claim.t) =

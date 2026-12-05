@@ -1669,6 +1669,55 @@ class Integration(unittest.TestCase):
         self.assertFalse(health["workspaces"][0]["open"])
         self.assertEqual("Corrupt_store", health["workspaces"][0]["error"]["kind"])
 
+    def test_replay_checks_unmodified_dependents_before_a_repairing_suffix(self):
+        self.ticket("prerequisite")
+        self.ticket("dependent")
+        self.assertIn("result", self.mutation("dependency.add", {
+            "ticket_id": "dependent", "prerequisite_id": "prerequisite"}))
+        archived = self.mutation("ticket.archive", {
+            "ticket_id": "prerequisite", "expected_revision": "1", "archived": True})
+        self.assertEqual("Conflict", self.kind(archived))
+
+        update_params = {"ticket_id": "prerequisite", "expected_revision": "1",
+                         "title": "Intermediate"}
+        intermediate = self.mutation("ticket.update", update_params, mutation="middle")
+        self.assertIn("result", intermediate, intermediate)
+        capture = {"workspace_id": "demo", "at_revision": "4"}
+        before = self.ok("ticket.list", capture)
+        self.daemon.stop(kill=True)
+        self.daemon.start()
+        self.assertEqual(before, self.ok("ticket.list", capture))
+        self.assertEqual(intermediate, self.mutation("ticket.update", update_params, mutation="middle"))
+        self.assertIn("result", self.mutation("ticket.update", {
+            **update_params, "expected_revision": "2", "title": "Final"}))
+        self.daemon.stop()
+
+        workspace = self.root / "workspace"
+        head = workspace / "HEAD.json"
+        original_head = head.read_bytes()
+        directory = workspace / "transactions"
+        middle, final = [json.loads(next(directory.glob(f"{sequence:012}-*.json")).read_bytes())
+                         for sequence in (4, 5)]
+        changes = middle["events"]["changes"]
+        self.assertEqual(["Ticket_put"], [name for name, _ in changes])
+        changes[0][1]["archived"] = True
+
+        def write_rehashed(transaction):
+            raw = json.dumps(transaction, sort_keys=True, separators=(",", ":")).encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            (directory / f"{int(transaction['sequence']):012}-{digest}.json").write_bytes(raw)
+            return digest
+
+        final["previous"] = write_rehashed(middle)
+        # The final ticket version restores the original archive state. Even a
+        # fully rehashed chain must reject the broken earlier dependency.
+        head.write_text(json.dumps({**json.loads(original_head), "digest": write_rehashed(final)}))
+        self.daemon.start()
+        health = self.data("daemon.health", {})["workspaces"][0]
+        self.assertFalse(health["open"])
+        self.assertEqual("Conflict", health["error"]["kind"])
+        self.assertIn("archive would hide an unfinished prerequisite", health["error"]["message"])
+
     def test_recovery_rejects_rehashed_receipts_and_future_event_shapes(self):
         self.ticket()
         before = self.context()

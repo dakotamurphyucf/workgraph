@@ -7,6 +7,11 @@ five minutes of a common start signal. Mean ordinary request latency under
 sustained load should be within about 30 seconds. The measurements below include
 client queueing and connection time. Intentional waits are measured separately.
 
+The latest local profiling pass reduced mean ordinary request time to 2.16–2.19
+seconds in two matched 1,000-agent trials. Both finished all 1,000 tickets in
+under 26 seconds. The table below records the earlier qualification, including
+the remote measurements. [Matched performance and startup measurements](performance-profile.md)
+
 | Shared workspace on one daemon | Assigned and finished | Slowest assignment | Mean ordinary RPC |
 | --- | ---: | ---: | ---: |
 | 500 agents, local | 500 / 500 | 26.05 s | 9.37 s |
@@ -61,8 +66,8 @@ system can temporarily refuse a connection before Workgraph receives a frame.
 The CLI retries transient local connect failures within its deadline. A client
 that loses a write reply must recover the exact original request.
 
-The 1,000-ticket workspace took about 83 seconds to reopen and verify after
-all 1,000 agents finished. Readable export of comment-heavy workspaces near
+On the optimized executable the completed 1,000-ticket workspace reopened in
+4.02 seconds at the median across three local starts. Readable export of comment-heavy workspaces near
 the new planning limits used about 2.3 GB of daemon memory. Plan startup time,
 memory and backup disk space around the workload you intend to run.
 [Remote setup and recovery](../remote-cli.md) · [Release and upgrade notes](../releases/v0.9.0.md)
