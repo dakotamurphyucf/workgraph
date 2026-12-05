@@ -63,13 +63,14 @@ let compact schema =
   if not supported
   then schema
   else (
+    let canonical = Json.canonical_encoder () in
     let counts = String.Table.create () in
     let originals = String.Table.create () in
     let labels = String.Table.create () in
     let rec collect label value =
       (match value with
        | `Object _fields ->
-         let key = Json.canonical value in
+         let key = canonical value in
          Hashtbl.update counts key ~f:(fun count -> Option.value count ~default:0 + 1);
          Hashtbl.set originals ~key ~data:value;
          let label = if String.equal label "meta" then "metadata" else label in
@@ -100,7 +101,7 @@ let compact schema =
         in
         Hashtbl.set names ~key ~data:(label ^ "_" ^ digest)));
     let rec replace _label value =
-      match Hashtbl.find names (Json.canonical value) with
+      match Hashtbl.find names (canonical value) with
       | Some name -> Json.obj [ "$ref", Json.string ("#/$defs/" ^ name) ]
       | None -> children value ~f:replace
     in
@@ -114,7 +115,7 @@ let compact schema =
     match result, definitions with
     | `Object fields, _ :: _ ->
       let result = Json.obj (("$defs", Json.obj definitions) :: fields) in
-      if String.length (Json.canonical result) < String.length (Json.canonical schema)
+      if String.length (Json.canonical result) < String.length (canonical schema)
       then result
       else schema
     | _ -> schema)
