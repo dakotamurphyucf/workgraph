@@ -256,3 +256,26 @@ Across the earlier instrumented 1,000-client run, the commit worker accounted
 for 23.4 s of 31.0 s of total service, or 84% of service time for writes.
 202 commits took at least 25 ms and accounted for 8.3 s. Cutting CPU work in
 the planner helps, but users can still wait seconds behind durable writes.
+
+### Linux storage and queue behavior
+
+A three-vCPU, 4 GiB Linux ARM64 guest ran the same fixed-size workflow.
+Every trial assigned and finished one distinct ticket per agent, verified
+the journal chain, and recorded zero connection retries or refusals.
+
+| Agents and storage | Successful RPCs | Mean ordinary | p95 ordinary | Last assignment | Whole workflow |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 500, overlay | 4,500 | 1.32 s | 1.93 s | 11.30 s | 22.84 s |
+| 1,000, overlay | 9,000 | 4.11 s | 15.44 s | 41.39 s | 64.50 s |
+| 1,000, tmpfs | 9,000 | 1.00 s | 1.45 s | 3.58 s | 13.63 s |
+| 1,000, tmpfs, reverse order | 9,000 | 3.16 s | 13.94 s | 6.76 s | 47.63 s |
+| 1,000, overlay, reverse order | 9,000 | 8.02 s | 20.37 s | 25.36 s | 86.34 s |
+
+The first comparison placed the workspace and measurement logs together.
+The reverse-order pair kept both runs' logs on overlay and moved only the
+workspace. Both reverse-order runs reached a queue depth of 999. The oldest
+sampled wait reached 24.64 s on tmpfs and 21.74 s on overlay. In both pairs,
+memory-backed storage shortened assignment and total elapsed time. Host
+contention and variable finish times preclude assigning a fixed cost to an
+individual sync. Tmpfs loses its contents on shutdown and served only as an
+experimental control.

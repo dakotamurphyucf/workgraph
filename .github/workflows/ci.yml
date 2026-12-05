@@ -48,6 +48,8 @@ jobs:
           mkdir -p scratch/fault-qualification
           cc -shared -fPIC -O2 -Wall -Wextra -o scratch/fault-qualification/shim.so bench/fault_shim.c -ldl
           python3 bench/fault_matrix.py "$PWD/_build/default/bin/main.exe" "$PWD/scratch/fault-qualification/shim.so" "$PWD/scratch/fault-qualification/results" > scratch/fault-qualification/run.jsonl
+          ./dev build bench/recovery_fault_probe.exe
+          python3 bench/recovery_faults.py "$PWD/_build/default/bench/recovery_fault_probe.exe" "$PWD/scratch/fault-qualification/shim.so" "$PWD/scratch/fault-qualification/recovery-results" > scratch/fault-qualification/recovery.jsonl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         with:

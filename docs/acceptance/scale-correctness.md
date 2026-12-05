@@ -77,6 +77,20 @@ python3 bench/fault_matrix.py "$PWD/_build/default/bin/main.exe" \
 This exercises process and syscall faults. Physical power-loss behavior remains
 outside these measurements. The initial local emulator stopped the pinned AlmaLinux 10 x86_64 image before toolchain setup because its CPU lacked x86-64-v3 support. Later local packaging checks used QEMU with x86-64-v3 support. Native x86_64 release qualification is a separate check.
 
+A companion Linux regression checks adoption of visible Planning and History
+files after interrupted publication. It injects a second sync failure during
+adoption and checks that a successful retry returns the original exact receipt.
+The matrix also checks rejection of altered files and successful reuse of a
+committed History blob by a forked session. Run it with the same shim and a fresh
+output directory.
+
+```sh
+./dev build bench/recovery_fault_probe.exe
+python3 bench/recovery_faults.py "$PWD/_build/default/bench/recovery_fault_probe.exe" \
+  "$PWD/scratch/fault-qualification/shim.so" \
+  "$PWD/scratch/fault-qualification/recovery-results"
+```
+
 The reviewed aarch64 executable was also packaged with 126 dependency notices.
 The native archive SHA-256 was
 `9ae727826aae8391fbcf9435a2647104b25d00de9be4095fb1131ba88914a18f`.
