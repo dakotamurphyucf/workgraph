@@ -20,8 +20,8 @@ module Limit = struct
 
   let maximum = function
     | Planning_commits -> 100_000
-    | Planning_transaction_bytes -> 128 * 1024 * 1024
-    | Planning_payload_bytes | History_batch_bytes -> 64 * 1024 * 1024
+    | Planning_transaction_bytes -> 256 * 1024 * 1024
+    | Planning_payload_bytes | History_batch_bytes -> 128 * 1024 * 1024
     | History_commits -> 1_000_000
     | Tickets | Resources | Fact_keys -> 10_000
     | Projects | Milestones -> 1_000

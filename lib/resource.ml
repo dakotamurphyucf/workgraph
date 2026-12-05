@@ -57,7 +57,7 @@ module Change = struct
   [@@deriving sexp, jsonaf]
 end
 
-let max_blob_bytes = 64 * 1024 * 1024
+let max_blob_bytes = 128 * 1024 * 1024
 let require condition kind message = if not condition then Json.fail kind message
 
 let validate_filename filename =
@@ -118,7 +118,10 @@ let validate_version (v : Version.t) =
     Corrupt_store
     "invalid resource digest";
   Option.iter v.size_bytes ~f:(fun n ->
-    require (n >= 0 && n <= max_blob_bytes) Invalid_argument "resource exceeds 64MiB");
+    require
+      (n >= 0 && n <= max_blob_bytes)
+      Invalid_argument
+      "resource size must be 0..128MiB");
   validate_filename v.filename;
   validate_mime v.mime_type
 ;;

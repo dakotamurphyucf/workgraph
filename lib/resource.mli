@@ -57,4 +57,7 @@ val validate_metadata : Metadata.t -> unit
 val validate : t -> unit
 val apply : t option -> Change.t -> t
 val get_version : t -> revision:int option -> Version.t
+
+(** Maximum bytes in one immutable resource version. Upload and download use
+    bounded ranges, and cumulative workspace admission applies separately. *)
 val max_blob_bytes : int

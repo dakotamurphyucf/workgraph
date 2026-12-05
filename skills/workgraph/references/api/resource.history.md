@@ -635,7 +635,7 @@ For preconditions and a small example, run `workgraph help resource.history`. Us
                           {
                             "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                             "type": "string",
-                            "x-maximumDecimal": "67108864"
+                            "x-maximumDecimal": "134217728"
                           },
                           {
                             "type": "null"

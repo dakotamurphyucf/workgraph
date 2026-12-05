@@ -330,7 +330,7 @@ A failed metadata revision check can leave such an orphan and no visible version
 You may retry finish with corrected metadata and a new mutation ID while the upload
 remains live. Publication is currently a standalone mutation, outside batch groups.
 
-Limits are 64 MiB per file, eight active uploads and 256 MiB reserved upload bytes
+Limits are 128 MiB per file, eight active uploads and 256 MiB reserved upload bytes
 per workspace, and 512 MiB of distinct referenced blob bytes. Resource history and
 orphan blobs are retained; the referenced-byte limit is not a total disk quota.
 Streaming verification, export and downloads use buffers no larger than 256 KiB.
@@ -377,12 +377,12 @@ stdout in JSON mode. Text/raw output modes keep errors on stderr so they cannot
 contaminate streamed content. Journal paths and other diagnostics remain on stderr.
 A nonzero exit status
 indicates failure. `--timeout SECONDS` uses a finite monotonic deadline, default
-30 seconds, maximum one hour. A timed-out write, early disconnect, or invalid
+300 seconds, maximum one hour. Clients can retry a saturated local socket before transmitting within that deadline. A timed-out write, early disconnect, or invalid
 acknowledgement reports `Outcome_unknown` once transmission might have started.
-There are no automatic retries. Use `registry receipt` or `workspace receipt`
+After transmission, the CLI leaves the retry decision to the caller. Use `registry receipt` or `workspace receipt`
 to inspect a known mutation, then retry the same request when appropriate.
 
-The OCaml library exposes `Client.create`, `execute`/`invoke`, typed `mutate` for
+The OCaml library exposes `Client.connect` for local and SSH endpoints, `Client.create` for local sockets, `execute`/`invoke`, typed `mutate` for
 all public `Domain_command.t` operations, typed `administrate` for workspace
 lifecycle, and typed `query` selectors with workspace-revision/budget envelopes.
 `Wire_command.encode` preserves omitted patches versus nullable clears and rejects
@@ -578,10 +578,12 @@ Process-kill tests do not prove hardware power-loss behavior.
 Current bounds: 4 MiB wire frames/authoritative JSON files, nesting depth 64, 512-byte titles,
 64 KiB text bodies, 10,000 tickets, 1,000 projects/milestones/actors/labels,
 100 custom statuses, 100 labels per ticket, 10,000 resources and 100 links per resource,
-100,000 transactions, 64 MiB
-resolved event data and 128 MiB stored transaction bytes per workspace. The limits
+100,000 transactions, 128 MiB
+resolved event data and 256 MiB stored transaction bytes per workspace. The limits
 are enforced to bound the local service, not measured capacity claims. Large responses
 require smaller query pages. There is no history pruning or blob garbage collection.
+The [durable capacity qualification](acceptance/durable-capacity.md) lists the
+independent limits on transfers, planning, history, registry data and exports.
 
 ## Coordination workflow
 

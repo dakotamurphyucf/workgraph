@@ -276,6 +276,7 @@ type t =
   ; activity : Jsonaf.t list
   ; activity_by_target :
       (Entity_ref.t, Jsonaf.t list, Entity_ref.comparator_witness) Map.t
+  ; activity_index : Planning_lineage.Index.t
   ; retained_bytes : int
   }
 
@@ -358,6 +359,7 @@ let empty ~workspace ~name =
       ; resources = Id.Resource.Map.empty
       ; activity = []
       ; activity_by_target = Map.empty (module Entity_ref)
+      ; activity_index = Planning_lineage.Index.empty
       ; retained_bytes = 0
       }
 ;;
@@ -680,9 +682,22 @@ module Acquisition = struct
     @ List.map (pool_reasons ~allocated_tickets ~ticket candidate) ~f:allocation
   ;;
 
-  let assess t ~ticket ~actor ~run ~intent =
+  type capture =
+    { allocated_tickets : Id.Ticket.Set.t
+    ; attempt_limits : Allocation.Budget_limit.t list
+    }
+
+  let capture t ~run =
+    { allocated_tickets = allocated_tickets t
+    ; attempt_limits =
+        Option.value_map run ~default:[] ~f:(fun run ->
+          Agent_run_policy.allocation_limits t.policies run ~runs:t.agent_runs)
+    }
+  ;;
+
+  let assess_in_capture t capture ~ticket ~actor ~run ~intent =
     let open Allocation_admission_reason in
-    let allocated_tickets = allocated_tickets t in
+    let { allocated_tickets; attempt_limits } = capture in
     let candidate = candidate t ~ticket ~allocated_tickets in
     let actor_policy = actor_policy t ticket in
     let constrained =
@@ -722,20 +737,23 @@ module Acquisition = struct
       if not (Intent.equal intent Attempt)
       then []
       else
-        Option.value_map run ~default:[] ~f:(fun run ->
-          Agent_run_policy.allocation_limits t.policies run ~runs:t.agent_runs
-          |> List.map ~f:(fun exhausted ->
-            Budget_exhausted
-              { budget =
-                  (match exhausted.Allocation.Budget_limit.kind with
-                   | Attempts -> Total_attempts
-                   | Active_attempts -> Active_attempts)
-              ; used = exhausted.used
-              ; limit = exhausted.limit
-              ; attempted = increment exhausted.used
-              }))
+        List.map attempt_limits ~f:(fun exhausted ->
+          Budget_exhausted
+            { budget =
+                (match exhausted.Allocation.Budget_limit.kind with
+                 | Attempts -> Total_attempts
+                 | Active_attempts -> Active_attempts)
+            ; used = exhausted.used
+            ; limit = exhausted.limit
+            ; attempted = increment exhausted.used
+            })
     in
     run_reasons @ pool_reasons @ budget_reasons
+  ;;
+
+  let assess t ~ticket ~actor ~run ~intent =
+    let capture = capture t ~run:(if Intent.equal intent Attempt then run else None) in
+    assess_in_capture t capture ~ticket ~actor ~run ~intent
   ;;
 
   let ensure t ~ticket ~actor ~run ~intent =
@@ -981,11 +999,12 @@ module Allocation_capture = struct
     | None -> Json.fail Not_found "run is not registered"
   ;;
 
-  let assess_entry state ~registered ~leaf_only ~now_unix_ms ticket =
+  let assess_entry state ~allocation ~registered ~leaf_only ~now_unix_ms ticket =
     let allocation_reasons =
       List.concat_map [ Acquisition.Intent.Claim; Attempt ] ~f:(fun intent ->
-        Acquisition.assess
+        Acquisition.assess_in_capture
           state
+          allocation
           ~ticket
           ~actor:registered.Agent_run.Record.actor
           ~run:(Some registered.id)
@@ -1005,9 +1024,11 @@ module Allocation_capture = struct
 
   let assess_ticket state ~run ~now_unix_ms ticket =
     Json.decode (fun () ->
+      let registered = registered state run in
       assess_entry
         state
-        ~registered:(registered state run)
+        ~allocation:(Acquisition.capture state ~run:(Some run))
+        ~registered
         ~leaf_only:false
         ~now_unix_ms
         ticket)
@@ -1017,18 +1038,16 @@ module Allocation_capture = struct
     Json.decode (fun () ->
       let registered = registered state run in
       Option.iter project ~f:(fun id -> ignore (find_project state id : Project.t));
+      let allocation = Acquisition.capture state ~run:(Some run) in
       let entries =
         Map.data state.tickets
         |> List.filter ~f:(fun ticket ->
           Option.for_all project ~f:(fun id ->
             Option.exists ticket.Ticket.project ~f:(Id.Project.equal id)))
-        |> List.map ~f:(assess_entry state ~registered ~leaf_only ~now_unix_ms)
+        |> List.map
+             ~f:(assess_entry state ~allocation ~registered ~leaf_only ~now_unix_ms)
       in
-      { revision = state.revision
-      ; entries
-      ; limits =
-          Agent_run_policy.allocation_limits state.policies run ~runs:state.agent_runs
-      })
+      { revision = state.revision; entries; limits = allocation.attempt_limits })
   ;;
 
   let explanation t =
@@ -1619,20 +1638,19 @@ let validate ?previous t =
    with
    | Ok () -> ()
    | Error error -> raise (Json.Decode_error error));
-  Map.iter t.tickets ~f:(fun ticket ->
-    List.iter (Agent_run.attempts_for_ticket t.agent_runs ticket.Ticket.id) ~f:(fun a ->
-      if not (Attempt.State.terminal a.state)
-      then (
-        let owner =
-          match Agent_run.get_run t.agent_runs a.run with
-          | Some r -> r
-          | None -> Json.fail Not_found "attempt run not found"
-        in
-        require
-          (not (Agent_run.Status.terminal owner.status))
-          Conflict
-          "terminal run retains an active attempt";
-        check_claim ticket ~actor:owner.actor ~run:(Some a.run) ~token:a.token)));
+  Map.iteri (Agent_run.active_attempts_by_ticket t.agent_runs) ~f:(fun ~key ~data ->
+    let ticket = find_ticket t key in
+    List.iter data ~f:(fun a ->
+      let owner =
+        match Agent_run.get_run t.agent_runs a.Attempt.run with
+        | Some r -> r
+        | None -> Json.fail Not_found "attempt run not found"
+      in
+      require
+        (not (Agent_run.Status.terminal owner.status))
+        Conflict
+        "terminal run retains an active attempt";
+      check_claim ticket ~actor:owner.actor ~run:(Some a.run) ~token:a.token));
   valid_title t.name;
   Option.iter t.settings.name ~f:valid_title;
   List.iter (Discussion.targets t.discussion) ~f:(validate_target t);

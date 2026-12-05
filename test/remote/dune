@@ -1,0 +1,5 @@
+(rule
+ (alias runtest)
+ (deps bridge_test.py ../daemon_ready.py)
+ (action
+  (run python3 %{dep:bridge_test.py} %{exe:../../bin/main.exe})))

@@ -1218,6 +1218,8 @@ let replay t payload =
       revision = t.revision + 1
     ; activity = audit :: t.activity
     ; activity_by_target
+    ; activity_index =
+        Planning_lineage.Index.append t.activity_index ~event:audit |> unwrap_domain
     ; retained_bytes
     })
 ;;

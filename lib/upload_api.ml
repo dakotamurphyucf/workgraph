@@ -57,7 +57,8 @@ module Begin_request = struct
       ~decode:(fun (identity, (size_bytes, digest)) ->
         Ok { identity; size_bytes; digest })
       ~encode:(fun { identity; size_bytes; digest } -> identity, (size_bytes, digest))
-      ~description:"Declare an immutable byte identity for live staging; at most 64MiB."
+      ~description:
+        "Declare the immutable byte identity of a file up to 128MiB for live staging."
   ;;
 end
 
@@ -101,7 +102,7 @@ module Chunk_request = struct
       ~decode:(fun (identity, (offset, bytes)) ->
         if offset > Resource.max_blob_bytes - String.length bytes
         then
-          Error (Problem.create Invalid_argument "upload chunk exceeds 64MiB byte range")
+          Error (Problem.create Invalid_argument "upload chunk exceeds 128MiB byte range")
         else Ok { identity; offset; bytes })
       ~encode:(fun { identity; offset; bytes } -> identity, (offset, bytes))
       ~description:

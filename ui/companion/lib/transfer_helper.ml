@@ -24,6 +24,8 @@ module Stage = struct
     ; diagnostic : Problem.t option
     }
 
+  let max_size_bytes = 64 * 1024 * 1024
+
   let status_name = function
     | Incoming -> "incoming"
     | Sealed -> "sealed"
@@ -65,7 +67,7 @@ module Stage = struct
       let digest = Api_codec.decode Resource_wire.digest (get "digest") |> Disk.unwrap in
       let size_bytes = Json.integer (get "size_bytes") in
       let received = Json.integer (get "received") in
-      if size_bytes > Resource.max_blob_bytes || received > size_bytes
+      if size_bytes > max_size_bytes || received > size_bytes
       then Json.fail Corrupt_store "invalid staged resource byte counts";
       let status =
         match Json.text (get "status") with
@@ -655,7 +657,7 @@ let begin_stage t ~id ~digest ~size_bytes =
     ensure_synced t;
     ignore
       (Api_codec.decode Resource_wire.digest (Json.string digest) |> Disk.unwrap : string);
-    if size_bytes < 0 || size_bytes > Resource.max_blob_bytes
+    if size_bytes < 0 || size_bytes > Stage.max_size_bytes
     then Json.fail Invalid_argument "resource stage size must be0..64MiB";
     let stage =
       match Map.find t.stages id with

@@ -57,3 +57,10 @@ val run
   -> socket:string
   -> max_exchange_seconds:float
   -> (Outcome.t, Problem.t) Result.t
+
+val run_on
+  :  t
+  -> env:Eio_unix.Stdenv.base
+  -> Client.endpoint
+  -> max_exchange_seconds:float
+  -> (Outcome.t, Problem.t) Result.t

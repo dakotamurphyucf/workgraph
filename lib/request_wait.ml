@@ -146,7 +146,7 @@ let collect t ~now ~sleep ~exchange =
     poll None 0)
 ;;
 
-let run t ~net ~clock ~socket ~max_exchange_seconds =
+let run_with t ~clock ~connect ~max_exchange_seconds =
   Json.decode (fun () ->
     if (not (Float.is_finite max_exchange_seconds)) || Float.(max_exchange_seconds <= 0.)
     then
@@ -161,12 +161,20 @@ let run t ~net ~clock ~socket ~max_exchange_seconds =
     in
     let exchange ~timeout_seconds request =
       Result.bind
-        (Client.create
-           ~net
-           ~clock
-           ~socket
-           ~timeout_seconds:(Float.min timeout_seconds max_exchange_seconds))
+        (connect ~timeout_seconds:(Float.min timeout_seconds max_exchange_seconds))
         ~f:(fun client -> Client.invoke client request)
     in
     collect t ~now ~sleep:(Eio.Time.Mono.sleep clock) ~exchange |> Disk.unwrap)
+;;
+
+let run t ~net ~clock ~socket ~max_exchange_seconds =
+  run_with t ~clock ~max_exchange_seconds ~connect:(Client.create ~net ~clock ~socket)
+;;
+
+let run_on t ~env endpoint ~max_exchange_seconds =
+  run_with
+    t
+    ~clock:(Eio.Stdenv.mono_clock env)
+    ~max_exchange_seconds
+    ~connect:(Client.connect ~env endpoint)
 ;;

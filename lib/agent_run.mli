@@ -79,6 +79,12 @@ val get_run : t -> Id.Run.t -> Record.t option
 val get_attempt : t -> Attempt.Id.t -> Attempt.t option
 val get_reservation : t -> Reservation.Name.t -> Reservation.t option
 val attempts_for_ticket : t -> Id.Ticket.t -> Attempt.t list
+
+(** Group nonterminal attempts from this immutable snapshot in one scan. Each
+    group retains [attempts_for_ticket] order. Tickets with no active attempts
+    are absent. *)
+val active_attempts_by_ticket : t -> Attempt.t list Id.Ticket.Map.t
+
 val pending_actions : t -> Runner_action.t list
 val session_references : t -> Session_id.t list
 

@@ -1078,12 +1078,7 @@ let query ?now_unix_ms t ~method_ ~params =
         Activity_digest.build t request |> unwrap_domain |> Activity_digest.result
       | _ -> Json.fail Invalid_argument "unsupported resume method")
   else if String.equal method_ "changes.read"
-  then
-    Change_feed.read
-      ~workspace:t.workspace
-      ~revision:t.revision
-      ~activity:t.activity
-      ~params
+  then Change_feed.read_indexed t.activity_index ~workspace:t.workspace ~params
   else if List.mem Facts.query_methods method_ ~equal:String.equal
   then
     Json.decode (fun () ->

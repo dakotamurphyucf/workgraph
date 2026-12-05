@@ -453,7 +453,7 @@ let recover ~fs ~root ~workspace ~sequence ~head =
         in
         let bytes_seen = bytes_seen + String.length bytes in
         if bytes_seen > Admission.Limit.maximum History_batch_bytes
-        then Json.fail Corrupt_store "history metadata exceeds 64MiB";
+        then Json.fail Corrupt_store "history metadata exceeds 128MiB";
         collect (sequence - 1) previous ((digest, bytes, json) :: batches) bytes_seen)
   in
   let batches, bytes_seen = collect sequence head [] 0 in

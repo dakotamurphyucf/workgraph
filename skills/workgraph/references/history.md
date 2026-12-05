@@ -243,7 +243,7 @@ workspace until worker completion; idle cached captures do not prevent closing i
 
 The current retention contract retains every acknowledged event; capacity exhaustion
 rejects new work with Blocked and deletes nothing. History journal is bounded to 1000000
-commits, 4MiB per encoded batch and 64MiB retained encoded batch metadata.
+commits, 4MiB per encoded batch and 128MiB retained encoded batch metadata.
 
 Bytes referenced by events are durable before acknowledgement. Crash recovery excludes
 orphan/unpublished tails and verifies referenced blobs; uncertain publication fences the

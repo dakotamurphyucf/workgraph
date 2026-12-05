@@ -17,3 +17,27 @@ val with_checkpoint
   -> through:int
   -> checkpoint:int option
   -> (t * string option, Problem.t) Result.t
+
+type capture = t
+
+module Index : sig
+  (** Immutable, derived planning index. Each append checks and hashes one
+      contiguous audit entry. Appends share prefixes with the previous capture.
+      Nothing in the index is serialized. *)
+  type t
+
+  val empty : t
+  val revision : t -> int
+  val append : t -> event:Jsonaf.t -> (t, Problem.t) Result.t
+
+  (** Read retained digests without hashing the corresponding audit entries. *)
+  val with_checkpoint
+    :  t
+    -> through:int
+    -> checkpoint:int option
+    -> (capture * string option, Problem.t) Result.t
+
+  (** Ascending audit entries strictly after [after] and at most [through].
+      The range starts with a logarithmic seek. An empty range needs no seek. *)
+  val entries : t -> after:int -> through:int -> Jsonaf.t Sequence.t
+end

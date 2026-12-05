@@ -211,6 +211,8 @@ class HistorySocketTest(unittest.TestCase):
                     restored_payload = read("history.payload", event_ref=event_ref, head=head, length="262144")
                     self.assertEqual(base64.b64decode(restored_payload["data"]["bytes_base64"]), payload)
                     self.assertEqual(read("history.read", session_id="conversation", direction="after", head=head), old)
+                    self.assertEqual(appended, mutate("session.append", "append", **append_params))
+                    self.assertEqual(call("changes.read", workspace_id="history"), planning_before)
                     call("daemon.shutdown")
                     self.assertEqual(daemon.wait(timeout=10), 0)
                 finally:

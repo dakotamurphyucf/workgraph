@@ -58,7 +58,7 @@ let begin_upload t ~id ~actor ~now_unix_ms ~size_bytes ~digest =
   Disk.protect (fun () ->
     if Int64.(now_unix_ms < 0L) then Json.fail Invalid_argument "negative upload clock";
     if size_bytes < 0 || size_bytes > Resource.max_blob_bytes
-    then Json.fail Invalid_argument "upload size must be 0..64MiB";
+    then Json.fail Invalid_argument "upload size must be 0..128MiB";
     if
       String.length digest <> 64
       || not

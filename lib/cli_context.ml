@@ -1,23 +1,49 @@
 open Core
 
 type t =
-  { socket : string
+  { endpoint : Client.endpoint
   ; workspace_id : string
   ; actor_id : string option
   ; run_id : string option
   ; request_directory : string option
   }
 
-let socket t = t.socket
+let endpoint t = t.endpoint
+
+let socket t =
+  match t.endpoint with
+  | Unix_socket socket -> socket
+  | Ssh _ -> Json.fail Invalid_argument "remote context has no local socket"
+;;
+
 let request_directory t = t.request_directory
 
 let of_json value =
   Json.decode (fun () ->
     Json.fields
       value
-      ~allowed:[ "socket"; "workspace_id"; "actor_id"; "run_id"; "request_directory" ];
-    let socket = Json.field value "socket" |> Json.text in
-    Platform.validate_socket_path socket |> Disk.unwrap;
+      ~allowed:
+        [ "socket"
+        ; "ssh"
+        ; "ssh_config"
+        ; "workspace_id"
+        ; "actor_id"
+        ; "run_id"
+        ; "request_directory"
+        ];
+    let ssh = Json.optional value "ssh" in
+    let socket = Json.optional value "socket" in
+    let config = Option.map (Json.optional value "ssh_config") ~f:Json.text in
+    let endpoint =
+      match socket, ssh, config with
+      | Some value, None, None ->
+        let socket = Json.text value in
+        Platform.validate_socket_path socket |> Disk.unwrap;
+        Client.Unix_socket socket
+      | None, Some value, config ->
+        Ssh (Ssh_endpoint.of_string ?config (Json.text value) |> Disk.unwrap)
+      | _ -> Json.fail Invalid_argument "context requires exactly one of socket or ssh"
+    in
     let workspace_id =
       Json.field value "workspace_id"
       |> Id.Workspace.t_of_jsonaf
@@ -40,12 +66,22 @@ let of_json value =
         Disk.absolute path;
         path)
     in
-    { socket; workspace_id; actor_id; run_id; request_directory })
+    { endpoint; workspace_id; actor_id; run_id; request_directory })
 ;;
 
 let to_json t =
+  let endpoint =
+    match t.endpoint with
+    | Unix_socket socket -> [ "socket", Json.string socket ]
+    | Ssh ssh ->
+      ("ssh", Json.string (Ssh_endpoint.to_string ssh))
+      :: Option.to_list
+           (Option.map (Ssh_endpoint.config ssh) ~f:(fun path ->
+              "ssh_config", Json.string path))
+  in
   Json.obj
-    ([ "socket", Json.string t.socket; "workspace_id", Json.string t.workspace_id ]
+    (endpoint
+     @ [ "workspace_id", Json.string t.workspace_id ]
      @ Option.to_list (Option.map t.actor_id ~f:(fun v -> "actor_id", Json.string v))
      @ Option.to_list (Option.map t.run_id ~f:(fun v -> "run_id", Json.string v))
      @ Option.to_list

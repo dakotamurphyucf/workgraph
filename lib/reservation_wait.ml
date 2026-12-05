@@ -513,13 +513,12 @@ let collect t ~now ~max_exchange_seconds ~fresh_mutation ~save ~exchange =
        | `Ok response -> acquire t.request response.cursor))
 ;;
 
-let run
+let run_with
       t
       ~fs
-      ~net
       ~clock
       ~random
-      ~socket
+      ~connect
       ~request_directory
       ~max_exchange_seconds
       ~on_saved
@@ -555,8 +554,21 @@ let run
         path)
     in
     let exchange ~timeout_seconds request =
-      Result.bind (Client.create ~net ~clock ~socket ~timeout_seconds) ~f:(fun client ->
+      Result.bind (connect ~timeout_seconds) ~f:(fun client ->
         Client.invoke client request)
     in
     collect t ~now ~max_exchange_seconds ~fresh_mutation ~save ~exchange |> unwrap)
+;;
+
+let run t ~fs ~net ~clock ~random ~socket =
+  run_with t ~fs ~clock ~random ~connect:(Client.create ~net ~clock ~socket)
+;;
+
+let run_on t ~env endpoint =
+  run_with
+    t
+    ~fs:(Eio.Stdenv.fs env)
+    ~clock:(Eio.Stdenv.mono_clock env)
+    ~random:(Eio.Stdenv.secure_random env)
+    ~connect:(Client.connect ~env endpoint)
 ;;

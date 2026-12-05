@@ -16,6 +16,7 @@ Daemon administration controls the local service and complete registry exports.
 | --- | --- | --- |
 | [daemon.export_all](../api/daemon.export_all.md) | method | You need a portable multi-workspace backup with a recorded export job. |
 | [daemon.health](../api/daemon.health.md) | method | You need to diagnose service readiness or quarantined workspaces before normal operations. |
+| [daemon.load](../api/daemon.load.md) | method | You need to distinguish idle observers from queued or executing work. |
 | [daemon.restore_all](../api/daemon.restore_all.md) | method | You need to recover a full multi-workspace backup into a registry without those identities. |
 | [daemon.shutdown](../api/daemon.shutdown.md) | method | The service must stop while preserving managed state and finishing admitted work. |
 

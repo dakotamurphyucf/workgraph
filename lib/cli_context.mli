@@ -8,7 +8,12 @@ type t
 
 val of_json : Jsonaf.t -> (t, Problem.t) Result.t
 val to_json : t -> Jsonaf.t
+val endpoint : t -> Client.endpoint
+
+(** Access a local context's socket. Remote contexts raise
+    [Json.Decode_error Invalid_argument]; use [endpoint] for both transports. *)
 val socket : t -> string
+
 val request_directory : t -> string option
 
 (** Inserts missing scope/attribution defaults admitted by executable schemas.

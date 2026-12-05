@@ -47,7 +47,7 @@ try {
     maxBuffer: 64 * 1024 * 1024,
   });
   const descriptors = JSON.parse(metadata.stdout);
-  assert.equal(descriptors.methods.length, 269);
+  assert.equal(descriptors.methods.length, 270);
   report.descriptorSha256 = hash(Buffer.from(metadata.stdout));
   const discovery = JSON.parse(
     (
@@ -237,5 +237,5 @@ if (report.failures.length) {
   process.exitCode = 1;
 } else
   console.log(
-    `269 native contracts, 32 catalog surfaces and explicit authorization/unknown boundaries passed; report ${options.get("--out")}`,
+    `270 native contracts, 32 catalog surfaces and explicit authorization/unknown boundaries passed; report ${options.get("--out")}`,
   );

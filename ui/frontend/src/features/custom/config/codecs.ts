@@ -1,6 +1,7 @@
 import { jsonField } from "../../../core/json";
 import * as c from "../../../core/protocol/codec";
 import * as d from "../../../core/protocol/decoders";
+import { resourceSizeCodec } from "../../knowledge/resources/codecs";
 import type {
   CatalogConfig,
   CellFormat,
@@ -55,11 +56,7 @@ export const pinCodec: c.Codec<ContentPin> = c.record({
   resource_id: d.identifier,
   version: d.positiveDecimal,
   digest: d.digest,
-  size_bytes: c.refine(
-    d.decimal,
-    (value) => BigInt(value) <= 67_108_864n,
-    "native resource size at most 64 MiB",
-  ),
+  size_bytes: resourceSizeCodec,
 });
 export const scopeCodec: c.Codec<ConfigScope> = c.tagged<ConfigScope>("kind", {
   workspace: c.record({ kind: c.literal("workspace") }),

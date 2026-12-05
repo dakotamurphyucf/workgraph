@@ -34,10 +34,10 @@ const bounded = (maximum: number) =>
     (s) => new TextEncoder().encode(s).byteLength <= maximum,
     `UTF-8 text at most ${maximum} bytes`,
   );
-const size = c.refine(
+export const resourceSizeCodec = c.refine(
   d.decimal,
-  (s) => s.length < 8 || (s.length === 8 && s <= "67108864"),
-  "resource byte count at most 64 MiB",
+  (value) => BigInt(value) <= 134_217_728n,
+  "resource byte count at most 128 MiB",
 );
 const filename = c.refine(
   bounded(255),
@@ -58,7 +58,7 @@ const mime = c.refine(
 export const resourceVersionCodec: c.Codec<ResourceVersion> = fields({
   revision: d.positiveDecimal,
   digest: d.digest,
-  size_bytes: c.nullable(size),
+  size_bytes: c.nullable(resourceSizeCodec),
   actor_id: d.identifier,
   timestamp: bounded(128),
   filename,
@@ -116,10 +116,10 @@ const chunkFields = {
   resource_id: d.identifier,
   version: d.positiveDecimal,
   digest: d.digest,
-  size_bytes: size,
-  offset: size,
+  size_bytes: resourceSizeCodec,
+  offset: resourceSizeCodec,
   chunk_digest: d.digest,
-  next_offset: c.nullable(size),
+  next_offset: c.nullable(resourceSizeCodec),
   eof: c.boolean,
 };
 function range<

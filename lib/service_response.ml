@@ -91,6 +91,7 @@ let layout method_ =
     | "resource.history" -> Planning_read
     | "initialize"
     | "daemon.shutdown"
+    | "daemon.load"
     | "daemon.health"
     | "workspace.list"
     | "export.verify"

@@ -45,6 +45,48 @@ let start id ticket =
     }
 ;;
 
+let%expect_test "grouped active attempts agree with per-ticket validation scans" =
+  let t = apply Agent_run.empty (register "worker") in
+  let t = apply t (start "z-active" "first") in
+  let t = apply t (start "b-terminal" "second") in
+  let t = apply t (start "a-terminal" "third") in
+  let finish t id =
+    apply
+      t
+      (Attempt_finish
+         { id = attempt_id id; expected_revision = 1; state = Failed; evidence = "retry" })
+  in
+  let t = finish (finish t "b-terminal") "a-terminal" in
+  let t = apply t (start "a-active" "second") in
+  let tickets = List.map [ "first"; "second"; "third"; "unused" ] ~f:ticket_id in
+  let reference =
+    List.filter_map tickets ~f:(fun ticket ->
+      match
+        Agent_run.attempts_for_ticket t ticket
+        |> List.filter ~f:(fun a -> not (Attempt.State.terminal a.state))
+      with
+      | [] -> None
+      | active -> Some (ticket, active))
+  in
+  let grouped = Agent_run.active_attempts_by_ticket t |> Map.to_alist in
+  let equal (left_ticket, left_attempts) (right_ticket, right_attempts) =
+    Id.Ticket.equal left_ticket right_ticket
+    && List.equal Attempt.equal left_attempts right_attempts
+  in
+  print_s [%sexp (List.equal equal reference grouped : bool)];
+  let order =
+    List.map grouped ~f:(fun (ticket, attempts) ->
+      ( Id.Ticket.to_string ticket
+      , List.map attempts ~f:(fun a -> Attempt.Id.to_string a.Attempt.id) ))
+  in
+  print_s [%sexp (order : (string * string list) list)];
+  [%expect
+    {|
+    true
+    ((first (z-active)) (second (a-active)))
+    |}]
+;;
+
 let%expect_test "resolved replay and strict command/event codecs" =
   let command = register "worker" in
   let method_, params = Agent_run.encode command in

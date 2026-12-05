@@ -7,11 +7,18 @@ type job =
 type loaded =
   { store : Store.t
   ; state : State.t
+  ; planning_changed : Eio.Condition.t
+  ; history_changed : Eio.Condition.t
   ; planning_admission : Admission.t list
   }
 
 let loaded_capture ~store ~state =
-  { store; state; planning_admission = State.admission state }
+  { store
+  ; state
+  ; planning_admission = State.admission state
+  ; planning_changed = Eio.Condition.create ()
+  ; history_changed = Eio.Condition.create ()
+  }
 ;;
 
 type history_lane =
@@ -19,7 +26,10 @@ type history_lane =
   | Slow
 
 type message =
-  | Request of Jsonaf.t * (Jsonaf.t, Problem.t) Result.t Eio.Promise.u
+  | Request of
+      Service_admission.queued option
+      * Jsonaf.t
+      * (Jsonaf.t, Problem.t) Result.t Eio.Promise.u
   | Export_finished of string * (unit, Problem.t) Result.t
   | History_finished of
       { workspace : string
@@ -176,8 +186,8 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
         | Ok value -> loaded := Map.set !loaded ~key:id ~data:value
         | Error error -> failures := Map.set !failures ~key:id ~data:error));
     let requests = Eio.Stream.create 128 in
-    let changes_changed = Eio.Condition.create () in
-    let history_feed_changed = Eio.Condition.create () in
+    let ingress = Service_admission.create () in
+    let now () = Eio.Time.Mono.now (Eio.Stdenv.mono_clock env) in
     let history_lane_limit = 16 in
     let history_fast_jobs = Eio.Stream.create history_lane_limit in
     let history_slow_jobs = Eio.Stream.create history_lane_limit in
@@ -979,6 +989,9 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                        [ (if unregister then "unregistered" else "closed"), `True ])
                 in
                 Option.iter value ~f:(fun v -> worker (fun () -> Store.close v.store));
+                Option.iter value ~f:(fun v ->
+                  Eio.Condition.broadcast v.planning_changed;
+                  Eio.Condition.broadcast v.history_changed);
                 loaded := Map.remove !loaded id;
                 failures := Map.remove !failures id;
                 response
@@ -1449,7 +1462,7 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                            (Session_store.last_committed_head journal)) ))))
             |> Disk.unwrap
           in
-          if published then Eio.Condition.broadcast history_feed_changed;
+          if published then Eio.Condition.broadcast value.history_changed;
           response
         | method_
           when List.mem
@@ -1707,110 +1720,116 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                   |> release_failed_upload
                   |> Disk.unwrap
                 in
+                let state = State.candidate prepared in
                 loaded
                 := Map.set
                      !loaded
                      ~key:id
                      ~data:
-                       (loaded_capture
-                          ~store:value.store
-                          ~state:(State.candidate prepared));
+                       { value with state; planning_admission = State.admission state };
+                Eio.Condition.broadcast value.planning_changed;
                 Option.iter upload ~f:(fun id ->
                   worker (fun () -> Store.forget_upload value.store ~id));
                 response)))
     in
     Eio.Fiber.fork_daemon ~sw (fun () ->
       let rec loop () =
-        (match Eio.Stream.take requests with
-         | Request (request, resolver)
+        let message = Eio.Stream.take requests in
+        (match message with
+         | Request (Some queued, _, _) -> Service_admission.dequeue ingress queued
+         | Request (None, _, _) | History_finished _ | Export_finished _ -> ());
+        (match message with
+         | Request (_, request, resolver)
            when List.mem
                   (History_command.query_methods
                    @ [ "run.get"; "run.list"; "run.sessions" ])
                   (Json.text (Json.field request "method"))
                   ~equal:String.equal ->
            let queued =
-             Json.decode (fun () ->
-               if !registry_failed
-               then Json.fail Outcome_unknown "registry requires daemon restart";
-               let params = Json.field request "params" in
-               let method_ = Json.text (Json.field request "method") in
-               Option.iter
-                 (Api_catalog.validate_request ~method_ ~params)
-                 ~f:(fun result -> ignore (Disk.unwrap result : unit));
-               let workspace = Json.text (Json.field params "workspace_id") in
-               let value = get_loaded workspace in
-               let current =
-                 worker (fun () -> Store.history_capture value.store) |> Disk.unwrap
-               in
-               let root = Store.root value.store in
-               let generation = Store.cache_generation value.store in
-               let head = requested_head current params in
-               if not (Session_store.Capture.contains_head current head)
-               then Json.fail Conflict "history capture head is not an ancestor";
-               let capture =
-                 if Option.equal String.equal (Session_store.Capture.head current) head
-                 then current
-                 else
-                   Option.value
-                     (History_capture_cache.find
-                        history_cache
-                        ~root
-                        ~generation
-                        ~workspace:(Session_store.Capture.workspace current)
-                        ~head)
-                     ~default:current
-               in
-               let queue, count =
-                 if
-                   String.equal method_ "history.search"
-                   || (Option.is_some head
-                       && not
-                            (Option.equal
-                               String.equal
-                               (Session_store.Capture.head capture)
-                               head))
-                 then history_slow_jobs, history_slow_count
-                 else history_fast_jobs, history_fast_count
-               in
-               if !count >= history_lane_limit
-               then
-                 Json.fail
-                   Conflict
-                   "history read lane is full; retry with bounded backoff; writes use \
-                    separate admission";
-               let params =
-                 match params with
-                 | `Object fields ->
-                   Json.obj
-                     (List.filter fields ~f:(fun (key, _) ->
-                        not (String.equal key "workspace_id")))
-                 | _ -> Json.fail Invalid_argument "params must be an object"
-               in
-               history_pins
-               := Map.update !history_pins workspace ~f:(function
-                    | None -> 1
-                    | Some n -> n + 1);
-               incr count;
-               Eio.Stream.add
-                 queue
-                 (History_query
-                    { workspace
-                    ; root = Store.root value.store
-                    ; generation = Store.cache_generation value.store
-                    ; capture
-                    ; planning_capture =
-                        (if
-                           List.mem
-                             [ "run.get"; "run.list"; "run.sessions" ]
-                             method_
-                             ~equal:String.equal
-                         then
-                           Some (State.agent_runs value.state, State.revision value.state)
-                         else None)
-                    ; method_ = Json.text (Json.field request "method")
-                    ; params
-                    ; resolver
-                    }))
+             Service_admission.with_dispatch ingress ~f:(fun () ->
+               Json.decode (fun () ->
+                 if !registry_failed
+                 then Json.fail Outcome_unknown "registry requires daemon restart";
+                 let params = Json.field request "params" in
+                 let method_ = Json.text (Json.field request "method") in
+                 Option.iter
+                   (Api_catalog.validate_request ~method_ ~params)
+                   ~f:(fun result -> ignore (Disk.unwrap result : unit));
+                 let workspace = Json.text (Json.field params "workspace_id") in
+                 let value = get_loaded workspace in
+                 let current =
+                   worker (fun () -> Store.history_capture value.store) |> Disk.unwrap
+                 in
+                 let root = Store.root value.store in
+                 let generation = Store.cache_generation value.store in
+                 let head = requested_head current params in
+                 if not (Session_store.Capture.contains_head current head)
+                 then Json.fail Conflict "history capture head is not an ancestor";
+                 let capture =
+                   if Option.equal String.equal (Session_store.Capture.head current) head
+                   then current
+                   else
+                     Option.value
+                       (History_capture_cache.find
+                          history_cache
+                          ~root
+                          ~generation
+                          ~workspace:(Session_store.Capture.workspace current)
+                          ~head)
+                       ~default:current
+                 in
+                 let queue, count =
+                   if
+                     String.equal method_ "history.search"
+                     || (Option.is_some head
+                         && not
+                              (Option.equal
+                                 String.equal
+                                 (Session_store.Capture.head capture)
+                                 head))
+                   then history_slow_jobs, history_slow_count
+                   else history_fast_jobs, history_fast_count
+                 in
+                 if !count >= history_lane_limit
+                 then
+                   Json.fail
+                     Conflict
+                     "history read lane is full; retry with bounded backoff; writes use \
+                      separate admission";
+                 let params =
+                   match params with
+                   | `Object fields ->
+                     Json.obj
+                       (List.filter fields ~f:(fun (key, _) ->
+                          not (String.equal key "workspace_id")))
+                   | _ -> Json.fail Invalid_argument "params must be an object"
+                 in
+                 history_pins
+                 := Map.update !history_pins workspace ~f:(function
+                      | None -> 1
+                      | Some n -> n + 1);
+                 incr count;
+                 Eio.Stream.add
+                   queue
+                   (History_query
+                      { workspace
+                      ; root = Store.root value.store
+                      ; generation = Store.cache_generation value.store
+                      ; capture
+                      ; planning_capture =
+                          (if
+                             List.mem
+                               [ "run.get"; "run.list"; "run.sessions" ]
+                               method_
+                               ~equal:String.equal
+                           then
+                             Some
+                               (State.agent_runs value.state, State.revision value.state)
+                           else None)
+                      ; method_ = Json.text (Json.field request "method")
+                      ; params
+                      ; resolver
+                      })))
            in
            (match queued with
             | Ok () -> ()
@@ -1828,24 +1847,11 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
             | Some _ | None -> history_pins := Map.remove !history_pins workspace);
            Eio.Condition.broadcast history_changed;
            Eio.Promise.resolve resolver result
-         | Request (request, resolver) ->
+         | Request (_, request, resolver) ->
            Eio.Cancel.protect (fun () ->
-             let before = Map.map !loaded ~f:(fun value -> State.revision value.state) in
-             let result = dispatch request in
-             let after = Map.map !loaded ~f:(fun value -> State.revision value.state) in
-             let mode =
-               Protocol.Request.create
-                 ~id:"dispatch"
-                 ~method_:(Json.text (Json.field request "method"))
-                 ~params:
-                   (Option.value (Json.optional request "params") ~default:(Json.obj []))
-               |> Result.map ~f:Protocol.Request.mode
+             let result =
+               Service_admission.with_dispatch ingress ~f:(fun () -> dispatch request)
              in
-             (match result, mode with
-              | Ok _, Ok Write ->
-                if not (Map.equal Int.equal before after)
-                then Eio.Condition.broadcast changes_changed
-              | Error _, _ | _, Error _ | Ok _, Ok Read -> ());
              Eio.Promise.resolve resolver result)
          | Export_finished (id, result) ->
            Eio.Cancel.protect (fun () ->
@@ -1893,11 +1899,27 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
         ignore (Signal.Expert.signal Signal.term old_term : Signal.Expert.behavior)));
     on_ready ();
     let on_error exn = diagnostic (Exn.to_string exn ^ "\n") in
-    let respond flow =
+    let respond flow reserved_bytes =
       let submit request =
         let promise, resolver = Eio.Promise.create () in
-        Eio.Stream.add requests (Request (request, resolver));
+        let queued = Service_admission.enqueue ingress ~now:(now ()) in
+        (match Eio.Stream.add requests (Request (Some queued, request, resolver)) with
+         | () -> ()
+         | exception exn ->
+           Service_admission.dequeue ingress queued;
+           Exn.reraise exn "enqueue request");
         Eio.Promise.await promise
+      in
+      let poll_query query =
+        Service_admission.poll ingress ~f:(fun () -> submit query |> Disk.unwrap)
+      in
+      let wait_on_workspace workspace ~condition ~poll =
+        let original = get_loaded workspace in
+        Eio.Condition.loop_no_mutex (condition original) (fun () ->
+          let result = poll () in
+          if not (phys_equal original.store (get_loaded workspace).store)
+          then Json.fail Workspace_closed "workspace was reopened during this wait";
+          result)
       in
       let wait_feed request =
         Json.decode (fun () ->
@@ -1910,10 +1932,13 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                  params)
           in
           let timeout_ms = Change_feed_api.Request.timeout_ms decoded in
-          let condition =
+          let workspace =
+            Id.Workspace.to_string (Change_feed_api.Request.workspace decoded)
+          in
+          let condition value =
             match Change_feed_api.Request.source decoded with
-            | Planning -> changes_changed
-            | History -> history_feed_changed
+            | Planning -> value.planning_changed
+            | History -> value.history_changed
           in
           let current = ref decoded in
           let latest = ref None in
@@ -1927,7 +1952,7 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                 ; "params", Disk.unwrap (Change_feed_api.Request.read_params !current)
                 ]
             in
-            let result = submit query |> Disk.unwrap in
+            let result = poll_query query in
             latest := Some result;
             let needs_larger_budget =
               match Json.field result "needs_larger_budget" with
@@ -1947,7 +1972,7 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
             Eio.Time.with_timeout_exn
               (Eio.Stdenv.clock env)
               (Float.of_int timeout_ms /. 1000.)
-              (fun () -> Eio.Condition.loop_no_mutex condition poll)
+              (fun () -> wait_on_workspace workspace ~condition ~poll)
           with
           | Eio.Time.Timeout ->
             (match !latest with
@@ -1989,7 +2014,7 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
           in
           let latest = ref None in
           let poll () =
-            let result = submit query |> Disk.unwrap in
+            let result = poll_query query in
             latest := Some result;
             if
               (not (List.is_empty (Json.list (Json.field result "items"))))
@@ -2005,7 +2030,11 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
             Eio.Time.with_timeout_exn
               (Eio.Stdenv.clock env)
               (Float.of_int timeout_ms /. 1000.)
-              (fun () -> Eio.Condition.loop_no_mutex changes_changed poll)
+              (fun () ->
+                 wait_on_workspace
+                   (Json.text (Json.field params "workspace_id"))
+                   ~condition:(fun value -> value.planning_changed)
+                   ~poll)
           with
           | Eio.Time.Timeout ->
             (match !latest with
@@ -2052,7 +2081,7 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                 ; "params", Json.obj (("workspace_id", workspace) :: fields)
                 ]
             in
-            let result = submit query |> Disk.unwrap in
+            let result = poll_query query in
             latest := Some result;
             if Attention.has_attention result
             then Some result
@@ -2069,7 +2098,11 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
             Eio.Time.with_timeout_exn
               (Eio.Stdenv.clock env)
               (Float.of_int (Attention_api.Request.timeout_ms selected) /. 1000.)
-              (fun () -> Eio.Condition.loop_no_mutex changes_changed poll)
+              (fun () ->
+                 wait_on_workspace
+                   (Json.text (Json.field params "workspace_id"))
+                   ~condition:(fun value -> value.planning_changed)
+                   ~poll)
           with
           | Eio.Time.Timeout ->
             (match !latest with
@@ -2091,7 +2124,9 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
         try
           let request =
             Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 30. (fun () ->
-              Framing.read flow)
+              Framing.read_with_reservation flow ~reserve:(fun ~bytes ->
+                Service_admission.reserve_frame ingress ~bytes;
+                reserved_bytes := bytes))
           in
           rejection_id := Option.value (Protocol.server_request_id request) ~default:`Null;
           match Json.optional request "id" with
@@ -2116,19 +2151,47 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
             | None ->
               Error (Problem.create Invalid_argument ("unknown method: " ^ method_))
             | Some _ ->
-              (match method_ with
-               | "changes.wait" | "inbox.wait" | "attention.wait" ->
-                 Eio.Fiber.first
-                   (fun () ->
-                      if String.equal method_ "changes.wait"
-                      then wait_feed request
-                      else if String.equal method_ "attention.wait"
-                      then wait_attention request
-                      else wait_inbox request)
-                   (fun () ->
-                      ignore (Eio.Flow.single_read flow (Cstruct.create 1) : int);
-                      Error (Problem.create Invalid_argument "one request per connection"))
-               | _ -> submit request)
+              let params =
+                Option.value (Json.optional request "params") ~default:(Json.obj [])
+              in
+              let string_field key =
+                match Json.optional params key with
+                | Some (`String id) -> Some id
+                | _ -> None
+              in
+              let observer =
+                List.mem
+                  [ "changes.wait"; "inbox.wait"; "attention.wait" ]
+                  method_
+                  ~equal:String.equal
+              in
+              Service_admission.with_request
+                ingress
+                ~observer
+                ~bytes:!reserved_bytes
+                ~workspace:(string_field "workspace_id")
+                ~actor:(string_field "actor_id")
+                ~f:(fun () ->
+                  if observer
+                  then
+                    Eio.Fiber.first
+                      (fun () ->
+                         if String.equal method_ "changes.wait"
+                         then wait_feed request
+                         else if String.equal method_ "attention.wait"
+                         then wait_attention request
+                         else wait_inbox request)
+                      (fun () ->
+                         ignore (Eio.Flow.single_read flow (Cstruct.create 1) : int);
+                         Error
+                           (Problem.create Invalid_argument "one request per connection"))
+                  else if String.equal method_ (Api_method.name Daemon_methods.load)
+                  then
+                    Json.decode (fun () ->
+                      Api_method.invoke Daemon_methods.load ~params ~f:(fun () ->
+                        Ok (Service_admission.snapshot ingress ~now:(now ())))
+                      |> Disk.unwrap)
+                  else submit request)
           in
           (* Starting cancellation in the dispatcher can race this connection's
              reply. Stop after its bounded write attempt, even if the peer has
@@ -2161,8 +2224,17 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
     in
     Eio.Fiber.first
       (fun () ->
-         Eio.Net.run_server ~max_connections:64 ~on_error listener (fun flow _ ->
-           respond flow))
+         Eio.Net.run_server
+           ~max_connections:Service_admission.connection_limit
+           ~on_error
+           listener
+           (fun flow _ ->
+              Service_admission.with_connection ingress ~f:(fun () ->
+                let reserved_bytes = ref 0 in
+                Exn.protect
+                  ~finally:(fun () ->
+                    Service_admission.release_frame ingress ~bytes:!reserved_bytes)
+                  ~f:(fun () -> respond flow reserved_bytes))))
       (fun () ->
          let rec poll () =
            if not (Atomic.get stopping)
@@ -2176,7 +2248,8 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
     Eio.Stream.add
       requests
       (Request
-         ( Json.obj
+         ( None
+         , Json.obj
              [ "jsonrpc", Json.string "2.0"
              ; "workgraph_api", Current_format.value Application_api
              ; "id", Json.string "shutdown"
@@ -2241,7 +2314,7 @@ let run ~env ~registry ~socket =
           Platform.Socket_owner.listen
             owner
             ~sw
-            ~backlog:128
+            ~backlog:Service_admission.connection_limit
             ~on_cleanup_error:(fun message ->
               diagnostic ("socket cleanup failed: " ^ message))))
   with

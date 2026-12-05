@@ -60,6 +60,15 @@ let attempts_for_ticket t ticket =
   List.filter (Map.data t.attempts) ~f:(fun a -> Id.Ticket.equal a.Attempt.ticket ticket)
 ;;
 
+let active_attempts_by_ticket t =
+  Map.data t.attempts
+  |> List.filter_map ~f:(fun attempt ->
+    if Attempt.State.terminal attempt.Attempt.state
+    then None
+    else Some (attempt.ticket, attempt))
+  |> Map.of_alist_multi (module Id.Ticket)
+;;
+
 let require condition kind message = if not condition then Json.fail kind message
 
 let find map id =

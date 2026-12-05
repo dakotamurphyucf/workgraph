@@ -1,6 +1,6 @@
 {
   "capability_count": 8,
-  "catalog_sha256": "574398ca08c58b504ade8069351e6abd512aed61c5803676ff8b1f592d40230b",
+  "catalog_sha256": "da7ea68587481336eaa8e3005be86168595921211aaa41511d076ef42aede167",
   "files": {
     "capability.administration.md": "7322be38b1f22bb2265450059aa7c32f85f27c6beff9ea16b946711946e335a4",
     "capability.communication.md": "7bee34b62420bc5925e59b563e6fb252971a39aee7b0af3053cc25bd98d660c3",
@@ -22,7 +22,7 @@
     "group.condition.md": "1764facc93954cac59088c9dd5f7f8210095f4c8d60aa1c700f9a09ae91e3fe6",
     "group.contract.md": "6135b4ebf91878fb3613f57a3442494cbbbec7cb76fcb5038344675f7f5c6a63",
     "group.coordinator.md": "5927d3a5e84e1fa36b569ec135f8158340399c84b29471ccec33d85fd2f3c6f2",
-    "group.daemon.md": "69e317e99c5ad7fb921724e8ab78ad5fc6acf4abc903801d22ec434086a16749",
+    "group.daemon.md": "9cfefdcbd1948aa0f02977586d4b6be47d8a5808aae817ac0a27f2c63e2cbbfe",
     "group.decision.md": "1780ede8a83ca342eca01c8a99d2fa4a6be0cc2e2a037c789bf0d270ee1c74e7",
     "group.dependency.md": "27586831be73d04049b64b8ec0bee9ab6373881c2f73336e161e8b76d3d4bfa5",
     "group.evidence.md": "4128f32d152a05b9d89227f40b8c281d6725e3fdc9ca89e54642cfd3b256c0b7",

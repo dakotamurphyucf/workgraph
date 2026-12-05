@@ -1,4 +1,5 @@
 """Real Unix endpoint qualification for committed feed waits and cancellation."""
+import contextlib
 import concurrent.futures
 import importlib.util
 import json
@@ -63,10 +64,24 @@ class SocketTest(unittest.TestCase):
                                               'params': {**scope, 'cursor': cursor, 'timeout_ms': '25000'}}).encode()
                         flow.sendall(struct.pack('>I', len(payload)) + payload)
                         return flow
-                    # More than the 64 connection cap catches leaked registrations.
-                    for _ in range(70):
-                        park(changed['cursor']).close()
-                        call('daemon.health')
+                    def await_load(ready):
+                        deadline = time.monotonic() + 5
+                        while True:
+                            sample = call('daemon.load')
+                            if ready(sample):
+                                return
+                            if time.monotonic() >= deadline:
+                                self.fail(f"observer admission did not settle: {sample}")
+                            time.sleep(.01)
+
+                    # Hold the sockets until admitted so a disconnect actually has a
+                    # reservation to release. The sampling call itself stays connected.
+                    with contextlib.ExitStack() as parked:
+                        for _ in range(70):
+                            parked.enter_context(park(changed['cursor']))
+                        await_load(lambda row: int(row['parked_observers']) == 70)
+                    await_load(lambda row: int(row['parked_observers']) == 0
+                               and int(row['queued_operations']) == 0)
                     timed = call('changes.wait', **scope, cursor=changed['cursor'], timeout_ms='100')
                     self.assertEqual(timed['items'], [])
                     with park(timed['cursor']) as waiting:

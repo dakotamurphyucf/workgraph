@@ -113,7 +113,16 @@ let shutdown =
     ~response:(Api_codec.object_ (Api_codec.Fields.required "stopping" Api_codec.boolean))
 ;;
 
-let methods = [ Api_method.Packed.Pack initialize; Pack shutdown ]
+let load =
+  Api_method.create
+    ~name:"daemon.load"
+    ~summary:"Observe current daemon admission and dispatch load."
+    ~mode:Read
+    ~request:(Api_codec.object_ Api_codec.Fields.empty)
+    ~response:Daemon_load.codec
+;;
+
+let methods = [ Api_method.Packed.Pack initialize; Pack load; Pack shutdown ]
 
 let find name =
   List.find methods ~f:(fun (Api_method.Packed.Pack method_) ->

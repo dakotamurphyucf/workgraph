@@ -1128,6 +1128,13 @@ let methods : Method.t list =
     ; search_terms = [ "service readiness"; "quarantine"; "health check" ]
     ; related = [ "daemon.shutdown"; "daemon.export_all" ]
     }
+  ; { name = "daemon.load"
+    ; summary =
+        "Observe accepted connections, parked waits, queue age and active dispatch."
+    ; use_when = "You need to distinguish idle observers from queued or executing work."
+    ; search_terms = [ "load"; "saturation"; "queue depth"; "oldest request" ]
+    ; related = [ "daemon.health" ]
+    }
   ; { name = "daemon.restore_all"
     ; summary =
         "Verify and restore every member of a complete export container into fresh \

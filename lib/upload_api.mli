@@ -34,7 +34,7 @@ module Chunk_request : sig
 end
 
 module Status : sig
-  (** A live staging observation, with [0 <= received <= size_bytes <= 64MiB].
+  (** A live staging observation, with [0 <= received <= size_bytes <= 128MiB].
       It reports the declared digest, not a verified immutable publication. *)
   type t
 

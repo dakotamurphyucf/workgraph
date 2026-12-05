@@ -7,13 +7,6 @@ let unwrap = function
 
 let bool value = if value then `True else `False
 
-let lineage ~activity ~through ~checkpoint =
-  let capture, observed =
-    unwrap (Planning_lineage.with_checkpoint activity ~through ~checkpoint)
-  in
-  Planning_lineage.digest capture, observed
-;;
-
 let change_kinds event =
   Json.list (Json.field event "changes")
   |> List.filter_map ~f:(function
@@ -22,7 +15,7 @@ let change_kinds event =
   |> List.dedup_and_sort ~compare:String.compare
 ;;
 
-let read ~workspace ~revision ~activity ~params =
+let read_feed ~workspace ~revision ~lineage ~matching_events ~params =
   Json.decode (fun () ->
     let request =
       Coordination_wire.decode_exn
@@ -108,9 +101,10 @@ let read ~workspace ~revision ~activity ~params =
     in
     if after > revision
     then Json.fail Conflict "feed position exceeds available history; start a new scan";
-    let anchor, checkpoint_digest =
-      lineage ~activity ~through ~checkpoint:(Option.map checkpoint ~f:fst)
+    let capture, checkpoint_digest =
+      lineage ~through ~checkpoint:(Option.map checkpoint ~f:fst) |> unwrap
     in
+    let anchor = Planning_lineage.digest capture in
     Option.iter checkpoint ~f:(fun (_, expected) ->
       if not (Option.exists checkpoint_digest ~f:(String.equal expected))
       then Json.fail Conflict "feed cursor history changed; start a new scan");
@@ -118,22 +112,25 @@ let read ~workspace ~revision ~activity ~params =
     let max_bytes = Change_feed_api.Request.max_bytes request in
     let matches event =
       let position = Json.integer (Json.field event "revision") in
-      let targets =
-        Json.list (Json.field event "targets") |> List.map ~f:Entity_ref.t_of_jsonaf
-      in
       position > after
       && position <= through
-      && Option.for_all target ~f:(fun target ->
-        List.mem targets target ~equal:Entity_ref.equal)
-      && Option.for_all project ~f:(fun project ->
-        List.mem targets (Entity_ref.Project project) ~equal:Entity_ref.equal)
+      && (match target, project with
+          | None, None -> true
+          | _ ->
+            let targets =
+              Json.list (Json.field event "targets") |> List.map ~f:Entity_ref.t_of_jsonaf
+            in
+            Option.for_all target ~f:(fun target ->
+              List.mem targets target ~equal:Entity_ref.equal)
+            && Option.for_all project ~f:(fun project ->
+              List.mem targets (Entity_ref.Project project) ~equal:Entity_ref.equal))
       && Option.for_all actor ~f:(fun actor ->
         Id.Actor.equal actor (Id.Actor.t_of_jsonaf (Json.field event "actor")))
       && (List.is_empty kinds
           || List.exists (change_kinds event) ~f:(fun kind ->
             List.mem kinds kind ~equal:String.equal))
     in
-    let matching = List.rev_filter activity ~f:matches in
+    let matching = matching_events ~after ~through ~limit ~matches in
     let total = List.length matching in
     let metadata event =
       let value : Change_feed_api.Item.t =
@@ -182,6 +179,33 @@ let read ~workspace ~revision ~activity ~params =
       else Json.fail Invalid_argument "feed metadata envelope exceeds byte budget"
     in
     fit initial_count)
+;;
+
+let read ~workspace ~revision ~activity ~params =
+  let matching_events ~after:_ ~through:_ ~limit:_ ~matches =
+    List.rev_filter activity ~f:matches
+  in
+  read_feed
+    ~workspace
+    ~revision
+    ~lineage:(Planning_lineage.with_checkpoint activity)
+    ~matching_events
+    ~params
+;;
+
+let read_indexed index ~workspace ~params =
+  let matching_events ~after ~through ~limit ~matches =
+    let matching =
+      Planning_lineage.Index.entries index ~after ~through |> Sequence.filter ~f:matches
+    in
+    Sequence.take matching (limit + 1) |> Sequence.to_list
+  in
+  read_feed
+    ~workspace
+    ~revision:(Planning_lineage.Index.revision index)
+    ~lineage:(Planning_lineage.Index.with_checkpoint index)
+    ~matching_events
+    ~params
 ;;
 
 let has_items response =

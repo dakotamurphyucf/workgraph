@@ -72,6 +72,13 @@ export function createResourceTransfer(
 ): ResourceTransfer {
   return {
     download: (pin, progress, signal) => {
+      if (Number(pin.sizeBytes) > 64 * 1024 * 1024) {
+        return Promise.resolve({
+          ok: false,
+          kind: "input",
+          message: "Use workgraph resource download for files over 64 MiB.",
+        });
+      }
       const captured: ResourcePin = Object.freeze({
         ...pin,
         connection: Object.freeze({ ...pin.connection }),

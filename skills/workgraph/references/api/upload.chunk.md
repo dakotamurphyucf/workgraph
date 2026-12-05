@@ -10,7 +10,7 @@ Tier: `advanced`. The result is `{data, meta}`; see [common envelopes and types]
 | --- | --- | --- |
 | `actor_id` | required | string; max UTF-8 bytes=96; Resolved local identity; aliases are not accepted. |
 | `data_base64` | required | string; max UTF-8 bytes=349528; Canonical padded Base64 of 1..262144 opaque bytes. |
-| `offset` | required | string; pattern=&quot;^(0&#124;[1-9][0-9]*)(?![\\s\\S])&quot;; maximum decimal=&quot;67108864&quot; |
+| `offset` | required | string; pattern=&quot;^(0&#124;[1-9][0-9]*)(?![\\s\\S])&quot;; maximum decimal=&quot;134217728&quot; |
 | `upload_id` | required | string; max UTF-8 bytes=96; Resolved local identity; aliases are not accepted. |
 | `workspace_id` | required | string; max UTF-8 bytes=96; Resolved local identity; aliases are not accepted. |
 
@@ -87,7 +87,7 @@ For preconditions and a small example, run `workgraph help upload.chunk`. Use `-
             "offset": {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "67108864"
+              "x-maximumDecimal": "134217728"
             }
           },
           "required": [
@@ -581,12 +581,12 @@ For preconditions and a small example, run `workgraph help upload.chunk`. Use `-
             "received": {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "67108864"
+              "x-maximumDecimal": "134217728"
             },
             "size_bytes": {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "67108864"
+              "x-maximumDecimal": "134217728"
             },
             "upload_id": {
               "allOf": [

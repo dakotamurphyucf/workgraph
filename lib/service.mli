@@ -11,6 +11,12 @@
     bound; queued captures/current state are additional). Root generations prevent
     reuse across reopen/restore. Payload reads still verify the requested complete
     blob, so byte-range size alone does not bound their latency.
+    Connection handlers reserve announced frame bytes before allocation. Parked
+    observers and the short reads they issue have separate capacity limits.
+    Planning and history wakeups use workspace-local conditions. The dispatcher
+    publishes state and signals its observers only after durable commit.
+    daemon.load samples ingress on its owning domain even while dispatch is
+    waiting on disk.
     Admission canonicalizes workspace/restore
     roots and export destinations and rejects overlap with registered/reserved
     storage or the registry. This is trusted-local ownership, not protection

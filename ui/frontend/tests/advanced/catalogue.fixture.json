@@ -271,6 +271,12 @@
       "mode": "read"
     },
     {
+      "name": "daemon.load",
+      "tier": "advanced",
+      "summary": "Observe accepted connections, parked waits, queue age and active dispatch.",
+      "mode": "read"
+    },
+    {
       "name": "daemon.restore_all",
       "tier": "advanced",
       "summary": "Verify and restore every member of a complete export container into fresh mapped roots.",

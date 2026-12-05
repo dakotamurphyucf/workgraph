@@ -58,7 +58,7 @@ test("all 44 native helper, recipe and host dispositions are actually accessible
   );
   const root = page.locator("#root");
   await expect(
-    root.getByText("269 methods · 44 helper / host surfaces", { exact: true }),
+    root.getByText("270 methods · 44 helper / host surfaces", { exact: true }),
   ).toBeVisible();
   await page.waitForLoadState("networkidle");
   const requests: string[] = [];

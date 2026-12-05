@@ -359,8 +359,7 @@ let open_existing ~sw ~fs ~root =
                 let bytes = Disk.read Eio.Path.(root_path / "transactions" / name) in
                 let total_bytes = total_bytes + String.length bytes in
                 if total_bytes > Admission.Limit.maximum Planning_transaction_bytes
-                then
-                  Json.fail Corrupt_store "MVP retained transaction bytes exceed 128 MiB";
+                then Json.fail Corrupt_store "retained transaction bytes exceed 256MiB";
                 if not (String.equal (Json.hash bytes) digest)
                 then Json.fail Corrupt_store "transaction digest mismatch";
                 let tx =

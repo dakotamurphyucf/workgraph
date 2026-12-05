@@ -216,6 +216,7 @@ type t =
   ; activity : Jsonaf.t list
   ; activity_by_target :
       (Entity_ref.t, Jsonaf.t list, Entity_ref.comparator_witness) Map.t
+  ; activity_index : Planning_lineage.Index.t
   ; retained_bytes : int
   }
 

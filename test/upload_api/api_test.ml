@@ -40,7 +40,14 @@ let%expect_test
        ; "upload_id", Json.string "$alias"
        ]);
   List.iter
-    [ "/wA=", "0"; "/wA", "0"; "", "0"; "aA==", "-1"; "aA==", "01"; "aA==", "67108864" ]
+    [ "/wA=", "0"
+    ; "/wA", "0"
+    ; "", "0"
+    ; "aA==", "-1"
+    ; "aA==", "01"
+    ; "aA==", "134217727"
+    ; "aA==", "134217728"
+    ]
     ~f:(fun (encoded, offset) ->
       report Upload_api.Chunk_request.codec (bytes encoded offset));
   let request =
@@ -63,6 +70,7 @@ let%expect_test
     Invalid_argument
     Invalid_argument
     Invalid_argument
+    ok
     Invalid_argument
     opaque bytes preserved=true
     upload.begin Write

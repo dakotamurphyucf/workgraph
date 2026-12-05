@@ -405,3 +405,93 @@ let%expect_test "close and reopen invalidate a warmed ancestor capture before re
     same immutable ancestor=true through=0
     |}]
 ;;
+
+let%expect_test "parked feed readers leave room for a writer, and every cursor wakes" =
+  with_root (fun env root ->
+    Harness.run env root (fun t ->
+      Harness.create t root;
+      let workspace = Harness.call t "workspace.get" Harness.scope in
+      let head =
+        Json.field
+          (Json.field (Json.field workspace "result") "meta")
+          "workspace_revision"
+      in
+      let waits =
+        List.init 80 ~f:(fun _ ->
+          Harness.submit
+            t
+            "changes.wait"
+            (Harness.scope @ [ "after", head; "timeout_ms", Json.int 5000 ]))
+      in
+      let rec all_admitted () =
+        let load = Harness.read t "daemon.load" [] in
+        if Json.integer (Json.field load "parked_observers") < List.length waits
+        then (
+          Eio.Fiber.yield ();
+          all_admitted ())
+      in
+      all_admitted ();
+      ignore
+        (Harness.mutate
+           t
+           "ticket.create"
+           "probe"
+           [ "ticket_id", Json.string "probe"
+           ; "title", Json.string "Wake parked observers"
+           ]
+         : Jsonaf.t);
+      let exact =
+        List.count waits ~f:(fun flow ->
+          let data = Harness.data (Harness.response flow) in
+          match Json.list (Json.field data "items") with
+          | [ item ] -> Json.integer (Json.field item "revision") = Json.integer head + 1
+          | _ -> false)
+      in
+      printf "%d observers received the committed writer revision\n" exact;
+      Harness.shutdown t));
+  [%expect {| 80 observers received the committed writer revision |}]
+;;
+
+let%expect_test "one busy workspace or actor leaves other callers an admission slot" =
+  let ingress = Service_admission.create () in
+  let request workspace actor ~f =
+    Service_admission.with_request
+      ingress
+      ~observer:false
+      ~bytes:100
+      ~workspace:(Some workspace)
+      ~actor
+      ~f
+  in
+  let rec hold n workspace actor ~at_capacity =
+    if n = 0
+    then at_capacity ()
+    else request workspace actor ~f:(fun () -> hold (n - 1) workspace actor ~at_capacity)
+  in
+  let report workspace actor =
+    match request workspace actor ~f:(fun () -> Ok ()) with
+    | Ok () -> print_endline "admitted"
+    | Error error -> print_endline error.message
+  in
+  hold 64 "hot" (Some "worker") ~at_capacity:(fun () ->
+    report "hot" (Some "worker");
+    report "hot" (Some "another-worker");
+    report "other" (Some "worker");
+    Ok ())
+  |> ok;
+  hold 1024 "hot" None ~at_capacity:(fun () ->
+    report "hot" (Some "worker");
+    report "other" None;
+    Ok ())
+  |> ok;
+  report "hot" (Some "worker");
+  [%expect
+    {|
+    request not admitted: actor has 64 outstanding operations
+    admitted
+    admitted
+    request not admitted: workspace has 1024 outstanding operations
+    admitted
+    admitted
+    |}]
+;;
