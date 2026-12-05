@@ -77,3 +77,12 @@ python3 bench/fault_matrix.py "$PWD/_build/default/bin/main.exe" \
 This exercises process and syscall faults. Physical power-loss behavior remains
 outside these measurements. The local emulator stopped the pinned AlmaLinux 10
 x86_64 image before toolchain setup because its CPU lacked x86-64-v3 support.
+
+The reviewed aarch64 executable was also packaged with 126 dependency notices.
+The native archive SHA-256 was
+`9ae727826aae8391fbcf9435a2647104b25d00de9be4095fb1131ba88914a18f`.
+In a fresh Ubuntu 24.04 aarch64 container with networking disabled and no OCaml
+or native build tools, the source and native archive pair verified and extracted
+successfully. The installed executable matched the reviewed candidate digest,
+all 273 generated reference files checked against its 270 methods, and the
+22 installed CLI checks and four-event history recovery passed.
