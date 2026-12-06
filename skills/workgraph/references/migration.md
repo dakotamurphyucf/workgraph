@@ -90,11 +90,17 @@ agent skill locations to the new package.
 
 If first open fails, preserve the root and inspect its error before retrying. If
 publication was interrupted, restart with 0.10.0 to let it verify the authoritative
-descriptor and recover. To roll back, pause clients, stop 0.10.0 and preserve a
+descriptor and recover.
+
+**Return to v0.9.0.** Stop the gateway and daemon, reinstall the matching v0.9.0
+core and optional UI, and reopen the same registry and format-8 roots. Switch
+remote clients back to SSH or use the local Unix socket.
+
+**Return to a format-6 release such as v0.8.3.** Pause clients, stop 0.10.0 and preserve a
 separate stopped copy of its data for inspection and any later reconciliation.
 Restore the **pre-upgrade** registry and workspace backups to their original paths,
 restore the matching old executable and companion, and verify with the old daemon
-before resuming writes. An old daemon rejects a format-8 root. Any changes made
+before resuming writes. A format-6 daemon rejects a format-8 root. Any changes made
 after the backup are outside that rollback and need separate reconciliation.
 
 ## Old exports and jobs
