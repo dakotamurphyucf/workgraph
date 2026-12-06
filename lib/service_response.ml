@@ -37,6 +37,8 @@ let layout method_ =
   else (
     match method_ with
     | "coordinator.overview" -> Workspace_view
+    | "workspace.retention_configure"
+    | "workspace.retention_run"
     | "workspace.create"
     | "workspace.register"
     | "workspace.open"
@@ -89,6 +91,9 @@ let layout method_ =
     | "resource.list"
     | "resource.get"
     | "resource.history" -> Planning_read
+    | "workspace.retention_preview"
+    | "workspace.retention_status"
+    | "workspace.ticket_archive"
     | "initialize"
     | "daemon.shutdown"
     | "daemon.load"

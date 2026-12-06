@@ -18,6 +18,52 @@ SPEC.loader.exec_module(adapter)
 
 
 class RichReadSocketTest(unittest.TestCase):
+    def test_planning_group_options_reject_invalid_startup_before_binding(self):
+        writes = "--planning-group-max-writes"
+        transaction_bytes = "--planning-group-max-transaction-bytes"
+        total_bytes = "--planning-group-max-bytes"
+        group = "--group-planning-writes"
+        cases = [
+            (["--history-durability"], "requires buffered or durable"),
+            (["--history-durability", "none"], "requires buffered or durable"),
+            (["--history-durability", "durable", "--history-durability", "buffered"], "repeated serve option"),
+            (["--search-workers", "0"], "positive decimal integer"),
+            (["--search-workers", "3"], "must be 1 or 2"),
+            (["--search-workers", "1", "--search-workers", "2"], "repeated serve option"),
+            (["--individual-planning-writes", writes, "160"], "group limits conflict"),
+            ([group, "--individual-planning-writes"], "conflicting planning write modes"),
+            ([group, writes], "requires a value"),
+            ([group, writes, "0"], "positive decimal integer"),
+            ([group, writes, "-8"], "positive decimal integer"),
+            ([group, total_bytes, "0x20"], "positive decimal integer"),
+            ([group, transaction_bytes, "99999999999999999999"], "positive decimal integer"),
+            ([group, transaction_bytes, "67108865"], "between 1 and 67108864"),
+            ([group, total_bytes, "134217729"], "between 1 and 134217728"),
+            ([group, writes, "1025"], "between 1 and 1024"),
+            ([group, writes, "80", writes, "160"], f"repeated serve option {writes}"),
+            ([group, group], f"repeated serve option {group}"),
+            ([group, "--planning-group-unknown"], "unknown serve option"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="wg-planning-flags-", dir="/tmp") as temporary:
+            root = Path(temporary)
+            address, registry = root / "socket", root / "registry"
+            for flags, expected in cases:
+                with self.subTest(flags=flags):
+                    process = subprocess.run(
+                        [str(EXE), "serve", str(registry), str(address), *flags],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(process.returncode, 1, process.stderr)
+                    self.assertEqual(process.stdout, "")
+                    problem = json.loads(process.stderr)
+                    self.assertEqual(problem["kind"], "Invalid_argument")
+                    self.assertIn(expected, problem["message"])
+                    self.assertFalse(address.exists())
+                    self.assertFalse(registry.exists())
+        help_text = subprocess.check_output([str(EXE), "serve", "--help"], text=True)
+        for flag in [group, "--individual-planning-writes", writes, transaction_bytes, total_bytes, "--search-workers"]:
+            self.assertIn(flag, help_text)
+
     def test_contracts_history_budget_exact_retry_and_restart(self):
         methods = {entry["name"]: entry for entry in json.loads(subprocess.check_output([str(EXE), "schema"]))["methods"]}
         names = {"workspace.overview", "project.brief", "ticket.context", "ticket.list", "ticket.ready", "ticket.readiness", "ticket.blockers", "ticket.resolve", "handoff.get", "handoff.history"}
@@ -29,8 +75,8 @@ class RichReadSocketTest(unittest.TestCase):
             with (root / "daemon.log").open("w+") as log:
                 daemon = None
 
-                def start():
-                    process = subprocess.Popen([str(EXE), "serve", str(root / "registry"), str(address)], stdout=log, stderr=subprocess.STDOUT)
+                def start(*flags):
+                    process = subprocess.Popen([str(EXE), "serve", str(root / "registry"), str(address), *flags], stdout=log, stderr=subprocess.STDOUT)
                     deadline = time.monotonic() + 10
                     while not is_listening(address):
                         if process.poll() is not None or time.monotonic() >= deadline:
@@ -134,7 +180,10 @@ class RichReadSocketTest(unittest.TestCase):
                     daemon.terminate()
                     daemon.wait(timeout=10)
                     address.unlink(missing_ok=True)
-                    daemon = start()
+                    daemon = start("--planning-group-max-writes", "1024",
+                                   "--group-planning-writes", "--promote-waiting-reads",
+                                   "--planning-group-max-transaction-bytes", "67108864",
+                                   "--planning-group-max-bytes", "134217728")
                     self.assertEqual(read("handoff.history", ticket_id="task1", max_bytes="1048576")["data"]["items"], history)
                     retried = write("ticket.create", "create-0", ticket_id="task0", title="T" * 512, description=large, project_id="p")
                     self.assertEqual(retried, first)

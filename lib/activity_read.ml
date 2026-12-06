@@ -53,6 +53,7 @@ let change : Event.t -> Planning_activity_wire.Change.t = function
   | Allocation_empty { run; attempt } ->
     Allocation_empty { run_id = run; attempt_id = attempt }
   | Ticket_recovered v -> Ticket_recovered v
+  | Ticket_cold v -> Ticket_cold v
   | Signal_receipt v -> Signal_receipt v
   | Settings_changed v -> Settings_changed v
   | Workspace_updated v -> Workspace_updated (workspace_settings_view v)

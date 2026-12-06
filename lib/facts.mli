@@ -114,10 +114,11 @@ val empty : t
 
 (** Retained keys include tombstones; byte accounting is the same cached value
     used to admit a new version. No value bodies are returned. *)
-val admission : t -> Admission.t list
+val admission : ?profile:Admission.Profile.t -> t -> Admission.t list
 
 val prepare
-  :  t
+  :  ?profile:Admission.Profile.t
+  -> t
   -> Command.t
   -> actor:Id.Actor.t
   -> run:Id.Run.t option
@@ -129,7 +130,12 @@ val prepare
     sequence, capacity and tombstone lifecycle. Outer replay must additionally
     bind scope/reference existence and actor/run/timestamp/sequence to its durable
     event. Tombstones retain the preceding version's references. *)
-val apply : t -> Change.t -> (t, Problem.t) Result.t
+val apply
+  :  ?profile:Admission.Profile.t
+  -> ?replay:bool
+  -> t
+  -> Change.t
+  -> (t, Problem.t) Result.t
 
 (** Validates scopes and every retained version's references against the captured
     planning/resource state. *)
@@ -193,6 +199,17 @@ val readable_files : t -> (string * string) Sequence.t
     {items,total,remaining}; limit is clamped to 0..100. Context callers explicitly
     choose scopes; values are retrieved separately. Traverses all retained keys. *)
 val keys : t -> scope:Scope.t -> limit:int -> Jsonaf.t
+
+(** Current search document, when present and live. *)
+val search_document : t -> scope:Scope.t -> key:Key.t -> Search.Document.t option
+
+(** Visit current documents changed since an immutable ancestor of this state,
+    including tombstones. Historical versions do not become search documents. *)
+val iter_search_changes
+  :  t
+  -> previous:t
+  -> f:(scope:Scope.t -> key:Key.t -> unit)
+  -> unit
 
 val search_documents : t -> Search.Document.t list
 

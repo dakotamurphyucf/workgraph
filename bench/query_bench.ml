@@ -21,14 +21,15 @@ let () =
     let comments_per_ticket =
       match Sys.get_argv () with
       | [| _ |] -> 1
-      | [| _; value |] -> Int.of_string value
-      | _ -> failwith "usage: query_bench [comments-per-ticket]"
+      | [| _; value |] | [| _; value; "bounded" |] -> Int.of_string value
+      | _ -> failwith "usage: query_bench [comments-per-ticket [bounded]]"
     in
     List.init count ~f:(fun i ->
       let id = Id.Ticket.of_string (sprintf "t%04d" i) |> Disk.unwrap in
       Domain_command.Ticket_create
         { id
-        ; title = "Search fixture"
+        ; title =
+            (if i = count - 1 then "Search fixture selective-marker" else "Search fixture")
         ; description = String.make 512 'x'
         ; project = None
         ; parent = None
@@ -47,6 +48,12 @@ let () =
         })
     |> List.chunks_of ~length:32
     |> List.iter ~f:apply;
+    Gc.full_major ();
+    Eio.Flow.copy_string
+      (sprintf
+         "fixture_live_bytes %d\n"
+         ((Gc.stat ()).live_words * (Sys.word_size_in_bits / 8)))
+      (Eio.Stdenv.stdout env);
     let clock = Eio.Stdenv.mono_clock env in
     let samples = 100 in
     let measure label method_ params =
@@ -79,7 +86,17 @@ let () =
     measure "ticket.context" "ticket.context" (page [ "ticket_id", Json.string "t0500" ]);
     measure "workspace.overview" "workspace.overview" (page []);
     List.iter
-      [ "dense", "needle"; "missing", "absent phrase"; "short", "x" ]
+      [ "selective", "selective-marker"
+      ; "dense", "needle"
+      ; "missing", "absent phrase"
+      ; "short", "x"
+      ]
       ~f:(fun (label, text) ->
-        measure ("search." ^ label) "search.query" (page [ "text", Json.string text ])))
+        measure ("search." ^ label) "search.query" (page [ "text", Json.string text ]);
+        if Array.length (Sys.get_argv ()) = 3
+        then
+          measure
+            ("search.bounded." ^ label)
+            "search.query"
+            (page [ "text", Json.string text; "count_mode", Json.string "bounded" ])))
 ;;

@@ -137,6 +137,7 @@ let%expect_test "metrics reject cross-capture counters and fabricated usage" =
       ; Planning_transaction_bytes
       ; History_commits
       ; History_batch_bytes
+      ; Session_sequence
       ; Active_uploads
       ; Reserved_upload_bytes
       ]
@@ -147,6 +148,7 @@ let%expect_test "metrics reject cross-capture counters and fabricated usage" =
       planning
       ~observed_unix_ms:0L
       ~history_head
+      ~history_commits:0
       ~storage_admission
   in
   print_s [%sexp (Result.is_ok (create planning None) : bool)];

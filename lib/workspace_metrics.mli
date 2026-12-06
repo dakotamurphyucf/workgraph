@@ -57,6 +57,7 @@ val create
   :  Planning.t
   -> observed_unix_ms:int64
   -> history_head:string option
+  -> history_commits:int
   -> storage_admission:Admission.t list
   -> (t, Problem.t) Result.t
 

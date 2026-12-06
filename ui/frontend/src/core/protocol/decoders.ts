@@ -44,6 +44,9 @@ export const positiveDecimal = c.refine(
   (value) => value !== "0",
   "positive decimal string",
 );
+export const HISTORY_COMMIT_CEILING = 10_000_000;
+export const SESSION_SEQUENCE_CEILING = 10_000_000n;
+export const PLANNING_REVISION_CEILING = 1_000_000n;
 export const identifier = branded<Identifier>(
   (value) => /^[A-Za-z0-9_-]{1,96}(?![\s\S])/u.test(value),
   "ASCII identifier",

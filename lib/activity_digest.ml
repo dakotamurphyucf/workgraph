@@ -537,6 +537,7 @@ let scan t ~scope ~after ~cursor =
             | Policy_changed _
             | Policy_unchanged _
             | Allocation_empty _
+            | Ticket_cold _
             | Settings_changed _
             | Workspace_updated _
             | Project_put _ -> skip ()));

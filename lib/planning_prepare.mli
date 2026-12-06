@@ -24,6 +24,7 @@ val prepare
   :  Planning_state.t
   -> ?run:Id.Run.t
   -> ?now_unix_ms:int64
+  -> ?defer_search_index:bool
   -> Domain_command.t
   -> actor:Id.Actor.t
   -> timestamp:string
@@ -36,6 +37,7 @@ val prepare_submission
   :  Planning_state.t
   -> ?run:Id.Run.t
   -> ?now_unix_ms:int64
+  -> ?defer_search_index:bool
   -> Domain_command.t
   -> actor:Id.Actor.t
   -> timestamp:string
@@ -51,3 +53,17 @@ val events : t -> Jsonaf.t
 val result : t -> Jsonaf.t
 val blobs : t -> (string * string) list
 val required_blobs : t -> (string * int option) list
+
+val prepare_ticket_retention
+  :  Planning_state.t
+  -> ?defer_search_index:bool
+  -> candidates:Ticket_retention.Candidate.t list
+  -> cutoff_unix_ms:int64
+  -> actor:Id.Actor.t
+  -> timestamp:string
+  -> unit
+  -> ( t * (Ticket_retention.Entry.t * string) list * Ticket_retention.Report.t
+       , Problem.t )
+       Result.t
+
+val is_ticket_retention : t -> bool

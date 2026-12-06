@@ -354,6 +354,12 @@ export function SearchFeature({ context, controller, mode, footer }: SearchFeatu
           {capture.data.unindexed_events} unindexed · {capture.data.unsearchable_events}{" "}
           unsearchable · {capture.data.omitted_for_budget} omitted for budget.
         </p>
+        {capture.data.cold_coverage?.included === false && (
+          <p className="wg-hint">
+            This search omitted {capture.data.cold_coverage.omitted_sessions} sessions and{" "}
+            {capture.data.cold_coverage.omitted_events} events in cold storage.
+          </p>
+        )}
         {capture.data.restart_after_indexing && (
           <p role="status">
             Indexing can expose more results. Run a new search explicitly when ready; this capture

@@ -237,15 +237,19 @@ fit this byte budget or return Blocked, rather than using planning query text/ar
 truncation. Query limit is "1".."100". History reads use separate lanes for current/cached
 metadata or payload reads and for search/cold historical reconstruction. Each lane
 admits at most sixteen outstanding queries, including running, queued and completed
-queries awaiting dispatcher cleanup. A full lane returns `Conflict`; retry with
+queries awaiting listener cleanup. A full lane returns `Conflict`; retry with
 bounded backoff. Planning writes have separate admission. An admitted read pins its
 workspace until worker completion; idle cached captures do not prevent closing it.
 
-The current retention contract retains every acknowledged event; capacity exhaustion
-rejects new work with Blocked and deletes nothing. History journal is bounded to 1000000
-commits, 4MiB per encoded batch and 256MiB retained encoded batch metadata.
+The default workspace profile admits 1,000,000 hot history commits, 1,000,000 event
+positions per session and 256 MiB of hot encoded batch metadata. Each encoded batch
+is bounded to 4 MiB. A configured retention job can reclaim hot capacity for eligible
+archived sessions while retaining their original IDs, event positions and receipts.
+Default search covers hot sessions. Supply `include_cold: true` for archived search
+and inspect the returned coverage. Cold payloads require access to the archive
+destination. See [capacity and selected-work rollover](capacity-rollover.md).
 
-Bytes referenced by events are durable before acknowledgement. Crash recovery excludes
+A receipt with `meta.durable: true` confirms that the event and referenced bytes are durable. Buffered acceptance can precede this receipt. Crash recovery excludes
 orphan/unpublished tails and verifies referenced blobs; uncertain publication fences the
 owner until recovery.
 
@@ -345,10 +349,18 @@ Supply the mutation fields `workspace_id`, `actor_id`, `mutation_id` and optiona
 
 ### Arguments
 
-Required session_id and events array of 1..128 session event input objects. See complete
-input schema above.
+Pass `session_id` and an `events` array containing 1–128 events from that session.
+Start the daemon with `--history-durability durable` to wait for publication.
+The default daemon policy buffers live transcripts when your workflow can continue before
+the newest entries are visible and can tolerate losing unflushed entries in a crash.
 
 ### Result
+
+A buffered acceptance returns `{"data":{"session_id":"conversation"},"meta":{"durable":false}}`.
+Continue the workflow immediately. Readers see the committed history head until the
+background writer publishes the batch. To obtain exact event references, retry the
+same saved request, without changing its parameters. Once published, either
+mode returns `meta.durable: true` with the following data.
 
 ```json
 {
@@ -589,7 +601,12 @@ query; it needs no actor or mutation identity.
 
 Required text (nonempty valid UTF-8, at most 256 bytes). Optional session_id (otherwise
 all captured sessions), kinds=array of exact event kind strings, after_event=event reference,
-limit="50", max_bytes, head. Omit absent filters; null is not equivalent to omission.
+limit="50", max_bytes, head and freshness. Freshness defaults to "current". With no
+head supplied, "published" allows the previous verified durable capture during an
+append publication. "indexed" also allows partial index coverage and can start
+background catch-up to the captured head. A supplied head always requires complete
+coverage. Use the returned `meta.history_capture.head` for complete-page continuation.
+Omit absent filters; null is not equivalent to omission.
 
 ### Result
 
@@ -638,9 +655,11 @@ every captured session, even with a session filter; unsearchable/unindexed count
 to the filtered set. index_complete=true means filtered events have been indexed, not that
 every opaque payload is searchable or that pagination is exhausted. No searchable_text
 contributes to unsearchable_events. If index_complete=false/restart_after_indexing=true,
-next=null: restart from the beginning after indexing; an empty partial result proves no
-absence. The daemon rebuilds/updates its derived disk index before each search; there is
-no separate public history-index wait method. Source journal/blobs remain authoritative.
+next=null: restart from the beginning after indexing. An empty partial result cannot
+establish absence. Restart at the returned head to request complete coverage of that
+capture. The daemon keeps a bounded in-memory text cache and verifies uncached text
+directly from authoritative blobs. Background catch-up can temporarily defer workspace
+close with Conflict.
 Expand hits using history.read and history.payloads with meta.history_capture.head.
 
 ### Example

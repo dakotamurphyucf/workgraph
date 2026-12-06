@@ -1,11 +1,18 @@
 # Planning read latency under search traffic
 
-The daemon gives workspace text search one dedicated OCaml domain. It captures
-the published workspace revision in the dispatcher and transfers immutable
-planning data and any selected resource-text prefixes to the search worker.
-A second search waits for the worker before it captures a revision. Other
-requests can run while the worker matches text. Resource extraction still runs
-through the storage owner and can occupy the dispatcher during capture.
+The daemon gives workspace text search one dedicated OCaml domain. For in-memory
+queries it captures the published workspace revision on the service domain as soon as the search slot becomes available. Capturing that
+immutable value can proceed during history publication. A pending workspace
+lifecycle change or a query that needs resource text takes the dispatcher path.
+The worker matches the captured data while other requests continue. A second
+search waits for the slot before it captures a revision.
+
+Tickets also retain their searchable fields and a small signature derived from
+adjacent folded bytes. Title, description and acceptance-criteria changes
+replace that entry in the same immutable planning revision. The matcher uses
+the signature to skip impossible candidates before reading their fields.
+See the [request timing breakdown](read-timing.md) for the measured costs of
+capture, matching, response encoding and queueing.
 
 Each live comment carries a word of bits derived from adjacent ASCII-folded
 bytes. Each target also has a live count and the union of its comments' bits.

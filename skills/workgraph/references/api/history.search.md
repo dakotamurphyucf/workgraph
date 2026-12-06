@@ -9,7 +9,9 @@ Tier: `advanced`. The result is `{data, meta}`; see [common envelopes and types]
 | Input | Presence | Type and constraints |
 | --- | --- | --- |
 | `after_event` | optional | object (requires session_id, sequence); Immutable committed session event reference. |
+| `freshness` | optional | string; enum=[&quot;current&quot;,&quot;published&quot;,&quot;indexed&quot;] |
 | `head` | optional | string; max UTF-8 bytes=64; Lowercase SHA-256 journal head digest. &#124; null |
+| `include_cold` | optional | boolean |
 | `kinds` | optional | array; max items=100 |
 | `limit` | optional | string; pattern=&quot;^(0&#124;[1-9][0-9]*)(?![\\s\\S])&quot;; maximum decimal=&quot;100&quot;; limit requires 1..100 |
 | `max_bytes` | optional | string; pattern=&quot;^(0&#124;[1-9][0-9]*)(?![\\s\\S])&quot;; maximum decimal=&quot;1048576&quot;; history budget requires 4KiB..1MiB |
@@ -99,7 +101,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
                                 {
                                   "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                                   "type": "string",
-                                  "x-maximumDecimal": "1000000"
+                                  "x-maximumDecimal": "10000000"
                                 }
                               ],
                               "description": "Positive canonical decimal counter."
@@ -122,6 +124,17 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
                         }
                       ],
                       "description": "Immutable committed session event reference."
+                    },
+                    "freshness": {
+                      "enum": [
+                        "current",
+                        "published",
+                        "indexed"
+                      ],
+                      "type": "string"
+                    },
+                    "include_cold": {
+                      "type": "boolean"
                     },
                     "kinds": {
                       "items": {
@@ -166,7 +179,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
                   "type": "object"
                 }
               ],
-              "description": "Search complete indexed adapter text at an immutable capture."
+              "description": "Search adapter text at an immutable capture. For unpinned searches, freshness=published can use the previous durable head during publication, and freshness=indexed can also return incomplete index coverage. An explicit head always requires complete coverage. Cold sessions require include_cold=true, which reads verified adapter text from archive storage."
             }
           ]
         }
@@ -183,7 +196,15 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
 ```json
 {
   "$defs": {
-    "event_ref_3d20bade5dd8710fc0c0bb060e79ea4514bf9174ac0b5ccdb1e232a11702d9ca": {
+    "event_ref_1d3674c9a884cfda1720d9dfae7d4da0fc971c53710299a2646c0fa5af885c4b": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/event_ref_9232d45cebac3eb8f13efb7ee253d1fc15afdf5bf072cd78380dfc9f15e9a1d4"
+        }
+      ],
+      "description": "Immutable committed session event reference."
+    },
+    "event_ref_9232d45cebac3eb8f13efb7ee253d1fc15afdf5bf072cd78380dfc9f15e9a1d4": {
       "additionalProperties": false,
       "properties": {
         "sequence": {
@@ -191,7 +212,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "1000000"
+              "x-maximumDecimal": "10000000"
             }
           ],
           "description": "Positive canonical decimal counter."
@@ -212,23 +233,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
       ],
       "type": "object"
     },
-    "event_ref_5bc5434815e5934e85d721f8d0b86d0a10547ae312bf6dbdbf72c54b30247166": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/event_ref_3d20bade5dd8710fc0c0bb060e79ea4514bf9174ac0b5ccdb1e232a11702d9ca"
-        }
-      ],
-      "description": "Immutable committed session event reference."
-    },
-    "metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017"
-        }
-      ],
-      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
-    },
-    "metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017": {
+    "metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd": {
       "additionalProperties": false,
       "properties": {
         "budget": {
@@ -342,7 +347,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
                     {
                       "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                       "type": "string",
-                      "x-maximumDecimal": "1000000"
+                      "x-maximumDecimal": "10000000"
                     }
                   ],
                   "description": "History journal commit sequence, independent of planning."
@@ -365,7 +370,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
                           {
                             "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                             "type": "string",
-                            "x-maximumDecimal": "1000000"
+                            "x-maximumDecimal": "10000000"
                           }
                         ],
                         "description": "Event sequence within one history session."
@@ -377,7 +382,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
                     ],
                     "type": "object"
                   },
-                  "maxItems": 1000000,
+                  "maxItems": 10000000,
                   "type": "array"
                 },
                 "workspace_id": {
@@ -405,7 +410,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "1000000"
+              "x-maximumDecimal": "10000000"
             }
           ],
           "description": "History journal commit sequence, independent of planning."
@@ -614,6 +619,14 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
       "required": [],
       "type": "object"
     },
+    "metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd"
+        }
+      ],
+      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
+    },
     "next_request_001f8c3a3c0ec01762b6a78983f1a5d31310b42f6421426d6a09744548c2e178": {
       "anyOf": [
         {
@@ -682,6 +695,35 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
             {
               "additionalProperties": false,
               "properties": {
+                "cold_coverage": {
+                  "allOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "included": {
+                          "type": "boolean"
+                        },
+                        "omitted_events": {
+                          "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
+                          "type": "string",
+                          "x-maximumDecimal": "4611686018427387903"
+                        },
+                        "omitted_sessions": {
+                          "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
+                          "type": "string",
+                          "x-maximumDecimal": "4611686018427387903"
+                        }
+                      },
+                      "required": [
+                        "included",
+                        "omitted_sessions",
+                        "omitted_events"
+                      ],
+                      "type": "object"
+                    }
+                  ],
+                  "description": "Exact public history response data."
+                },
                 "coverage": {
                   "items": {
                     "allOf": [
@@ -718,7 +760,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
                     ],
                     "description": "Exact public history response data."
                   },
-                  "maxItems": 1000000,
+                  "maxItems": 10000000,
                   "type": "array"
                 },
                 "has_more": {
@@ -739,7 +781,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
                             "x-maximumDecimal": "4611686018427387903"
                           },
                           "event_ref": {
-                            "$ref": "#/$defs/event_ref_5bc5434815e5934e85d721f8d0b86d0a10547ae312bf6dbdbf72c54b30247166"
+                            "$ref": "#/$defs/event_ref_1d3674c9a884cfda1720d9dfae7d4da0fc971c53710299a2646c0fa5af885c4b"
                           },
                           "kind": {
                             "type": "string",
@@ -772,7 +814,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
                 "next": {
                   "anyOf": [
                     {
-                      "$ref": "#/$defs/event_ref_5bc5434815e5934e85d721f8d0b86d0a10547ae312bf6dbdbf72c54b30247166"
+                      "$ref": "#/$defs/event_ref_1d3674c9a884cfda1720d9dfae7d4da0fc971c53710299a2646c0fa5af885c4b"
                     },
                     {
                       "type": "null"
@@ -818,7 +860,7 @@ For preconditions and a small example, run `workgraph help history.search`. Use 
       "description": "Index coverage and page exhaustion are independent; only complete-index nonterminal pages have a continuation."
     },
     "meta": {
-      "$ref": "#/$defs/metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e"
+      "$ref": "#/$defs/metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e"
     }
   },
   "required": [

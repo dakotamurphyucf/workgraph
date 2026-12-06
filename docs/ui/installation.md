@@ -47,15 +47,18 @@ For a stable address, add `--port 8765`. Windows-to-WSL forwarding is your local
 network setup and has not been qualified in this release. macOS downloads are
 not Developer ID signed or notarized; Gatekeeper may require explicit approval.
 
-### Upgrade without losing your data
+### Upgrade the core and optional companion
 
-Stop the old companion and deliberately stop or hand off the daemon you manage.
-Keep workspace roots, registry, context files and request journals outside the
-installation directory. Resolve uncertain operations with their original version
-before switching. Install both 0.9.0 executables together and restart with the same
-private data locations. Existing 0.7.0 and 0.8.0 workspace formats are unchanged; no reset or
-migration is needed. For older 0.6.2 data, use the separate [migration guide](../migration.md).
-Removing the UI removes package files, not workspace data. See [package removal](packages.md).
+Resolve uncertain operations with the old core and companion. Stop the companion
+and daemon, then follow the [backup and upgrade procedure](../migration.md) for
+the registry and every registered root. Back up the companion's private state
+directory too. Install both 0.9.0 executables together. Start the daemon with
+its existing registry and socket. It upgrades format-6 workspaces when opened.
+The released 0.6.2 format uses the offline converter.
+
+After verifying the daemon and workspace, restart the companion with its existing
+state directory, check the saved connection and actor, then resume work. Preserve
+the old matched packages and stopped backups for rollback. [Package removal](packages.md)
 
 ## Core and UI are separate choices
 

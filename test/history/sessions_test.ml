@@ -17,6 +17,7 @@ let%expect_test "session server times survive dedup, exact retries, archive and 
     in
     let decode now_unix_ms =
       History_command.decode
+        ~durability:Durable
         ~workspace:History_test.workspace
         ~actor:History_test.actor
         ~now_unix_ms

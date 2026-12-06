@@ -7,6 +7,7 @@ describe("immutable history links", () => {
     for (const suffix of [
       `&generation=2&head=${digest}`,
       `&generation=2&head=${digest}&event=90`,
+      `&generation=2&head=${digest}&event=10000000`,
       `&generation=2&head=empty`,
     ]) {
       const parsed = parseRoute(base + suffix);
@@ -25,7 +26,7 @@ describe("immutable history links", () => {
     "&generation=02&head=empty",
     "&generation=2&head=empty&event=1",
     `&generation=2&head=${digest}&event=0`,
-    `&generation=2&head=${digest}&event=1000001`,
+    `&generation=2&head=${digest}&event=10000001`,
     `&generation=2&head=${digest}&event=01`,
     `&generation=2&head=${digest}&head=${digest}`,
     "&generation=2&head=nope",

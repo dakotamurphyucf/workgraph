@@ -7,23 +7,53 @@ type job =
 type loaded =
   { store : Store.t
   ; state : State.t
+  ; indexer : Planning_indexer.t
   ; planning_changed : Eio.Condition.t
   ; history_changed : Eio.Condition.t
+  ; history_generation : int ref
   ; planning_admission : Admission.t list
   }
 
-let loaded_capture ~store ~state =
+let make_loaded ~indexer ~store ~state =
   { store
   ; state
+  ; indexer
   ; planning_admission = State.admission state
   ; planning_changed = Eio.Condition.create ()
   ; history_changed = Eio.Condition.create ()
+  ; history_generation = ref (Store.cache_generation store)
   }
 ;;
 
 type history_lane =
   | Fast
   | Slow
+  | Indexed
+
+type history_reply =
+  { workspace : string
+  ; root : string
+  ; generation : int
+  ; lane : history_lane
+  ; capture : (Session_store.Capture.t * int) option
+  ; keep_pin : bool
+  ; result : (Jsonaf.t, Problem.t) Result.t
+  ; resolver : (Jsonaf.t, Problem.t) Result.t Eio.Promise.u
+  }
+
+type history_completion =
+  | History_reply of history_reply
+  | History_index_finished of string
+
+type history_index_target =
+  { workspace : string
+  ; root : string
+  ; generation : int
+  ; session : Session_id.t option
+  ; include_cold : bool
+  ; mutable capture : Session_store.Capture.t
+  ; index : History_index.t
+  }
 
 (* Only methods evaluated entirely from the published State.t belong here.
    Disk-backed reads and joins must go through their owning dispatcher. *)
@@ -72,6 +102,9 @@ let changes_workspace_scope = function
    lifecycle operations and other methods delimit groups in dispatcher order. *)
 let can_group_write = function
   | "comment.add"
+  | "ticket.update"
+  | "fact.put"
+  | "resource.put_text"
   | "run.register"
   | "ticket.claim_next"
   | "ticket.start"
@@ -80,69 +113,103 @@ let can_group_write = function
   | _ -> false
 ;;
 
-(* Only the captured planning state and owned resource text cross to the search
-   domain. No worker may look up the live registry or touch the Store. *)
-type search_capture =
-  { state : State.t
-  ; resource_texts : Search.Text.t list
-  ; params : Jsonaf.t
-  }
-
 type message =
+  | Retention_tick
+  | Retention_finished of (unit -> unit)
   | Capture_search of
       Service_admission.queued
       * Jsonaf.t
-      * (search_capture, Problem.t) Result.t Eio.Promise.u
+      * (Planning_indexer.t * int * Jsonaf.t, Problem.t) Result.t Eio.Promise.u
+  | Capture_prefixes of
+      string
+      * Planning_indexer.t
+      * Resource.t list
+      * (Search.Text.Capture.t, Problem.t) Result.t Eio.Promise.u
   | Request of
-      Service_admission.queued option
-      * Jsonaf.t
-      * (Jsonaf.t, Problem.t) Result.t Eio.Promise.u
+      Service_admission.queued * Jsonaf.t * (Jsonaf.t, Problem.t) Result.t Eio.Promise.u
   | Queued_ticket_read of (unit -> unit)
+  | Queued_history_append of (unit -> unit)
+  | Flush_buffered_history of unit Eio.Promise.u
+  | Wake_buffered_history
+  | Drain_buffered_history of unit Eio.Promise.u
   | Export_finished of string * (unit, Problem.t) Result.t
-  | History_finished of
-      { workspace : string
-      ; root : string
-      ; generation : int
-      ; lane : history_lane
-      ; capture : (Session_store.Capture.t * int) option
-      ; result : (Jsonaf.t, Problem.t) Result.t
-      ; resolver : (Jsonaf.t, Problem.t) Result.t Eio.Promise.u
-      }
+
+type active_buffered_flush =
+  { workspace : string
+  ; value : loaded
+  ; plan : Session_store.Buffered_flush.t
+  ; persisted :
+      ( (Session_store.Buffered_flush.persisted, Problem.t) Result.t
+        , exn * Stdlib.Printexc.raw_backtrace )
+        Result.t
+        Eio.Promise.t
+  ; timer : unit Eio.Promise.u
+  }
+
+type history_query =
+  { workspace : string
+  ; root : string
+  ; generation : int
+  ; lane : history_lane
+  ; capture : Session_store.Capture.t
+  ; planning_capture : (Agent_run.t * int) option
+  ; method_ : string
+  ; params : Jsonaf.t
+  ; resolver : (Jsonaf.t, Problem.t) Result.t Eio.Promise.u
+  }
 
 type history_work =
-  | History_query of
-      { workspace : string
-      ; root : string
-      ; generation : int
-      ; capture : Session_store.Capture.t
-      ; planning_capture : (Agent_run.t * int) option
-      ; method_ : string
-      ; params : Jsonaf.t
-      ; resolver : (Jsonaf.t, Problem.t) Result.t Eio.Promise.u
-      }
+  | History_query of history_query
   | Stop_history
 
 type export_work =
   | Export of Export_job.t * Snapshot.t list * Export_run.Control.t
   | Stop_exports
 
+type archive_access =
+  { workspace : string
+  ; destination : string
+  }
+
 let serve_with
+      ~history_durability
       ~env
       ~registry
       ~listen
       ~handle_signals
       ~on_ready
       ~promote_waiting_reads
-      ~group_planning_writes
+      ~planning_group_limits
+      ~search_workers
   =
   let fs = (Eio.Stdenv.fs env :> Eio.Fs.dir_ty Eio.Path.t) in
   let diagnostic text = Platform.write_diagnostic (Eio.Stdenv.stderr env) text in
   Disk.absolute registry;
   Eio.Switch.run (fun sw ->
     let search_pool =
+      Eio.Executor_pool.create
+        ~sw
+        ~domain_count:search_workers
+        (Eio.Stdenv.domain_mgr env)
+    in
+    let buffered_writer =
       Eio.Executor_pool.create ~sw ~domain_count:1 (Eio.Stdenv.domain_mgr env)
     in
-    let search_slot = Eio.Semaphore.make 1 in
+    let index_pool =
+      Eio.Executor_pool.create ~sw ~domain_count:1 (Eio.Stdenv.domain_mgr env)
+    in
+    let loaded_capture ~store ~state =
+      let build ~previous target =
+        Eio.Executor_pool.submit_exn index_pool ~weight:1. (fun () ->
+          State.index_search_since ~previous target)
+      in
+      let coalesce () = Eio.Time.Mono.sleep (Eio.Stdenv.mono_clock env) 0.010 in
+      make_loaded
+        ~indexer:(Planning_indexer.create ~sw ~coalesce ~build state)
+        ~store
+        ~state
+    in
+    let search_slots = Search_admission.create ~capacity:search_workers in
     let jobs = Eio.Stream.create 16 in
     let worker_switch, worker_switch_resolver = Eio.Promise.create () in
     Eio.Fiber.fork ~sw (fun () ->
@@ -219,20 +286,25 @@ let serve_with
           Outcome_unknown
           ("registry write outcome requires restart: " ^ error.message)
     in
-    let open_root root =
-      worker (fun () -> Store.open_existing ~sw:worker_sw ~fs ~root) |> Disk.unwrap
+    let open_root ~validate root =
+      worker (fun () -> Store.open_existing_for_daemon ~validate ~sw:worker_sw ~fs ~root)
+      |> Disk.unwrap
     in
     let check_known store (registration : Registry.Registration.t) =
       Option.iter registration.known_head ~f:(fun digest ->
-        if not (worker (fun () -> Store.has_ancestor store ~digest))
+        if not (Store.has_ancestor store ~digest)
         then Json.fail Conflict "workspace head diverged from last closed head");
       Option.iter registration.known_history_head ~f:(fun digest ->
         ignore
-          (worker (fun () ->
-             Store.with_history store ~f:(fun journal ->
-               Session_store.capture_at journal ~head:(Some digest)))
+          (Store.with_history store ~f:(fun journal ->
+             Session_store.capture_at journal ~head:(Some digest))
            |> Disk.unwrap
            : Session_store.Capture.t))
+    in
+    let validate_registration ~id registration store state =
+      if not (String.equal id (Id.Workspace.to_string (State.workspace state)))
+      then Json.fail Conflict "registered workspace identity changed";
+      check_known store registration
     in
     let saved_bytes =
       worker (fun () ->
@@ -251,17 +323,8 @@ let serve_with
       then (
         let result =
           Json.decode (fun () ->
-            let store, state = open_root r.root in
-            match
-              Json.decode (fun () ->
-                if not (String.equal id (Id.Workspace.to_string (State.workspace state)))
-                then Json.fail Conflict "registered identity changed";
-                check_known store r)
-            with
-            | Ok () -> loaded_capture ~store ~state
-            | Error error ->
-              worker (fun () -> Store.close store);
-              raise (Json.Decode_error error))
+            let store, state = open_root ~validate:(validate_registration ~id r) r.root in
+            loaded_capture ~store ~state)
         in
         match result with
         | Ok value -> loaded := Map.set !loaded ~key:id ~data:value
@@ -270,119 +333,317 @@ let serve_with
     let ingress = Service_admission.create () in
     let now () = Eio.Time.Mono.now (Eio.Stdenv.mono_clock env) in
     let history_lane_limit = 16 in
+    let indexed_history_limit = 4 in
+    let history_catchup_limit = 4 in
     let history_fast_jobs = Eio.Stream.create history_lane_limit in
-    let history_slow_jobs = Eio.Stream.create history_lane_limit in
+    let history_slow_jobs =
+      Eio.Stream.create (history_lane_limit + indexed_history_limit)
+    in
     let history_fast_count = ref 0 in
     let history_slow_count = ref 0 in
+    let indexed_history_count = ref 0 in
+    let stop_history_catchups = Atomic.make false in
+    let archive_draining = Atomic.make None in
+    let history_reads_blocked workspace =
+      Option.exists (Atomic.get archive_draining) ~f:(String.equal workspace)
+    in
     let history_pins = ref String.Map.empty in
     let history_changed = Eio.Condition.create () in
+    let archive_changed = Eio.Condition.create () in
+    let next_archive_generation = ref 0 in
+    let rotate_history_generation value =
+      (* Generations assigned when opening a Store are nonnegative. Retiring
+         extents also invalidates the caches on both independent read lanes. *)
+      Int.decr next_archive_generation;
+      value.history_generation := !next_archive_generation
+    in
     let history_cache = History_capture_cache.create () in
+    let history_completions =
+      Eio.Stream.create
+        ((2 * history_lane_limit) + indexed_history_limit + history_catchup_limit)
+    in
+    (* Completion owns only listener-domain admission, pins and read cache. A
+       reader that released its root may reply while the persistence owner is
+       publishing, independent of the order of subsequent writes. *)
+    Eio.Fiber.fork_daemon ~sw (fun () ->
+      let release_pin workspace =
+        (match Map.find !history_pins workspace with
+         | Some n when n > 1 ->
+           history_pins := Map.set !history_pins ~key:workspace ~data:(n - 1)
+         | Some _ | None -> history_pins := Map.remove !history_pins workspace);
+        Eio.Condition.broadcast history_changed;
+        Eio.Condition.broadcast archive_changed
+      in
+      let rec finish () =
+        (match Eio.Stream.take history_completions with
+         | History_index_finished workspace -> release_pin workspace
+         | History_reply
+             { workspace; root; generation; lane; capture; keep_pin; result; resolver } ->
+           (match lane with
+            | Fast -> decr history_fast_count
+            | Slow -> decr history_slow_count
+            | Indexed -> decr indexed_history_count);
+           Option.iter capture ~f:(fun (capture, weight) ->
+             History_capture_cache.add history_cache ~root ~generation ~capture ~weight);
+           if not keep_pin then release_pin workspace;
+           Eio.Promise.resolve resolver result);
+        finish ()
+      in
+      finish ());
     let requested_head capture params =
       match Json.optional params "head" with
       | None -> Session_store.Capture.head capture
       | Some `Null -> None
       | Some value -> Some (Json.text value)
     in
-    let start_history_worker lane queue =
+    let start_history_worker queue =
       Eio.Fiber.fork ~sw (fun () ->
         Eio.Domain_manager.run (Eio.Stdenv.domain_mgr env) (fun () ->
           let indexes = ref [] in
           let captures = History_capture_cache.create () in
-          let rec loop () =
-            match Eio.Stream.take queue with
-            | Stop_history -> ()
-            | History_query
-                { workspace
-                ; root
-                ; generation
-                ; capture
-                ; planning_capture
-                ; method_
-                ; params
-                ; resolver
-                } ->
-              let resolved = ref None in
-              let result =
-                Disk.protect (fun () ->
-                  let head = requested_head capture params in
-                  if not (Session_store.Capture.contains_head capture head)
-                  then Json.fail Conflict "history capture head is not an ancestor";
-                  let capture =
-                    if Option.equal String.equal (Session_store.Capture.head capture) head
-                    then capture
-                    else (
-                      match
-                        History_capture_cache.find
-                          captures
-                          ~root
-                          ~generation
-                          ~workspace:(Session_store.Capture.workspace capture)
-                          ~head
-                      with
-                      | Some cached -> cached
-                      | None ->
-                        Session_store.resolve_capture capture ~fs ~root ~head
-                        |> Disk.unwrap)
-                  in
-                  let weight = History_capture_cache.weight capture in
-                  History_capture_cache.add captures ~root ~generation ~capture ~weight;
-                  resolved := Some (capture, weight);
-                  let index =
+          let deferred = Queue.create () in
+          let catchups : history_index_target Queue.t = Queue.create () in
+          let remember_index ~root ~generation index =
+            indexes
+            := (root, generation, index)
+               :: List.take
+                    (List.filter !indexes ~f:(fun (cached_root, _, _) ->
+                       not (String.equal root cached_root)))
+                    7
+          in
+          let matches_root ~root ~generation (target : history_index_target) =
+            String.equal root target.root && generation = target.generation
+          in
+          let schedule_catchup
+                ({ workspace; root; generation; session; include_cold; capture; _ } as
+                 target)
+            =
+            match
+              Queue.find catchups ~f:(fun existing ->
+                matches_root ~root ~generation existing
+                && Bool.equal include_cold existing.include_cold
+                && Option.equal Session_id.equal session existing.session)
+            with
+            | Some existing ->
+              if
+                Session_store.Capture.sequence existing.capture
+                < Session_store.Capture.sequence capture
+              then existing.capture <- capture;
+              false
+            | None ->
+              if
+                Atomic.get stop_history_catchups
+                || history_reads_blocked workspace
+                || Queue.length catchups >= history_catchup_limit
+              then false
+              else (
+                Queue.enqueue catchups target;
+                true)
+          in
+          let run_catchup_step () =
+            Option.iter (Queue.dequeue catchups) ~f:(fun target ->
+              let release () =
+                Eio.Stream.add
+                  history_completions
+                  (History_index_finished target.workspace)
+              in
+              if
+                Atomic.get stop_history_catchups || history_reads_blocked target.workspace
+              then release ()
+              else (
+                remember_index
+                  ~root:target.root
+                  ~generation:target.generation
+                  target.index;
+                match
+                  History_index.advance
+                    target.index
+                    target.capture
+                    ?session:target.session
+                    ~include_cold:target.include_cold
+                    ~max_events:16
+                    ()
+                with
+                | Ok Incomplete -> Queue.enqueue catchups target
+                | Ok Complete | Error _ -> release ()))
+          in
+          let rec run_query
+                    { workspace
+                    ; root
+                    ; generation
+                    ; lane
+                    ; capture
+                    ; planning_capture
+                    ; method_
+                    ; params
+                    ; resolver
+                    }
+            =
+            let resolved = ref None in
+            let catchup = ref None in
+            let result =
+              Disk.protect (fun () ->
+                let head = requested_head capture params in
+                if not (Session_store.Capture.contains_head capture head)
+                then Json.fail Conflict "history capture head is not an ancestor";
+                let capture =
+                  if Option.equal String.equal (Session_store.Capture.head capture) head
+                  then capture
+                  else (
                     match
-                      List.find !indexes ~f:(fun (cached_root, cached_generation, _) ->
-                        String.equal root cached_root && generation = cached_generation)
+                      History_capture_cache.find
+                        captures
+                        ~root
+                        ~generation
+                        ~workspace:(Session_store.Capture.workspace capture)
+                        ~head
                     with
-                    | Some (_, _, index) -> index
-                    | None -> History_index.create ~fs ~root
-                  in
-                  indexes
-                  := (root, generation, index)
-                     :: List.take
-                          (List.filter !indexes ~f:(fun (cached_root, _, _) ->
-                             not (String.equal root cached_root)))
-                          7;
-                  if String.equal method_ "history.search"
-                  then History_index.rebuild index capture |> Disk.unwrap;
-                  match planning_capture with
+                    | Some cached -> cached
+                    | None ->
+                      Session_store.resolve_capture capture ~fs ~root ~head |> Disk.unwrap)
+                in
+                let weight = History_capture_cache.weight capture in
+                History_capture_cache.add captures ~root ~generation ~capture ~weight;
+                resolved := Some (capture, weight);
+                let index =
+                  match
+                    List.find !indexes ~f:(fun (cached_root, cached_generation, _) ->
+                      String.equal root cached_root && generation = cached_generation)
+                  with
+                  | Some (_, _, index) -> index
                   | None ->
-                    History_command.query capture ~fs ~root ~index ~method_ ~params
-                    |> Disk.unwrap
-                  | Some (runs, workspace_revision) ->
-                    let view = Run_sessions.create capture in
-                    if String.equal method_ "run.sessions"
-                    then (
-                      let selected =
-                        Api_codec.decode Run_sessions_api.Request.codec params
+                    (match Queue.find catchups ~f:(matches_root ~root ~generation) with
+                     | Some target -> target.index
+                     | None -> History_index.create ~fs ~root)
+                in
+                remember_index ~root ~generation index;
+                if String.equal method_ "history.search"
+                then (
+                  let session =
+                    Option.map
+                      (Json.optional params "session_id")
+                      ~f:Session_id.t_of_jsonaf
+                  in
+                  let include_cold =
+                    match Json.optional params "include_cold" with
+                    | Some `True -> true
+                    | None | Some _ -> false
+                  in
+                  match lane with
+                  | Fast -> assert false
+                  | Indexed ->
+                    (match
+                       History_index.advance
+                         index
+                         capture
+                         ?session
+                         ~include_cold
+                         ~max_events:4
+                         ()
+                       |> Disk.unwrap
+                     with
+                     | Complete -> ()
+                     | Incomplete ->
+                       catchup
+                       := Some
+                            { workspace
+                            ; root
+                            ; generation
+                            ; session
+                            ; include_cold
+                            ; capture
+                            ; index
+                            })
+                  | Slow ->
+                    let rec advance () =
+                      let progress =
+                        History_index.advance
+                          index
+                          capture
+                          ?session
+                          ~include_cold
+                          ~max_events:16
+                          ()
                         |> Disk.unwrap
                       in
-                      let run =
-                        match
-                          Agent_run.get_run runs (Run_sessions_api.Request.run selected)
-                        with
-                        | Some run -> run
-                        | None -> Json.fail Not_found "run not found"
-                      in
-                      Run_sessions.read view ~run ~workspace_revision ~params
-                      |> Disk.unwrap)
-                    else Run_sessions.query view ~runs ~method_ ~params |> Disk.unwrap)
-              in
-              Eio.Stream.add
-                requests
-                (History_finished
-                   { workspace
-                   ; root
-                   ; generation
-                   ; lane
-                   ; capture = !resolved
-                   ; result
-                   ; resolver
-                   });
+                      (* A bounded lexical step is a scheduling point. The same
+                           fiber owns both paths, and exact requests stay FIFO. *)
+                      Eio.Fiber.yield ();
+                      run_indexed_waiter ();
+                      run_catchup_step ();
+                      remember_index ~root ~generation index;
+                      match progress with
+                      | Complete -> ()
+                      | Incomplete -> advance ()
+                    in
+                    advance ());
+                match planning_capture with
+                | None ->
+                  History_command.query capture ~fs ~root ~index ~method_ ~params
+                  |> Disk.unwrap
+                | Some (runs, workspace_revision) ->
+                  let view = Run_sessions.create capture in
+                  if String.equal method_ "run.sessions"
+                  then (
+                    let selected =
+                      Api_codec.decode Run_sessions_api.Request.codec params
+                      |> Disk.unwrap
+                    in
+                    let run =
+                      match
+                        Agent_run.get_run runs (Run_sessions_api.Request.run selected)
+                      with
+                      | Some run -> run
+                      | None -> Json.fail Not_found "run not found"
+                    in
+                    Run_sessions.read view ~run ~workspace_revision ~params |> Disk.unwrap)
+                  else Run_sessions.query view ~runs ~method_ ~params |> Disk.unwrap)
+            in
+            let keep_pin =
+              Result.is_ok result && Option.exists !catchup ~f:schedule_catchup
+            in
+            Eio.Stream.add
+              history_completions
+              (History_reply
+                 { workspace
+                 ; root
+                 ; generation
+                 ; lane
+                 ; capture = !resolved
+                 ; keep_pin
+                 ; result
+                 ; resolver
+                 })
+          and run_indexed_waiter () =
+            match Eio.Stream.take_nonblocking queue with
+            | None -> ()
+            | Some (History_query ({ lane = Indexed; _ } as query)) -> run_query query
+            | Some work ->
+              Queue.enqueue deferred work;
+              run_indexed_waiter ()
+          in
+          let rec loop () =
+            let work =
+              match Queue.dequeue deferred with
+              | Some _ as work -> work
+              | None when Queue.is_empty catchups -> Some (Eio.Stream.take queue)
+              | None -> Eio.Stream.take_nonblocking queue
+            in
+            match work with
+            | Some Stop_history -> ()
+            | Some (History_query query) ->
+              run_query query;
+              run_catchup_step ();
+              loop ()
+            | None ->
+              run_catchup_step ();
+              Eio.Fiber.yield ();
               loop ()
           in
           loop ()))
     in
-    start_history_worker Fast history_fast_jobs;
-    start_history_worker Slow history_slow_jobs;
+    start_history_worker history_fast_jobs;
+    start_history_worker history_slow_jobs;
     let exports = Eio.Stream.create 8 in
     let active_exports = ref String.Map.empty in
     let exports_changed = Eio.Condition.create () in
@@ -420,13 +681,28 @@ let serve_with
       | Some job -> job
       | None -> Json.fail Not_found "export job not found"
     in
+    let active_archive : archive_access option ref = ref None in
+    let require_no_archive id =
+      if
+        Option.exists !active_archive ~f:(fun archive ->
+          String.equal archive.workspace id)
+      then Json.fail Conflict "workspace pinned by an archive job"
+    in
+    let has_export_pin id =
+      Map.existsi !active_exports ~f:(fun ~key:job_id ~data:_ ->
+        Export_job.contains (find_export job_id) ~workspace:id)
+    in
     let ensure_unpinned id =
+      require_no_archive id;
       if Map.mem !history_pins id
       then Json.fail Conflict "workspace pinned by active history query";
-      if
-        Map.existsi !active_exports ~f:(fun ~key:job_id ~data:_ ->
-          Export_job.contains (find_export job_id) ~workspace:id)
+      if has_export_pin id
       then Json.fail Conflict "workspace pinned by active export; wait or cancel the job"
+    in
+    let await_archive_readers workspace =
+      while Map.mem !history_pins workspace || has_export_pin workspace do
+        Eio.Condition.await_no_mutex archive_changed
+      done
     in
     let canonical_root root =
       worker (fun () ->
@@ -465,10 +741,16 @@ let serve_with
     in
     (* Resolve existing parents so aliases cannot bypass admission. This is a
        trusted-local ownership guard, not a sandbox against concurrent renames. *)
-    let ensure_disjoint ~key root =
+    let ensure_disjoint ?archive_for ~key root =
       let check other =
         if overlaps root (canonical_root other)
         then Json.fail Conflict "directory overlaps registered or reserved storage"
+      in
+      let check_archive other =
+        if
+          overlaps root other
+          && (Option.is_none archive_for || not (String.equal root other))
+        then Json.fail Conflict "directory overlaps an archive destination"
       in
       check registry;
       Map.iter !registry_state.registrations ~f:(fun r -> check r.root);
@@ -478,13 +760,97 @@ let serve_with
         if not (String.equal key other)
         then List.iter plan.targets ~f:(fun target -> check target.root));
       Map.iteri !active_exports ~f:(fun ~key:id ~data:_ ->
-        check (find_export id).destination)
+        check (find_export id).destination);
+      Map.iteri !registry_state.retention ~f:(fun ~key:workspace ~data:control ->
+        if not (Option.exists archive_for ~f:(String.equal workspace))
+        then Option.iter control.policy.destination ~f:check_archive);
+      Option.iter !active_archive ~f:(fun archive -> check_archive archive.destination)
     in
     let stopping = Atomic.make false in
     let get_loaded id =
       match Map.find !loaded id with
       | Some value -> value
       | None -> Json.fail Workspace_closed "workspace is closed or unavailable"
+    in
+    let enqueue_history value ~workspace ~current ~method_ ~params resolver =
+      if history_reads_blocked workspace
+      then
+        Json.fail Conflict "history archive is draining reads; retry with bounded backoff";
+      let root = Store.root value.store in
+      let generation = !(value.history_generation) in
+      let head = requested_head current params in
+      if not (Session_store.Capture.contains_head current head)
+      then Json.fail Conflict "history capture head is not an ancestor";
+      let capture =
+        match Session_store.Capture.recent_capture current head with
+        | Some capture -> capture
+        | None ->
+          Option.value
+            (History_capture_cache.find
+               history_cache
+               ~root
+               ~generation
+               ~workspace:(Session_store.Capture.workspace current)
+               ~head)
+            ~default:current
+      in
+      let queue, lane, count, limit =
+        if
+          String.equal method_ "history.search"
+          && Option.is_none (Json.optional params "head")
+          && Option.value_map
+               (Json.optional params "freshness")
+               ~default:false
+               ~f:(function
+               | `String "indexed" -> true
+               | _ -> false)
+        then history_slow_jobs, Indexed, indexed_history_count, indexed_history_limit
+        else if
+          String.equal method_ "history.search"
+          || (Option.is_some head
+              && not (Option.equal String.equal (Session_store.Capture.head capture) head)
+             )
+        then history_slow_jobs, Slow, history_slow_count, history_lane_limit
+        else history_fast_jobs, Fast, history_fast_count, history_lane_limit
+      in
+      if !count >= limit
+      then
+        Json.fail
+          Conflict
+          "history read lane is full; retry with bounded backoff; writes use separate \
+           admission";
+      let params =
+        match params with
+        | `Object fields ->
+          Json.obj
+            (List.filter fields ~f:(fun (key, _) -> not (String.equal key "workspace_id")))
+        | _ -> Json.fail Invalid_argument "params must be an object"
+      in
+      history_pins
+      := Map.update !history_pins workspace ~f:(function
+           | None -> 1
+           | Some n -> n + 1);
+      incr count;
+      Eio.Stream.add
+        queue
+        (History_query
+           { workspace
+           ; root
+           ; generation
+           ; lane
+           ; capture
+           ; planning_capture =
+               (if
+                  List.mem
+                    [ "run.get"; "run.list"; "run.sessions" ]
+                    method_
+                    ~equal:String.equal
+                then Some (State.agent_runs value.state, State.revision value.state)
+                else None)
+           ; method_
+           ; params
+           ; resolver
+           })
     in
     let fresh_id prefix =
       let bytes = Cstruct.create 32 in
@@ -504,6 +870,7 @@ let serve_with
        reservation even if the requesting connection goes away. *)
     let pending_scope_changes = ref 0 in
     let publishing_write = ref false in
+    let history_publication = ref None in
     (* The FIFO and this service-domain index refer to the same one-shot read.
        Only accepted queue entries are indexed. Admission and the stream bound
        still apply while a caller is waiting to enqueue. *)
@@ -573,6 +940,16 @@ let serve_with
       Option.iter (Api_catalog.validate_request ~method_ ~params) ~f:Disk.unwrap;
       method_, params
     in
+    let search_inputs request =
+      let _, params = validate_request request in
+      let value = get_loaded (Json.text (Json.field params "workspace_id")) in
+      let through =
+        match Json.optional params "freshness" with
+        | Some (`String "published") -> State.revision value.state
+        | _ -> 0
+      in
+      value.indexer, through, params
+    in
     let mutation_inputs ~method_ params =
       let identity, parameters = Mutation_request.of_params params |> Disk.unwrap in
       let key = Mutation_request.key identity in
@@ -588,6 +965,7 @@ let serve_with
         Time_ns.of_span_since_epoch (Time_ns.Span.of_sec time) |> Time_ns.to_string_utc
       in
       State.prepare_submission
+        ~defer_search_index:true
         state
         ?run:identity.run
         ~now_unix_ms:(Int64.of_float (time *. 1000.))
@@ -596,6 +974,7 @@ let serve_with
         ~timestamp
     in
     let publish_state id value state =
+      Planning_indexer.publish value.indexer state;
       loaded
       := Map.set
            !loaded
@@ -608,6 +987,587 @@ let serve_with
       Exn.protect
         ~finally:(fun () -> publishing_write := false)
         ~f:(fun () -> await_publication (start_worker_job f))
+    in
+    let during_history_publication workspace value f =
+      let ready, notify = Eio.Promise.create () in
+      let generation = !(value.history_generation) in
+      history_publication := Some (workspace, generation, ready);
+      Exn.protect
+        ~finally:(fun () -> history_publication := None)
+        ~f:(fun () ->
+          during_publication (fun () -> f ~on_before_publish:(Eio.Promise.resolve notify)))
+    in
+    (* The dispatcher owns admission and the FIFO of workspaces awaiting a
+       flush. Each queued workspace has one entry, even across exact retries. *)
+    let buffered_workspaces = Doubly_linked.create () in
+    let buffered_entries = ref String.Map.empty in
+    let buffered_ready = Eio.Condition.create () in
+    let buffered_bytes = ref 0 in
+    let max_buffered_bytes = 64 * 1024 * 1024 in
+    let active_buffered_flush = ref None in
+    let update_buffered workspace bytes =
+      match Map.find !buffered_entries workspace with
+      | None ->
+        if bytes > 0
+        then (
+          let elt = Doubly_linked.insert_last buffered_workspaces workspace in
+          buffered_entries := Map.set !buffered_entries ~key:workspace ~data:(elt, bytes);
+          buffered_bytes := !buffered_bytes + bytes;
+          Eio.Condition.broadcast buffered_ready)
+      | Some (elt, previous_bytes) ->
+        buffered_bytes := !buffered_bytes - previous_bytes + bytes;
+        if bytes > 0
+        then
+          buffered_entries := Map.set !buffered_entries ~key:workspace ~data:(elt, bytes)
+        else (
+          Doubly_linked.remove buffered_workspaces elt;
+          buffered_entries := Map.remove !buffered_entries workspace)
+    in
+    let publish_history_result value result =
+      Result.map result ~f:(fun published ->
+        if published then Eio.Condition.broadcast value.history_changed)
+    in
+    let log_history_flush = function
+      | Ok () -> ()
+      | Error error -> diagnostic (Json.canonical (Problem.to_json error) ^ "\n")
+    in
+    let finish_background_flush active =
+      let outcome =
+        match Eio.Promise.await active.persisted with
+        | Ok outcome -> outcome
+        | Error (exn, backtrace) -> Stdlib.Printexc.raise_with_backtrace exn backtrace
+      in
+      let result, remaining_bytes =
+        worker (fun () ->
+          Store.finish_buffered_history_flush active.value.store active.plan outcome)
+      in
+      active_buffered_flush := None;
+      (* A subsequent group for this workspace goes to the back of the queue. *)
+      update_buffered active.workspace 0;
+      update_buffered active.workspace remaining_bytes;
+      Eio.Promise.resolve active.timer ();
+      publish_history_result active.value result
+    in
+    let start_background_flush workspace value timer =
+      match worker (fun () -> Store.start_buffered_history_flush value.store) with
+      | Error error ->
+        update_buffered workspace 0;
+        Eio.Promise.resolve timer ();
+        log_history_flush (Error error)
+      | Ok None ->
+        update_buffered workspace 0;
+        Eio.Promise.resolve timer ()
+      | Ok (Some plan) ->
+        let persisted, notify = Eio.Promise.create () in
+        active_buffered_flush := Some { workspace; value; plan; persisted; timer };
+        (* The I/O worker receives only the immutable file plan. A lifecycle
+           barrier can await [persisted] directly before closing the root. *)
+        Eio.Fiber.fork ~sw (fun () ->
+          let failure exn = Error (exn, Stdlib.Printexc.get_raw_backtrace ()) in
+          let result =
+            try
+              Eio.Executor_pool.submit_exn buffered_writer ~weight:1. (fun () ->
+                try Ok (Session_store.Buffered_flush.persist plan) with
+                | exn -> failure exn)
+            with
+            | exn -> failure exn
+          in
+          (* Resolve even when the worker failed unexpectedly. A protected
+             lifecycle barrier may already be waiting on this outcome. *)
+          Eio.Promise.resolve notify result;
+          (* A nonempty FIFO already guarantees another dispatcher turn. *)
+          if Eio.Stream.is_empty requests
+          then Eio.Stream.add requests Wake_buffered_history)
+    in
+    let flush_buffered workspace value =
+      let active_result =
+        match !active_buffered_flush with
+        | Some active when String.equal active.workspace workspace ->
+          finish_background_flush active
+        | None | Some _ -> Ok ()
+      in
+      Result.bind active_result ~f:(fun () ->
+        if not (Map.mem !buffered_entries workspace)
+        then Ok ()
+        else (
+          let result =
+            during_history_publication workspace value (fun ~on_before_publish ->
+              Store.flush_buffered_history value.store ~on_before_publish ())
+          in
+          update_buffered workspace 0;
+          publish_history_result value result))
+    in
+    let drain_buffered () =
+      Doubly_linked.to_list buffered_workspaces
+      |> List.fold ~init:(Ok ()) ~f:(fun first_failure workspace ->
+        match flush_buffered workspace (get_loaded workspace), first_failure with
+        | Error error, Ok () -> Error error
+        | (Ok () | Error _), previous -> previous)
+    in
+    Eio.Fiber.fork_daemon ~sw (fun () ->
+      let rec loop () =
+        if not (Atomic.get stopping)
+        then (
+          if Doubly_linked.is_empty buffered_workspaces
+          then Eio.Condition.await_no_mutex buffered_ready;
+          Eio.Time.Mono.sleep (Eio.Stdenv.mono_clock env) 0.01;
+          let rec flush remaining =
+            if remaining > 0 && not (Atomic.get stopping)
+            then (
+              let done_, resolver = Eio.Promise.create () in
+              Eio.Stream.add requests (Flush_buffered_history resolver);
+              Eio.Promise.await done_;
+              flush (remaining - 1))
+          in
+          flush (Doubly_linked.length buffered_workspaces);
+          loop ())
+        else `Stop_daemon
+      in
+      loop ());
+    let retention id =
+      Option.value
+        (Map.find !registry_state.retention id)
+        ~default:Retention_control.default
+    in
+    let save_retention id control =
+      save_registry
+        { !registry_state with
+          retention = Map.set !registry_state.retention ~key:id ~data:control
+        }
+    in
+    let time_ms () = Int64.of_float (Eio.Time.now (Eio.Stdenv.clock env) *. 1000.) in
+    let configure_retention_policy id value (previous : Retention_policy.t) fields =
+      let policy = Api_codec.decode Retention_policy.codec fields |> Disk.unwrap in
+      let destination =
+        match Json.optional fields "destination" with
+        | None -> previous.destination
+        | Some _ -> Option.map policy.destination ~f:canonical_root
+      in
+      if not (Option.equal String.equal previous.destination destination)
+      then (
+        if
+          Option.is_some previous.destination
+          && (State.has_ticket_archive value.state
+              || worker (fun () -> Store.history_capture value.store)
+                 |> Disk.unwrap
+                 |> Session_store.Capture.cold_sessions
+                 |> Fn.non Set.is_empty)
+        then Json.fail Conflict "archive destination is bound to retained cold data";
+        Option.iter destination ~f:(ensure_disjoint ~archive_for:id ~key:""));
+      Retention_policy.with_destination policy destination |> Disk.unwrap
+    in
+    let pressure value policy ~was_active =
+      let storage =
+        worker (fun () -> Store.cached_admission value.store) |> Disk.unwrap
+      in
+      Retention_policy.pressure policy ~was_active (value.planning_admission @ storage)
+    in
+    let inspect_space path = Platform.Filesystem_space.inspect ~fs ~path |> Result.ok in
+    let preview ?cohort value policy ~forced ~was_active =
+      let pressure = pressure value policy ~was_active in
+      let now_unix_ms = time_ms () in
+      let cutoff_unix_ms = Retention_policy.cutoff_unix_ms policy ~now_unix_ms in
+      worker (fun () ->
+        let open Result.Let_syntax in
+        let%bind history = Store.history_capture value.store in
+        let%map tickets =
+          Store.ticket_retention_candidates value.store ~state:value.state ~cutoff_unix_ms
+        in
+        Retention_preview.create
+          ?cohort
+          policy
+          ~forced
+          ~pressure
+          ~now_unix_ms
+          ~state:value.state
+          ~history
+          ~tickets
+          ~source_space:(inspect_space (Store.root value.store))
+          ~destination_space:(Option.bind policy.destination ~f:inspect_space))
+      |> Disk.unwrap
+    in
+    let update_job id job phase result =
+      let control = retention id in
+      save_retention
+        id
+        { control with job = Some { job with Retention_control.phase; result } }
+    in
+    let active_pressure = ref String.Set.empty in
+    let retry_after = ref String.Map.empty in
+    let last_pressure_probe = ref None in
+    let retention_tick_queued = ref false in
+    let retention_retry_interval = Mtime.Span.of_uint64_ns 60_000_000_000L in
+    let resume_archive id (job : Retention_control.job) =
+      let value = get_loaded id in
+      let policy = (retention id).policy in
+      let inspect (job : Retention_control.job) =
+        preview
+          ?cohort:job.cohort
+          (get_loaded id)
+          policy
+          ~forced:(not job.automatic)
+          ~was_active:true
+      in
+      let release () =
+        Atomic.set archive_draining None;
+        active_archive := None;
+        Eio.Condition.broadcast archive_changed
+      in
+      let on_error error =
+        Option.iter (retention id).job ~f:(fun current ->
+          if String.equal current.id job.id
+          then update_job id current Failed (Problem.to_json error))
+      in
+      let is_detached = ref false in
+      let start destination =
+        flush_buffered id (get_loaded id) |> Disk.unwrap;
+        worker (fun () -> Store.reclaim_history_archive value.store) |> Disk.unwrap;
+        let plan = inspect job in
+        let sessions = Retention_preview.sessions plan in
+        let tickets = Retention_preview.tickets plan in
+        let job =
+          match job.cohort with
+          | Some _ -> job
+          | None when Set.is_empty sessions && List.is_empty tickets -> job
+          | None ->
+            let cohort =
+              { Retention_control.sessions
+              ; tickets =
+                  Id.Ticket.Map.of_alist_exn
+                    (List.map tickets ~f:(fun c ->
+                       c.Ticket_retention.Candidate.ticket, c.revision))
+              }
+            in
+            let job = { job with cohort = Some cohort } in
+            save_retention id { (retention id) with job = Some job };
+            job
+        in
+        if Set.is_empty sessions && List.is_empty tickets
+        then update_job id job Completed (Retention_preview.to_json plan)
+        else (
+          let history_plan =
+            if Set.is_empty sessions
+            then None
+            else
+              worker (fun () ->
+                Store.prepare_history_archive
+                  value.store
+                  ~destination
+                  ~sessions
+                  ~max_bytes:policy.max_bytes)
+              |> Disk.unwrap
+          in
+          let publish_tickets () =
+            let live = get_loaded id in
+            let milliseconds = time_ms () in
+            let cutoff_unix_ms =
+              Retention_policy.cutoff_unix_ms policy ~now_unix_ms:milliseconds
+            in
+            let timestamp =
+              Time_ns.of_span_since_epoch
+                (Time_ns.Span.of_int63_ns
+                   (Int63.of_int64_exn Int64.(milliseconds * 1_000_000L)))
+              |> Time_ns.to_string_utc
+            in
+            if List.is_empty tickets
+            then `Null
+            else (
+              let state, report =
+                worker (fun () ->
+                  Store.archive_tickets
+                    live.store
+                    ~state:live.state
+                    ~destination
+                    ~candidates:tickets
+                    ~cutoff_unix_ms
+                    ~actor:job.actor
+                    ~timestamp)
+                |> Disk.unwrap
+              in
+              publish_state id live state;
+              Ticket_retention.Report.to_json report)
+          in
+          let finish history =
+            let tickets = publish_tickets () in
+            update_job
+              id
+              job
+              Completed
+              (Json.obj [ "history", history; "tickets", tickets ])
+          in
+          match history_plan with
+          | None -> finish `Null
+          | Some snapshot ->
+            Atomic.set archive_draining None;
+            is_detached := true;
+            Eio.Fiber.fork ~sw (fun () ->
+              let copied =
+                try
+                  Ok
+                    (Eio.Domain_manager.run (Eio.Stdenv.domain_mgr env) (fun () ->
+                       Session_store.Cold.copy snapshot))
+                with
+                | exn -> Error (exn, Stdlib.Printexc.get_raw_backtrace ())
+              in
+              Atomic.set archive_draining (Some id);
+              await_archive_readers id;
+              Eio.Stream.add
+                requests
+                (Retention_finished
+                   (fun () ->
+                     Exn.protect ~finally:release ~f:(fun () ->
+                       let result =
+                         Json.decode (fun () ->
+                           let staged =
+                             match copied with
+                             | Ok copied -> Disk.unwrap copied
+                             | Error (exn, backtrace) ->
+                               Stdlib.Printexc.raise_with_backtrace exn backtrace
+                           in
+                           flush_buffered id (get_loaded id) |> Disk.unwrap;
+                           let latest = inspect job in
+                           if
+                             not
+                               (Retention_preview.reserve_available latest
+                                && Set.is_subset
+                                     sessions
+                                     ~of_:(Retention_preview.eligible_sessions latest)
+                                && List.for_all tickets ~f:(fun c ->
+                                  Set.mem
+                                    (Retention_preview.eligible_tickets latest)
+                                    c.Ticket_retention.Candidate.ticket))
+                           then
+                             Json.fail
+                               Conflict
+                               "eligibility, capacity or free space changed; preview \
+                                again";
+                           let live = get_loaded id in
+                           let history =
+                             worker (fun () ->
+                               Store.publish_history_archive
+                                 live.store
+                                 snapshot
+                                 staged
+                                 ~validate:ignore)
+                             |> Disk.unwrap
+                           in
+                           rotate_history_generation live;
+                           finish history)
+                       in
+                       Result.iter_error result ~f:on_error)))))
+      in
+      let reserve () =
+        let destination =
+          match policy.destination with
+          | None -> Json.fail Invalid_argument "configure an archive destination"
+          | Some directory -> canonical_root directory
+        in
+        ensure_disjoint ~archive_for:id ~key:"" destination;
+        active_archive := Some { workspace = id; destination };
+        Atomic.set archive_draining (Some id);
+        let start () =
+          Exn.protect
+            ~finally:(fun () -> if not !is_detached then release ())
+            ~f:(fun () ->
+              if not (Atomic.get stopping || !registry_failed)
+              then
+                Result.iter_error (Json.decode (fun () -> start destination)) ~f:on_error)
+        in
+        if Map.mem !history_pins id || has_export_pin id
+        then
+          Eio.Fiber.fork ~sw (fun () ->
+            await_archive_readers id;
+            Eio.Stream.add requests (Retention_finished start))
+        else start ()
+      in
+      Result.iter_error (Json.decode reserve) ~f:on_error
+    in
+    let retention_tick () =
+      if Option.is_none !active_archive && not (Atomic.get stopping || !registry_failed)
+      then (
+        let candidates =
+          Map.to_alist !registry_state.retention
+          |> List.filter_map ~f:(fun (id, c) ->
+            Option.map (Map.find !loaded id) ~f:(fun value -> id, c, value))
+        in
+        let queued =
+          List.find_map candidates ~f:(fun (id, control, _) ->
+            Option.bind control.job ~f:(fun job ->
+              Option.some_if (Retention_control.equal_phase job.phase Queued) (id, job)))
+        in
+        match queued with
+        | Some (id, job) -> resume_archive id job
+        | None ->
+          let observed = now () in
+          let eligible (id, (control : Retention_control.t), _) =
+            control.policy.enabled
+            && Option.is_some control.policy.destination
+            && Option.value_map
+                 (Map.find !retry_after id)
+                 ~default:true
+                 ~f:(fun started ->
+                   Mtime.Span.compare
+                     (Mtime.span started observed)
+                     retention_retry_interval
+                   >= 0)
+          in
+          (* Probe one workspace per turn, wrapping after the last workspace. A tick
+             does bounded disk work even when many workspaces are configured. *)
+          let candidate =
+            match !last_pressure_probe with
+            | None -> List.find candidates ~f:eligible
+            | Some last ->
+              (match
+                 List.find candidates ~f:(fun ((id, _, _) as candidate) ->
+                   String.compare id last > 0 && eligible candidate)
+               with
+               | Some _ as found -> found
+               | None -> List.find candidates ~f:eligible)
+          in
+          Option.iter candidate ~f:(fun (id, control, value) ->
+            last_pressure_probe := Some id;
+            let p =
+              pressure value control.policy ~was_active:(Set.mem !active_pressure id)
+            in
+            if p.history || p.tickets
+            then (
+              active_pressure := Set.add !active_pressure id;
+              retry_after := Map.set !retry_after ~key:id ~data:observed;
+              let job =
+                { Retention_control.id =
+                    Json.hash (id ^ ":" ^ Int64.to_string (time_ms ()))
+                ; actor = Id.Actor.of_string "retention" |> Disk.unwrap
+                ; automatic = true
+                ; phase = Queued
+                ; cohort = None
+                ; result = `Null
+                }
+              in
+              save_retention id { control with job = Some job };
+              resume_archive id job)
+            else active_pressure := Set.remove !active_pressure id))
+    in
+    let decode_history_command value ~method_ ~params ~observed_unix_ms =
+      let identity, parameters = Mutation_request.of_params params |> Disk.unwrap in
+      let actor = identity.actor
+      and run = identity.run in
+      let key, request_hash = Registry.request ~method_ ~params |> Disk.unwrap in
+      let command =
+        History_command.decode
+          ~durability:history_durability
+          ~now_unix_ms:observed_unix_ms
+          ~workspace:(State.workspace value.state)
+          ~actor
+          ?run
+          ~method_
+          ~params:parameters
+          ()
+        |> Disk.unwrap
+      in
+      actor, run, key, request_hash, command
+    in
+    (* Only an open planning I/O window can advance volatile history off the
+       ordinary dispatcher. All queue state below belongs to the service domain.
+       Disk-required requests stay at the head until the normal owner serves them. *)
+    let waiting_appends = String.Table.create () in
+    let history_barriers = ref String.Map.empty in
+    let history_barrier request =
+      let method_ = Json.text (Json.field request "method") in
+      match method_ with
+      | "session.create"
+      | "session.archive"
+      | "workspace.retention_run"
+      | "workspace.ticket_archive" ->
+        (match
+           Option.bind (Json.optional request "params") ~f:(fun params ->
+             Json.optional params "workspace_id")
+         with
+         | Some (`String id) -> Some id
+         | _ -> None)
+      | _ -> None
+    in
+    let adjust_history_barrier request delta =
+      Option.iter (history_barrier request) ~f:(fun workspace ->
+        history_barriers
+        := Map.change !history_barriers workspace ~f:(fun previous ->
+             let count = Option.value previous ~default:0 + delta in
+             Option.some_if (count > 0) count))
+    in
+    let window_allowed workspace =
+      Int.equal !pending_scope_changes 0
+      && (not (Atomic.get stopping || Map.mem !history_barriers workspace))
+      && (not
+            (Option.exists !active_archive ~f:(fun job ->
+               String.equal job.workspace workspace)))
+      &&
+      match !active_buffered_flush with
+      | Some flush when String.equal flush.workspace workspace ->
+        (match Eio.Promise.peek flush.persisted with
+         | Some (Error _ | Ok (Error _)) -> false
+         | None | Some (Ok (Ok _)) -> true)
+      | None | Some _ -> true
+    in
+    let planning_window = ref None in
+    let promote_appends workspace window =
+      if window_allowed workspace
+      then
+        Option.iter (Hashtbl.find waiting_appends workspace) ~f:(fun queue ->
+          let rec drain () =
+            match Doubly_linked.first queue with
+            | Some accept when accept window -> drain ()
+            | Some _ | None -> ()
+          in
+          drain ())
+    in
+    let during_planning_publication workspace f =
+      match history_durability with
+      | Durable -> during_publication (fun () -> f None)
+      | Buffered ->
+        let opened, notify = Eio.Promise.create () in
+        planning_window := Some (workspace, opened);
+        Eio.Fiber.fork ~sw (fun () ->
+          Option.iter (Eio.Promise.await opened) ~f:(promote_appends workspace));
+        Exn.protect
+          ~finally:(fun () ->
+            planning_window := None;
+            if not (Eio.Promise.is_resolved opened) then Eio.Promise.resolve notify None)
+          ~f:(fun () ->
+            during_publication (fun () ->
+              f (Some (fun window -> Eio.Promise.resolve notify (Some window)))))
+    in
+    let try_buffered_append workspace window request =
+      let result =
+        Json.decode (fun () ->
+          let method_, params = validate_request request in
+          let value = get_loaded workspace in
+          let observed_unix_ms = time_ms () in
+          let actor, run, key, request_hash, command =
+            decode_history_command value ~method_ ~params ~observed_unix_ms
+          in
+          match command with
+          | Append { session; inputs; durability = Buffered }
+            when List.is_empty (History_command.resource_versions command) ->
+            Option.map
+              (Session_store.Buffer_admission.try_append
+                 window
+                 ~session
+                 ~actor
+                 ?run
+                 ~now_unix_ms:observed_unix_ms
+                 ~inputs
+                 ~key
+                 ~request_hash
+                 ~available_bytes:(max_buffered_bytes - !buffered_bytes)
+                 ())
+              ~f:(fun result ->
+                let response, bytes = Disk.unwrap result in
+                update_buffered workspace bytes;
+                History_api.mutation_result ~method_ response)
+          | Create _ | Archive _ | Append _ -> None)
+      in
+      match result with
+      | Ok response -> Option.map response ~f:Result.return
+      | Error problem -> Some (Error problem)
     in
     let dispatch request =
       Json.decode (fun () ->
@@ -629,7 +1589,8 @@ let serve_with
           State.query ~now_unix_ms:observed_unix_ms value.state ~method_ ~params
           |> Disk.unwrap
         | method_ when String.equal method_ (Api_method.name Daemon_methods.shutdown) ->
-          Api_method.invoke Daemon_methods.shutdown ~params ~f:(fun () -> Ok true)
+          Api_method.invoke Daemon_methods.shutdown ~params ~f:(fun () ->
+            Result.map (drain_buffered ()) ~f:(fun () -> true))
           |> Disk.unwrap
         | method_ when String.equal method_ (Api_method.name Daemon_methods.initialize) ->
           Api_method.invoke Daemon_methods.initialize ~params ~f:(fun () ->
@@ -656,6 +1617,83 @@ let serve_with
                        |> Disk.unwrap)) ))
           |> Api_codec.encode Administration_wire.Health.codec
           |> Disk.unwrap
+        | "workspace.retention_status" ->
+          let id = Json.text (get "workspace_id") in
+          ignore (get_loaded id : loaded);
+          Retention_control.to_json (retention id)
+        | "workspace.retention_preview" ->
+          let id = Json.text (get "workspace_id") in
+          Retention_preview.to_json
+            (preview (get_loaded id) (retention id).policy ~forced:true ~was_active:false)
+        | "workspace.ticket_archive" ->
+          let id = Json.text (get "workspace_id") in
+          let value = get_loaded id in
+          let destination =
+            match (retention id).policy.destination with
+            | None -> Json.fail Not_found "archive destination is not configured"
+            | Some dir -> dir
+          in
+          let ticket = Id.Ticket.t_of_jsonaf (get "ticket_id") in
+          worker (fun () ->
+            Store.read_ticket_archive value.store ~state:value.state ~destination ~ticket)
+          |> Disk.unwrap
+        | "workspace.retention_configure" | "workspace.retention_run" ->
+          let id = Json.text (get "workspace_id") in
+          let key, request_hash = Registry.request ~method_ ~params |> Disk.unwrap in
+          (match Map.find !registry_state.receipts key with
+           | Some receipt ->
+             if not (String.equal receipt.request_hash request_hash)
+             then Json.fail Idempotency_conflict "mutation identity already used";
+             receipt.response
+           | None ->
+             let value = get_loaded id in
+             if
+               Map.mem !registry_state.restores key || Map.mem !registry_state.creates key
+             then Json.fail Idempotency_conflict "mutation identity reserved";
+             let control = retention id in
+             if
+               Option.exists control.job ~f:(fun job ->
+                 Retention_control.equal_phase job.phase Queued)
+             then Json.fail Conflict "archive job in progress";
+             let candidate, response =
+               if String.equal method_ "workspace.retention_configure"
+               then (
+                 let policy =
+                   configure_retention_policy id value control.policy (get "policy")
+                 in
+                 let updated = { control with policy } in
+                 updated, Retention_control.to_json updated)
+               else (
+                 if
+                   (not control.policy.enabled)
+                   || Option.is_none control.policy.destination
+                 then
+                   Json.fail
+                     Invalid_argument
+                     "enable retention and configure an archive destination first";
+                 let job =
+                   { Retention_control.id = request_hash
+                   ; actor = Id.Actor.t_of_jsonaf (get "actor_id")
+                   ; automatic = false
+                   ; phase = Queued
+                   ; cohort = None
+                   ; result = `Null
+                   }
+                 in
+                 { control with job = Some job }, Retention_control.job_json job)
+             in
+             save_registry
+               { !registry_state with
+                 retention = Map.set !registry_state.retention ~key:id ~data:candidate
+               ; receipts =
+                   Map.set
+                     !registry_state.receipts
+                     ~key
+                     ~data:{ Registry.Receipt.request_hash; response }
+               };
+             retry_after := Map.remove !retry_after id;
+             active_pressure := Set.remove !active_pressure id;
+             response)
         | "workspace.receipt" ->
           let identity =
             match administrative_request () with
@@ -913,6 +1951,8 @@ let serve_with
                let response = administrative_result response in
                let candidate =
                  { Registry.registrations
+                 ; retention =
+                     Map.filter_keys !registry_state.retention ~f:(Map.mem registrations)
                  ; exports = !registry_state.exports
                  ; restores = !registry_state.restores
                  ; creates = Map.remove !registry_state.creates key
@@ -1016,45 +2056,43 @@ let serve_with
                   worker (fun () ->
                     Store.create ~fs ~root ~workspace ~name ~creation_token:intent.token)
                   |> Disk.unwrap);
-                let store, state = open_root root in
+                let registry = !registry_state in
+                let loaded_workspaces = Map.key_set !loaded in
+                let validate store state =
+                  let workspace = State.workspace state in
+                  let id = Id.Workspace.to_string workspace in
+                  if
+                    Map.existsi registry.creates ~f:(fun ~key:other ~data:r ->
+                      (not (String.equal other key))
+                      && Id.Workspace.equal r.workspace workspace)
+                  then Json.fail Conflict "workspace ID reserved by pending creation";
+                  if
+                    Map.exists registry.restores ~f:(fun plan ->
+                      List.exists plan.targets ~f:(fun target ->
+                        Id.Workspace.equal target.capture.workspace workspace))
+                  then Json.fail Conflict "workspace ID reserved by pending restore";
+                  Option.iter (Map.find registry.registrations id) ~f:(fun previous ->
+                    if previous.is_open || Set.mem loaded_workspaces id
+                    then
+                      Json.fail
+                        Conflict
+                        "workspace ID already registered; close before moving";
+                    (match Eio.Path.kind ~follow:false Eio.Path.(fs / previous.root) with
+                     | `Not_found -> ()
+                     | _ ->
+                       Json.fail
+                         Conflict
+                         "previous root still exists; unregister it before selecting a \
+                          copy");
+                    check_known store previous)
+                in
+                let store, state = open_root ~validate root in
                 let id = Id.Workspace.to_string (State.workspace state) in
                 let result =
                   Json.decode (fun () ->
-                    if
-                      Map.existsi !registry_state.creates ~f:(fun ~key:other ~data:r ->
-                        (not (String.equal other key))
-                        && Id.Workspace.equal r.workspace (State.workspace state))
-                    then Json.fail Conflict "workspace ID reserved by pending creation";
-                    if
-                      Map.exists !registry_state.restores ~f:(fun plan ->
-                        List.exists plan.targets ~f:(fun target ->
-                          Id.Workspace.equal
-                            target.capture.workspace
-                            (State.workspace state)))
-                    then Json.fail Conflict "workspace ID reserved by pending restore";
                     let known_head =
-                      match Map.find !registry_state.registrations id with
-                      | None -> None
-                      | Some previous ->
-                        if previous.is_open || Map.mem !loaded id
-                        then
-                          Json.fail
-                            Conflict
-                            "workspace ID already registered; close before moving";
-                        worker (fun () ->
-                          Disk.protect (fun () ->
-                            match
-                              Eio.Path.kind ~follow:false Eio.Path.(fs / previous.root)
-                            with
-                            | `Not_found -> ()
-                            | _ ->
-                              Json.fail
-                                Conflict
-                                "previous root still exists; unregister it before \
-                                 selecting a copy"))
-                        |> Disk.unwrap;
-                        check_known store previous;
-                        previous.known_head
+                      Option.bind (Map.find registry.registrations id) ~f:(fun previous ->
+                        previous.known_head)
                     in
                     let response = Json.obj [ "workspace_id", Json.string id ] in
                     complete
@@ -1089,14 +2127,11 @@ let serve_with
                 in
                 if Map.mem !loaded id then Json.fail Conflict "workspace already open";
                 let r = registration id in
-                let store, state = open_root r.root in
+                let store, state =
+                  open_root ~validate:(validate_registration ~id r) r.root
+                in
                 let result =
                   Json.decode (fun () ->
-                    if
-                      not
-                        (String.equal id (Id.Workspace.to_string (State.workspace state)))
-                    then Json.fail Conflict "workspace identity changed";
-                    check_known store r;
                     complete
                       (Map.set
                          !registry_state.registrations
@@ -1123,6 +2158,7 @@ let serve_with
                 ensure_unpinned id;
                 let r = registration id in
                 let value = Map.find !loaded id in
+                Option.iter value ~f:(fun value -> flush_buffered id value |> Disk.unwrap);
                 let known_head =
                   match value with
                   | None -> r.known_head
@@ -1166,6 +2202,7 @@ let serve_with
                 in
                 Option.iter value ~f:(fun v -> worker (fun () -> Store.close v.store));
                 Option.iter value ~f:(fun v ->
+                  Planning_indexer.close v.indexer;
                   Eio.Condition.broadcast v.planning_changed;
                   Eio.Condition.broadcast v.history_changed);
                 loaded := Map.remove !loaded id;
@@ -1273,9 +2310,9 @@ let serve_with
                    then Json.fail Conflict "export is active or already completed";
                    let snapshots =
                      List.map previous.captures ~f:(fun captured ->
-                       let value =
-                         get_loaded (Id.Workspace.to_string captured.workspace)
-                       in
+                       let workspace = Id.Workspace.to_string captured.workspace in
+                       require_no_archive workspace;
+                       let value = get_loaded workspace in
                        let snapshot =
                          worker (fun () ->
                            Store.capture_at_history
@@ -1344,6 +2381,8 @@ let serve_with
                    in
                    let snapshots =
                      List.map sources ~f:(fun value ->
+                       require_no_archive
+                         (Id.Workspace.to_string (State.workspace value.state));
                        worker (fun () -> Store.capture value.store ~state:value.state)
                        |> Disk.unwrap)
                    in
@@ -1564,32 +2603,10 @@ let serve_with
           |> Disk.unwrap
         | method_
           when List.mem History_command.mutation_methods method_ ~equal:String.equal ->
-          let value = get_loaded (Json.text (get "workspace_id")) in
-          let actor = Id.Actor.t_of_jsonaf (get "actor_id") in
-          let run = Option.map (Json.optional params "run_id") ~f:Id.Run.t_of_jsonaf in
-          let key, request_hash = Registry.request ~method_ ~params |> Disk.unwrap in
-          let command_params =
-            match params with
-            | `Object fields ->
-              Json.obj
-                (List.filter fields ~f:(fun (key, _) ->
-                   not
-                     (List.mem
-                        [ "workspace_id"; "actor_id"; "run_id"; "mutation_id" ]
-                        key
-                        ~equal:String.equal)))
-            | _ -> Json.fail Invalid_argument "params must be an object"
-          in
-          let command =
-            History_command.decode
-              ~now_unix_ms:observed_unix_ms
-              ~workspace:(State.workspace value.state)
-              ~actor
-              ?run
-              ~method_
-              ~params:command_params
-              ()
-            |> Disk.unwrap
+          let workspace = Json.text (get "workspace_id") in
+          let value = get_loaded workspace in
+          let actor, run, key, request_hash, command =
+            decode_history_command value ~method_ ~params ~observed_unix_ms
           in
           State.validate_targets value.state (History_command.session_scopes command)
           |> Disk.unwrap;
@@ -1601,31 +2618,58 @@ let serve_with
                  ~revision:(Some reference.revision)
                |> Disk.unwrap
                : Resource.Version.t));
-          let response, published =
-            during_publication (fun () ->
-              Store.with_history value.store ~f:(fun journal ->
-                let before = Session_store.last_committed_head journal in
-                Result.map
-                  (History_command.execute
-                     journal
-                     command
-                     ~now_unix_ms:observed_unix_ms
-                     ~actor
-                     ?run
-                     ~key
-                     ~request_hash
-                     ())
-                  ~f:(fun response ->
-                    ( response
-                    , not
-                        (Option.equal
-                           String.equal
-                           before
-                           (Session_store.last_committed_head journal)) ))))
-            |> Disk.unwrap
+          let execute
+                ?available_buffered_bytes
+                ?validate_buffered_owner
+                ?on_before_publish
+                journal
+            =
+            History_command.execute
+              journal
+              command
+              ~now_unix_ms:observed_unix_ms
+              ~actor
+              ?run
+              ?available_buffered_bytes
+              ?validate_buffered_owner
+              ?on_before_publish
+              ~key
+              ~request_hash
+              ()
           in
-          if published then Eio.Condition.broadcast value.history_changed;
-          response
+          (match command with
+           | Append { durability = Buffered; _ } ->
+             let available_buffered_bytes = max_buffered_bytes - !buffered_bytes in
+             let response, bytes =
+               worker (fun () ->
+                 Store.with_buffered_history value.store ~f:(fun journal ~validate ->
+                   Result.map
+                     (execute
+                        ~available_buffered_bytes
+                        ~validate_buffered_owner:validate
+                        journal)
+                     ~f:(fun response -> response, Session_store.buffered_bytes journal)))
+               |> Disk.unwrap
+             in
+             update_buffered workspace bytes;
+             response
+           | Create _ | Archive _ | Append { durability = Durable; _ } ->
+             flush_buffered workspace value |> Disk.unwrap;
+             let response, published =
+               during_history_publication workspace value (fun ~on_before_publish ->
+                 Store.with_history value.store ~f:(fun journal ->
+                   let before = Session_store.last_committed_head journal in
+                   Result.map (execute ~on_before_publish journal) ~f:(fun response ->
+                     ( response
+                     , not
+                         (Option.equal
+                            String.equal
+                            before
+                            (Session_store.last_committed_head journal)) ))))
+               |> Disk.unwrap
+             in
+             if published then Eio.Condition.broadcast value.history_changed;
+             response)
         | method_
           when List.mem
                  ([ "attention.read"; "actor.overview"; "usage.aggregate"; "ticket.read" ]
@@ -1677,16 +2721,19 @@ let serve_with
             if not (Int.equal expected (State.revision value.state))
             then Json.fail Conflict "Planning capture changed");
           let planning = State.metrics value.state ~observed_unix_ms in
-          let storage_admission, history_head =
+          let storage_admission, history_head, history_commits =
             worker (fun () ->
               let admission = Store.admission value.store |> Disk.unwrap in
-              admission, Store.known_history_head value.store)
+              ( admission
+              , Store.known_history_head value.store
+              , Store.known_history_sequence value.store ))
           in
           let metrics =
             Workspace_metrics.create
               planning
               ~observed_unix_ms
               ~history_head
+              ~history_commits
               ~storage_admission
             |> Disk.unwrap
           in
@@ -1827,8 +2874,13 @@ let serve_with
                   ]
               | Prepared prepared ->
                 let response =
-                  during_publication (fun () ->
-                    Store.commit value.store ~prepared ~key ~request_hash)
+                  during_planning_publication id (fun on_buffer_admission ->
+                    Store.commit
+                      ?on_buffer_admission
+                      value.store
+                      ~prepared
+                      ~key
+                      ~request_hash)
                   |> release_failed_upload
                   |> Disk.unwrap
                 in
@@ -1857,7 +2909,7 @@ let serve_with
       in
       let waiting_member workspace =
         match peek () with
-        | Some (Request (Some queued, request, resolver))
+        | Some (Request (queued, request, resolver))
           when Option.exists (workspace_for_group request) ~f:(String.equal workspace) ->
           Some (queued, request, resolver)
         | _ -> None
@@ -1865,7 +2917,7 @@ let serve_with
       let resolve_single request resolver =
         Eio.Promise.resolve resolver (dispatch request)
       in
-      let group_if_waiting workspace request resolver =
+      let group_if_waiting limits workspace request resolver =
         if Option.is_none (waiting_member workspace)
         then resolve_single request resolver
         else (
@@ -1873,7 +2925,8 @@ let serve_with
             Json.decode (fun () ->
               let value = get_loaded workspace in
               let group =
-                worker (fun () -> Store.begin_commit_group value.store) |> Disk.unwrap
+                worker (fun () -> Store.begin_commit_group ~limits value.store)
+                |> Disk.unwrap
               in
               value, group)
           in
@@ -1887,7 +2940,8 @@ let serve_with
               if not (List.is_empty replies)
               then (
                 let result =
-                  during_publication (fun () -> Store.commit_group value.store group)
+                  during_planning_publication workspace (fun on_buffer_admission ->
+                    Store.commit_group ?on_buffer_admission value.store group)
                 in
                 Result.iter result ~f:(fun () -> publish_state workspace value state);
                 List.iter (List.rev replies) ~f:(fun (resolver, response) ->
@@ -1947,6 +3001,14 @@ let serve_with
           Option.is_some !reserved_feed
           && ((not (Int.equal !pending_scope_changes 0)) || feed_due ())
         then serve_reserved_feed ();
+        (* Only the dispatcher publishes a persisted group. Retire it before
+           selecting the next request so buffered admission regains its slots
+           even when client traffic keeps the FIFO permanently full. *)
+        (match !active_buffered_flush with
+         | Some active when Eio.Promise.is_resolved active.persisted ->
+           Eio.Cancel.protect (fun () ->
+             finish_background_flush active |> log_history_flush)
+         | Some _ | None -> ());
         let message =
           match !lookahead with
           | Some msg ->
@@ -1956,31 +3018,54 @@ let serve_with
         in
         serving_request := true;
         (match message with
-         | Capture_search (queued, _, _) | Request (Some queued, _, _) ->
+         | Capture_search (queued, _, _) | Request (queued, _, _) ->
            Service_admission.dequeue ingress queued
-         | Request (None, _, _)
-         | Queued_ticket_read _ | History_finished _ | Export_finished _ -> ());
+         | Retention_tick
+         | Retention_finished _
+         | Capture_prefixes _
+         | Flush_buffered_history _
+         | Wake_buffered_history
+         | Drain_buffered_history _
+         | Queued_ticket_read _
+         | Queued_history_append _
+         | Export_finished _ -> ());
         (match message with
          | Capture_search (_, request, resolver) ->
-           let capture =
-             Service_admission.with_dispatch ingress ~f:(fun () ->
-               Json.decode (fun () ->
-                 let _, params = validate_request request in
-                 let value = get_loaded (Json.text (Json.field params "workspace_id")) in
-                 let resources =
-                   State.search_resources value.state ~params |> Disk.unwrap
-                 in
-                 let resource_texts =
-                   match resources with
-                   | [] -> []
-                   | _ :: _ ->
-                     worker (fun () -> Store.extract_search_texts value.store ~resources)
-                     |> Disk.unwrap
-                 in
-                 { state = value.state; resource_texts; params }))
+           Eio.Promise.resolve resolver (Json.decode (fun () -> search_inputs request))
+         | Capture_prefixes (workspace, captured, resources, resolver) ->
+           let result =
+             Json.decode (fun () ->
+               let live = get_loaded workspace in
+               if not (phys_equal captured live.indexer)
+               then Json.fail Workspace_closed "workspace reopened during search";
+               worker (fun () -> Store.capture_search_texts live.store ~resources)
+               |> Disk.unwrap)
            in
-           Eio.Promise.resolve resolver capture
+           Eio.Promise.resolve resolver result
+         | Retention_tick | Retention_finished _ ->
+           Eio.Cancel.protect (fun () ->
+             let operation =
+               match message with
+               | Retention_finished f -> f
+               | _ ->
+                 retention_tick_queued := false;
+                 retention_tick
+             in
+             Result.iter_error (Json.decode operation) ~f:(fun p ->
+               diagnostic (Json.canonical (Problem.to_json p) ^ "\n")))
          | Queued_ticket_read read -> read ()
+         | Queued_history_append append -> Eio.Cancel.protect append
+         | Flush_buffered_history resolver ->
+           Eio.Cancel.protect (fun () ->
+             match Doubly_linked.first buffered_workspaces with
+             | None -> Eio.Promise.resolve resolver ()
+             | Some workspace ->
+               start_background_flush workspace (get_loaded workspace) resolver)
+         | Wake_buffered_history -> ()
+         | Drain_buffered_history resolver ->
+           Eio.Cancel.protect (fun () ->
+             drain_buffered () |> log_history_flush;
+             Eio.Promise.resolve resolver ())
          | Request (_, request, resolver)
            when List.mem
                   (History_command.query_methods
@@ -2002,102 +3087,22 @@ let serve_with
                  let current =
                    worker (fun () -> Store.history_capture value.store) |> Disk.unwrap
                  in
-                 let root = Store.root value.store in
-                 let generation = Store.cache_generation value.store in
-                 let head = requested_head current params in
-                 if not (Session_store.Capture.contains_head current head)
-                 then Json.fail Conflict "history capture head is not an ancestor";
-                 let capture =
-                   match Session_store.Capture.recent_capture current head with
-                   | Some capture -> capture
-                   | None ->
-                     Option.value
-                       (History_capture_cache.find
-                          history_cache
-                          ~root
-                          ~generation
-                          ~workspace:(Session_store.Capture.workspace current)
-                          ~head)
-                       ~default:current
-                 in
-                 let queue, count =
-                   if
-                     String.equal method_ "history.search"
-                     || (Option.is_some head
-                         && not
-                              (Option.equal
-                                 String.equal
-                                 (Session_store.Capture.head capture)
-                                 head))
-                   then history_slow_jobs, history_slow_count
-                   else history_fast_jobs, history_fast_count
-                 in
-                 if !count >= history_lane_limit
-                 then
-                   Json.fail
-                     Conflict
-                     "history read lane is full; retry with bounded backoff; writes use \
-                      separate admission";
-                 let params =
-                   match params with
-                   | `Object fields ->
-                     Json.obj
-                       (List.filter fields ~f:(fun (key, _) ->
-                          not (String.equal key "workspace_id")))
-                   | _ -> Json.fail Invalid_argument "params must be an object"
-                 in
-                 history_pins
-                 := Map.update !history_pins workspace ~f:(function
-                      | None -> 1
-                      | Some n -> n + 1);
-                 incr count;
-                 Eio.Stream.add
-                   queue
-                   (History_query
-                      { workspace
-                      ; root = Store.root value.store
-                      ; generation = Store.cache_generation value.store
-                      ; capture
-                      ; planning_capture =
-                          (if
-                             List.mem
-                               [ "run.get"; "run.list"; "run.sessions" ]
-                               method_
-                               ~equal:String.equal
-                           then
-                             Some
-                               (State.agent_runs value.state, State.revision value.state)
-                           else None)
-                      ; method_ = Json.text (Json.field request "method")
-                      ; params
-                      ; resolver
-                      })))
+                 enqueue_history value ~workspace ~current ~method_ ~params resolver))
            in
            (match queued with
             | Ok () -> ()
             | Error e -> Eio.Promise.resolve resolver (Error e))
-         | History_finished
-             { workspace; root; generation; lane; capture; result; resolver } ->
-           (match lane with
-            | Fast -> decr history_fast_count
-            | Slow -> decr history_slow_count);
-           Option.iter capture ~f:(fun (capture, weight) ->
-             History_capture_cache.add history_cache ~root ~generation ~capture ~weight);
-           (match Map.find !history_pins workspace with
-            | Some n when n > 1 ->
-              history_pins := Map.set !history_pins ~key:workspace ~data:(n - 1)
-            | Some _ | None -> history_pins := Map.remove !history_pins workspace);
-           Eio.Condition.broadcast history_changed;
-           Eio.Promise.resolve resolver result
          | Request (_, request, resolver) ->
            Eio.Cancel.protect (fun () ->
              let method_ = Json.text (Json.field request "method") in
              Service_admission.with_dispatch ingress ~f:(fun () ->
-               match
-                 if group_planning_writes then workspace_for_group request else None
-               with
-               | Some workspace -> group_if_waiting workspace request resolver
-               | None -> resolve_single request resolver);
+               match planning_group_limits with
+               | None -> resolve_single request resolver
+               | Some limits ->
+                 (match workspace_for_group request with
+                  | Some workspace -> group_if_waiting limits workspace request resolver
+                  | None -> resolve_single request resolver));
+             adjust_history_barrier request (-1);
              if changes_workspace_scope method_ then Int.decr pending_scope_changes)
          | Export_finished (id, result) ->
            Eio.Cancel.protect (fun () ->
@@ -2127,8 +3132,25 @@ let serve_with
               | Ok () -> ()
               | Error error -> diagnostic (Json.canonical (Problem.to_json error) ^ "\n"));
              active_exports := Map.remove !active_exports id;
+             Eio.Condition.broadcast archive_changed;
              Eio.Condition.broadcast exports_changed));
         loop ()
+      in
+      loop ());
+    Eio.Fiber.fork_daemon ~sw (fun () ->
+      let rec loop () =
+        Eio.Time.Mono.sleep (Eio.Stdenv.mono_clock env) 5.;
+        if Atomic.get stopping
+        then `Stop_daemon
+        else (
+          if
+            (not !retention_tick_queued)
+            && Option.is_none !active_archive
+            && not (Map.is_empty !registry_state.retention)
+          then (
+            retention_tick_queued := true;
+            Eio.Stream.add requests Retention_tick);
+          loop ())
       in
       loop ());
     let listener = listen sw in
@@ -2152,41 +3174,169 @@ let serve_with
         let scope_change =
           changes_workspace_scope (Json.text (Json.field request "method"))
         in
+        adjust_history_barrier request 1;
         if scope_change then Int.incr pending_scope_changes;
-        (match Eio.Stream.add requests (Request (Some queued, request, resolver)) with
+        (match Eio.Stream.add requests (Request (queued, request, resolver)) with
          | () -> ()
          | exception exn ->
+           adjust_history_barrier request (-1);
            if scope_change then Int.decr pending_scope_changes;
            Service_admission.dequeue ingress queued;
            Exn.reraise exn "enqueue request");
         Eio.Promise.await promise
       in
-      let submit_search request =
-        (* Wait before capturing a revision so a burst cannot pin many old
-           snapshots. Writes and unrelated reads continue in the dispatcher. *)
+      let submit_buffered_append workspace request =
+        let window () =
+          match !planning_window with
+          | Some (owner, opened)
+            when String.equal owner workspace && window_allowed workspace ->
+            Option.join (Eio.Promise.peek opened)
+          | Some _ | None -> None
+        in
+        (* A disk-dependent head blocks later appends in arrival order. Trying
+           it once per window avoids decoding its payload on every arrival. *)
+        let attempted = ref None in
+        let try_window window request =
+          if Option.exists !attempted ~f:(phys_equal window)
+          then None
+          else (
+            attempted := Some window;
+            Service_admission.with_dispatch ingress ~f:(fun () ->
+              try_buffered_append workspace window request))
+        in
+        let immediate =
+          if Hashtbl.mem waiting_appends workspace
+          then None
+          else Option.bind (window ()) ~f:(fun window -> try_window window request)
+        in
+        match immediate with
+        | Some result -> result
+        | None ->
+          let promise, resolver = Eio.Promise.create () in
+          let queued = Service_admission.enqueue ingress ~now:(now ()) in
+          let queue =
+            Hashtbl.find_or_add waiting_appends workspace ~default:Doubly_linked.create
+          in
+          let pending = ref (Some request) in
+          let entry = ref None in
+          let remove () =
+            pending := None;
+            Option.iter !entry ~f:(Doubly_linked.remove queue);
+            entry := None;
+            if Doubly_linked.is_empty queue then Hashtbl.remove waiting_appends workspace;
+            Service_admission.dequeue ingress queued
+          in
+          let accepted = ref false in
+          let try_queued window =
+            match !pending with
+            | Some request when !accepted ->
+              (match try_window window request with
+               | Some result ->
+                 remove ();
+                 Eio.Promise.resolve resolver result;
+                 true
+               | None -> false)
+            | Some _ | None -> false
+          in
+          entry := Some (Doubly_linked.insert_last queue try_queued);
+          let serve () =
+            Option.iter !pending ~f:(fun request ->
+              remove ();
+              let result =
+                Service_admission.with_dispatch ingress ~f:(fun () -> dispatch request)
+              in
+              Eio.Promise.resolve resolver result)
+          in
+          (match Eio.Stream.add requests (Queued_history_append serve) with
+           | () ->
+             accepted := true;
+             if Option.is_some !pending
+             then Option.iter (window ()) ~f:(promote_appends workspace)
+           | exception exn ->
+             remove ();
+             Exn.reraise exn "enqueue buffered append");
+          Eio.Promise.await promise
+      in
+      let submit_search request workspace =
         let queued = Service_admission.enqueue ingress ~now:(now ()) in
-        (match Eio.Semaphore.acquire search_slot with
-         | () -> ()
-         | exception exn ->
-           Service_admission.dequeue ingress queued;
-           Exn.reraise exn "wait for planning search");
-        Exn.protect
-          ~finally:(fun () -> Eio.Semaphore.release search_slot)
-          ~f:(fun () ->
-            let p, u = Eio.Promise.create () in
-            (match Eio.Stream.add requests (Capture_search (queued, request, u)) with
-             | () -> ()
-             | exception exn ->
-               Service_admission.dequeue ingress queued;
-               Exn.reraise exn "enqueue planning search");
-            Result.bind (Eio.Promise.await p) ~f:(fun { state; resource_texts; params } ->
-              Service_admission.with_dispatch ingress ~f:(fun () ->
-                Eio.Executor_pool.submit_exn search_pool ~weight:1. (fun () ->
-                  State.query_with_texts
-                    state
-                    ~method_:"search.query"
-                    ~resource_texts
-                    ~params))))
+        let charged = ref true in
+        let dequeue () =
+          if !charged
+          then (
+            charged := false;
+            Service_admission.dequeue ingress queued)
+        in
+        Exn.protect ~finally:dequeue ~f:(fun () ->
+          (* Capture the workspace generation in FIFO order across lifecycle
+             changes. A waiting search holds neither a revision nor a CPU slot. *)
+          let target =
+            if Int.equal !pending_scope_changes 0
+            then Json.decode (fun () -> search_inputs request)
+            else (
+              let p, u = Eio.Promise.create () in
+              Eio.Stream.add requests (Capture_search (queued, request, u));
+              charged := false;
+              Eio.Promise.await p)
+          in
+          Result.bind target ~f:(fun (indexer, through, params) ->
+            Result.bind (Planning_indexer.await indexer ~through) ~f:(fun () ->
+              Search_admission.with_slot search_slots ~workspace ~f:(fun () ->
+                dequeue ();
+                Json.decode (fun () ->
+                  let state = Planning_indexer.capture indexer ~through |> Disk.unwrap in
+                  let resources = State.search_resources state ~params |> Disk.unwrap in
+                  let resource_texts =
+                    match resources with
+                    | [] -> Search.Text.Capture.of_texts []
+                    | _ :: _ ->
+                      let p, u = Eio.Promise.create () in
+                      Eio.Stream.add
+                        requests
+                        (Capture_prefixes (workspace, indexer, resources, u));
+                      Eio.Promise.await p |> Disk.unwrap
+                  in
+                  Service_admission.with_dispatch ingress ~f:(fun () ->
+                    Eio.Executor_pool.submit_exn search_pool ~weight:1. (fun () ->
+                      State.query_with_text_capture
+                        state
+                        ~method_:"search.query"
+                        ~resource_texts
+                        ~params))
+                  |> Disk.unwrap)))))
+      in
+      let submit_history_search request params =
+        let preceding =
+          match
+            ( !history_publication
+            , Json.optional params "workspace_id"
+            , Json.optional params "freshness" )
+          with
+          | ( Some (workspace, generation, ready)
+            , Some (`String requested)
+            , Some (`String ("published" | "indexed")) )
+            when Int.equal !pending_scope_changes 0
+                 && String.equal workspace requested
+                 && Option.is_none (Json.optional params "head") ->
+            Option.bind (Eio.Promise.peek ready) ~f:(fun capture ->
+              Option.bind (Map.find !loaded workspace) ~f:(fun value ->
+                if generation = !(value.history_generation)
+                then Some (workspace, value, capture)
+                else None))
+          | _ -> None
+        in
+        match preceding with
+        | None -> submit request
+        | Some (workspace, value, current) ->
+          let promise, resolver = Eio.Promise.create () in
+          let queued =
+            Service_admission.with_dispatch ingress ~f:(fun () ->
+              Json.decode (fun () ->
+                let method_, params = validate_request request in
+                enqueue_history value ~workspace ~current ~method_ ~params resolver))
+          in
+          (match queued with
+           | Ok () -> Eio.Promise.await promise
+           | Error _ as error -> error)
       in
       let submit_ticket_read request =
         let promise, resolver = Eio.Promise.create () in
@@ -2535,8 +3685,18 @@ let serve_with
                          ignore (Eio.Flow.single_read flow (Cstruct.create 1) : int);
                          Error
                            (Problem.create Invalid_argument "one request per connection"))
+                  else if String.equal method_ "session.append"
+                  then (
+                    match history_durability, string_field "workspace_id" with
+                    | Buffered, Some workspace -> submit_buffered_append workspace request
+                    | Durable, _ | Buffered, None -> submit request)
                   else if String.equal method_ "search.query"
-                  then submit_search request
+                  then
+                    submit_search
+                      request
+                      (Option.value (string_field "workspace_id") ~default:"")
+                  else if String.equal method_ "history.search"
+                  then submit_history_search request params
                   else if String.equal method_ (Api_method.name Daemon_methods.load)
                   then
                     Json.decode (fun () ->
@@ -2619,20 +3779,14 @@ let serve_with
          poll ());
     (* Queue a barrier behind already admitted operations before closing files. *)
     let promise, resolver = Eio.Promise.create () in
-    Eio.Stream.add
-      requests
-      (Request
-         ( None
-         , Json.obj
-             [ "jsonrpc", Json.string "2.0"
-             ; "workgraph_api", Current_format.value Application_api
-             ; "id", Json.string "shutdown"
-             ; "method", Json.string "daemon.health"
-             ]
-         , resolver ));
-    ignore (Eio.Promise.await promise : (Jsonaf.t, Problem.t) Result.t);
+    Eio.Stream.add requests (Drain_buffered_history resolver);
+    Eio.Promise.await promise;
+    Atomic.set stop_history_catchups true;
     Map.iter !active_exports ~f:(fun control ->
       ignore (Export_run.Control.cancel control : bool));
+    while Option.is_some !active_archive do
+      Eio.Condition.await_no_mutex archive_changed
+    done;
     while not (Map.is_empty !active_exports) do
       Eio.Condition.await_no_mutex exports_changed
     done;
@@ -2642,6 +3796,7 @@ let serve_with
     done;
     Eio.Stream.add history_fast_jobs Stop_history;
     Eio.Stream.add history_slow_jobs Stop_history;
+    Map.iter !loaded ~f:(fun value -> Planning_indexer.close value.indexer);
     let stores = List.map (Map.data !loaded) ~f:(fun value -> value.store) in
     worker (fun () ->
       List.iter stores ~f:(fun store ->
@@ -2653,24 +3808,32 @@ let serve_with
     Eio.Stream.add jobs Stop)
 ;;
 
-let serve ~env ~registry ~listener =
+let serve_with_history_policy ~history_durability ~env ~registry ~listener =
   serve_with
+    ~history_durability
     ~env
     ~registry
     ~promote_waiting_reads:false
-    ~group_planning_writes:false
+    ~planning_group_limits:(Some Planning_group_limits.default)
+    ~search_workers:1
     ~handle_signals:false
     ~listen:(fun _ -> listener)
     ~on_ready:ignore
 ;;
 
-let run_with_scheduling
-      ~group_planning_writes
+let serve = serve_with_history_policy ~history_durability:Buffered
+
+let run_with_history_policy
+      ~history_durability
+      ~search_workers
+      ~planning_group_limits
       ~promote_waiting_reads
       ~env
       ~registry
       ~socket
   =
+  if search_workers < 1 || search_workers > 2
+  then Json.fail Invalid_argument "search workers must be 1 or 2";
   Platform.validate_socket_path socket |> Disk.unwrap;
   Disk.absolute registry;
   let diagnostic event =
@@ -2688,10 +3851,12 @@ let run_with_scheduling
           ~path:socket
       in
       serve_with
+        ~history_durability
         ~env
         ~registry
         ~promote_waiting_reads
-        ~group_planning_writes
+        ~planning_group_limits
+        ~search_workers
         ~handle_signals:true
         ~on_ready:(fun () -> diagnostic "ready")
         ~listen:(fun sw ->
@@ -2709,5 +3874,17 @@ let run_with_scheduling
     Stdlib.Printexc.raise_with_backtrace exn backtrace
 ;;
 
-let run_with_read_scheduling = run_with_scheduling ~group_planning_writes:false
+let run_with_search_workers = run_with_history_policy ~history_durability:Buffered
+let run_with_planning_groups = run_with_search_workers ~search_workers:1
+
+let run_with_scheduling ~group_planning_writes =
+  run_with_planning_groups
+    ~planning_group_limits:
+      (Option.some_if group_planning_writes Planning_group_limits.default)
+;;
+
+let run_with_read_scheduling =
+  run_with_planning_groups ~planning_group_limits:(Some Planning_group_limits.default)
+;;
+
 let run = run_with_read_scheduling ~promote_waiting_reads:false

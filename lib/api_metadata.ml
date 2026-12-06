@@ -237,7 +237,11 @@ module History_capture = struct
          (Fields.required "head" (nullable digest)))
       (Fields.both
          (Fields.required "sequence" Api_position.History_sequence.codec)
-         (Fields.optional "sessions" (list Session_bound.codec ~max_items:1_000_000)))
+         (Fields.optional
+            "sessions"
+            (list
+               Session_bound.codec
+               ~max_items:(Admission.Limit.ceiling History_commits))))
     |> Fields.map
          ~decode:(fun ((workspace, head), (sequence, sessions)) ->
            { workspace; head; sequence; sessions })

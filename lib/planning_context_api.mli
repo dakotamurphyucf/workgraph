@@ -26,6 +26,15 @@ module Query : sig
       | Fact
   end
 
+  module Search_freshness : sig
+    type t =
+      | Indexed
+      | Published
+    [@@deriving equal]
+
+    val codec : t Api_codec.t
+  end
+
   (** Ready/readiness run selectors are explicit, never context defaults. A
       selected registered run supplies its recorded actor and full claim plus
       new-attempt admission; unknown runs reject and terminal runs have no work.
@@ -44,6 +53,8 @@ module Query : sig
         ; project_id : Id.Project.t option
         ; target : Entity_ref.t option
         ; kinds : Search_kind.t list option
+        ; count_mode : Search.Count_mode.t
+        ; freshness : Search_freshness.t
         }
     | Workspace_overview of
         { actor_id : Id.Actor.t option
@@ -74,6 +85,7 @@ module Query : sig
   val at_revision : request -> int option
   val include_archived : request -> bool
   val max_bytes : request -> int
+  val search_count_mode : Search.Count_mode.t Api_codec.t
   val decode : method_:string -> params:Jsonaf.t -> (request, Problem.t) Result.t
 end
 

@@ -106,6 +106,16 @@ describe("native History/usage codecs", () => {
     expect(page.omitted_for_budget).toBe("1");
     expect(page.next).not.toBeNull();
   });
+  it("retains omitted cold coverage when the selected index is complete", () => {
+    const empty = native("search-empty").response.data;
+    const coverage = { included: false, omitted_sessions: "1", omitted_events: "42" };
+    const decoded = decode(searchPage, { ...empty, cold_coverage: coverage });
+    expect(decoded.index_complete).toBe(true);
+    expect(decoded.cold_coverage).toEqual(coverage);
+    expect(
+      searchPage.decode(json({ ...empty, cold_coverage: { ...coverage, included: true } })).ok,
+    ).toBe(false);
+  });
   it("rejects catalog capture substitution and nonadvancing offsets", () => {
     const x = native("usage-list"),
       request = recordsInvocation(scope, dec("2"), dec("999"));

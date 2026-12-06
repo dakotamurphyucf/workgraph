@@ -1,6 +1,11 @@
 # Sustained local request rates
 
+These measurements used the earlier file-per-transaction planning store. For the
+current one-sync format and its measurements, see the [planning journal qualification](planning-journal.md).
+
 We measured the rate a populated Workgraph daemon could complete when clients offered requests at evenly spaced times. The producer scheduled arrivals independently of previous replies. This captures backlog growth that a client waiting for each reply would hide.
+
+For the format-7 candidate, including measured sync counts and three-minute tests with 500 active transcript sessions, see [integrated segment journal and planning writes](buffered-transcripts.md#integrated-segment-journal-and-planning-sync-counts).
 
 ## Workload and interpretation
 
@@ -117,3 +122,39 @@ python3 bench/steady_rate.py /absolute/path/to/workgraph 80-10-10 500 180
 python3 bench/steady_rate.py /absolute/path/to/workgraph 80-20-history 550 180
 python3 bench/steady_rate.py /absolute/path/to/workgraph planning-plus-history 550 60
 ```
+
+## Where workspace searches spent their time
+
+One instrumented repeat per build used the same three-minute, 500 RPC/s
+80-10-10 fixture above (100 workspace searches and 50 history appends/s).
+The candidate ran first. Both builds completed all 90,000 arrivals and recovered
+9,000 transcript payloads after restart. Client search p95 was 3.65 ms for the
+control and 3.55 ms for the candidate. The repeat did not reproduce the earlier
+two-second p95. Use these measurements to identify a queueing mechanism. More
+paired runs would be needed to attribute the earlier regression.
+
+| Mean elapsed time per workspace search | Control | Candidate |
+| --- | ---: | ---: |
+| Waiting before acquiring the search slot | 351 µs | 1,031 µs |
+| Holding the slot, including capture and worker time | 1,033 µs | 1,096 µs |
+| Waiting for the dispatcher to begin capture | 92 µs | 120 µs |
+| Of that dispatcher wait, time overlapping history publication | 38 µs | 84 µs |
+| Building candidate documents on the worker | 574 µs | 610 µs |
+| Matching, counting and producing matched snippets on the worker | 231 µs | 234 µs |
+| Entire worker query, including the preceding two stages | 850 µs | 889 µs |
+
+Monotonic timestamps covered all 18,000 searches in each process. Hold time
+extends from acquisition to immediately before the buffered trace record and
+release. Worker timings include scheduling pauses. History overlap measures
+the dispatcher waiting for the history command on the storage worker, including
+its durable publication. It does not isolate individual filesystem syncs.
+The worker searched planning data; this workload did not call history.search.
+
+Mean slot utilization was 10.3% on the control and 11.0% on the candidate.
+The longest candidate hold was 219.8 ms, including 219.0 ms waiting to begin
+capture during history publication and 0.67 ms on the search worker. The next
+search waited 210.6 ms just to acquire the slot. In the slowest 5% by measured
+server search time, queueing before acquisition accounted for 68% of elapsed
+time on the control and 84% on the candidate. The measured rate establishes
+operation at 100 searches/s for these runs; extrapolating peak throughput from
+mean hold time would miss changes in contention and corpus size.

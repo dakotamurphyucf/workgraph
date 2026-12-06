@@ -222,24 +222,6 @@ type t =
   ; storage_admission : Admission.t list
   }
 
-let all_limits =
-  [ Admission.Limit.Planning_commits
-  ; Planning_transaction_bytes
-  ; Planning_payload_bytes
-  ; History_commits
-  ; History_batch_bytes
-  ; Tickets
-  ; Projects
-  ; Milestones
-  ; Resources
-  ; Referenced_resource_bytes
-  ; Fact_keys
-  ; Fact_version_bytes
-  ; Active_uploads
-  ; Reserved_upload_bytes
-  ]
-;;
-
 let validate t =
   let p = t.planning in
   require
@@ -277,6 +259,7 @@ let validate t =
     | Planning_transaction_bytes
     | History_commits
     | History_batch_bytes
+    | Session_sequence
     | Active_uploads
     | Reserved_upload_bytes -> false
   in
@@ -286,9 +269,9 @@ let validate t =
        not (planning_limit (Admission.limit meter))))
     "Admission meter has the wrong capture owner";
   require
-    (List.length all = List.length all_limits)
+    (List.length all = List.length Admission.Limit.all)
     "Metrics require all admission meters";
-  List.iter all_limits ~f:(fun limit ->
+  List.iter Admission.Limit.all ~f:(fun limit ->
     require
       (List.count all ~f:(fun meter ->
          Admission.Limit.equal limit (Admission.limit meter))
@@ -299,7 +282,9 @@ let validate t =
       (List.find_exn all ~f:(fun m -> Admission.Limit.equal (Admission.limit m) limit))
   in
   require
-    (used Planning_commits = p.revision && used History_commits = t.history_commits)
+    (used Planning_commits = p.revision
+     && used History_commits <= t.history_commits
+     && t.history_commits <= Admission.Limit.ceiling History_commits)
     "Commit counters disagree with admission capture";
   require
     (Bool.equal (t.history_commits = 0) (Option.is_none t.history_head))
@@ -319,12 +304,14 @@ let validate t =
        = 1)
       "Duplicate status observation");
   List.iter p.statuses ~f:(fun row ->
-    require (row.Status.tickets <= used Tickets) "Status count exceeds ticket count");
+    require
+      (row.Status.tickets <= Admission.Limit.ceiling Planning_transaction_bytes)
+      "Status count exceeds the storage safety ceiling");
   let tickets = List.sum (module Int) p.statuses ~f:(fun s -> s.Status.tickets) in
   let done_ =
     List.find_exn p.statuses ~f:(fun s -> Workflow.Category.equal s.Status.status Done)
   in
-  require (tickets = used Tickets) "Status counts disagree with ticket admission";
+  require (tickets >= used Tickets) "Status counts exclude admitted tickets";
   require
     (p.completed_tickets_with_evidence <= done_.tickets
      && p.tickets_with_recorded_manifest <= tickets
@@ -332,17 +319,9 @@ let validate t =
     "Evidence coverage exceeds relevant tickets"
 ;;
 
-let create planning ~observed_unix_ms ~history_head ~storage_admission =
+let create planning ~observed_unix_ms ~history_head ~history_commits ~storage_admission =
   Json.decode (fun () ->
     require Int64.(observed_unix_ms >= 0L) "Observation time must be nonnegative";
-    let history_commits =
-      match
-        List.find storage_admission ~f:(fun m ->
-          Admission.Limit.equal (Admission.limit m) History_commits)
-      with
-      | Some meter -> Admission.used meter
-      | None -> Json.fail Invalid_argument "History admission capture missing"
-    in
     let t =
       { planning; observed_unix_ms; history_head; history_commits; storage_admission }
     in
@@ -366,7 +345,7 @@ let codec =
         ++ F.required "stored_accepted_submissions" count
         ++ F.required "reported_usage" Usage.codec
         ++ F.required "planning_admission" (Api_codec.list Admission.codec ~max_items:8)
-        ++ F.required "storage_admission" (Api_codec.list Admission.codec ~max_items:6))
+        ++ F.required "storage_admission" (Api_codec.list Admission.codec ~max_items:7))
        ~decode:
          (fun
            ( ( ( ( ( ( ( ( ( ( ( ((revision, history_commits), history_head)

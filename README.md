@@ -45,13 +45,11 @@ context management, and code execution. Workgraph provides the durable records
 and coordination rules those workflows use. It is built with OCaml/Core/Eio and
 is [MIT licensed](LICENSE).
 
-**Version 0.9.0 preview** uses application API **0.7**, workspace/export format
-**6**, history batch format **2** and saved upload plan **2**. Registry and planning
-transaction/event format **5** remain independent. Existing 0.7 and 0.8 workspaces open directly. Back up before upgrading. Older binaries can reject data that exceeds their limits. Upgrade supported 0.6.2-format
-workspaces with the offline [migration helper](docs/migration.md): it writes a new
-root and preserves the source. Resolve uncertain old writes with the old executable
-first, then use a fresh registry, socket, contexts and request journals. See the
-[release notes](docs/releases/v0.9.0.md) for changes and exact qualification limits.
+Workgraph 0.9.0 uses API **0.7**, workspace/export format **8** and history batch
+format **2**. The daemon upgrades format-6 workspaces on first open and preserves
+their committed planning and history pins. Back up the stopped registry and all
+registered workspace roots before starting the new daemon. The released 0.6.2
+workspace format uses a separate offline converter. [Upgrade procedure](docs/migration.md)
 
 Start with [installation](#install-and-set-up), then the [eight workflows](#eight-workflows).
 Install the self-contained [Workgraph skill](skills/workgraph/SKILL.md), then give
@@ -168,6 +166,14 @@ See the [history guide](skills/workgraph/references/history.md),
 [metrics guide](skills/workgraph/references/metrics.md) for runnable contracts.
 The [history reliability design](docs/history-reliability.md) explains capture,
 scheduling, parser ownership and integrity limits.
+
+For live transcript collection, `session.append` defaults to buffered acceptance
+with `meta.durable: false` and a session ID. Readers see the published events.
+A crash can lose an accepted event before publication. Harnesses that need the
+committed event references or ingest watermark must retain the original request
+until an exact retry returns `meta.durable: true`. Start the daemon with
+`--history-durability durable` to require durable append acknowledgements for all
+its workspaces and clients. [Transcript integration](docs/history-integration.md)
 
 ## Concepts and choosing a record
 
@@ -337,24 +343,19 @@ unrelated opam switches or global defaults. See [engineering standards](engineer
 
 Keep the matching old executable and archives before replacing the command on PATH
 or upgrading an RPM. Use that executable to resolve uncertain writes with their exact
-saved requests, stop launchers and shut down gracefully. Preserve stopped registry
-and workspace roots, contexts, request journals and exports separately.
+saved requests, stop launchers and shut down gracefully. Back up the stopped
+registry and every registered workspace root, including closed workspaces. Keep
+contexts, request journals, exports and any external archive alongside the backup.
 
-The offline converter accepts the released **0.6.2 workspace representation** and
-writes a fresh 0.7 root. It preserves planning identities and payload bytes, records
-unknown historical times as null, and reports changed history-head mappings:
+For an existing format-6 installation, start 0.9.0 with the existing registry and
+socket. A workspace upgrades when first opened. Check the daemon's health and each
+workspace before resuming writers. Keep the old executable and pre-upgrade backup
+for rollback. Install the matching skill and optional companion if used.
 
-```sh
-workgraph migrate --from 0.6.2 \
-  --source /absolute/old-workspace --destination /absolute/new-workspace
-```
-
-Follow the complete [migration and verification procedure](docs/migration.md), then
-register the destination in a fresh registry and create new contexts and request
-journals. The old source remains intact. Old API 0.6 saved requests cannot be replayed
-unchanged against API 0.7. Ordinary startup and restore accept current formats only;
-earlier preview representations are outside this converter's scope. Do not edit
-format markers or copy old registry files into the new installation.
+Use `workgraph migrate --from 0.6.2` for the released 0.6.2 format. Use
+`workgraph migrate --from workspace-6` when you want a separate upgraded copy of
+a format-6 workspace. Follow the full procedure for multi-workspace rehearsal,
+exports, offline conversion and rollback. [Upgrade and migration](docs/migration.md)
 
 ### Bootstrap a private workspace
 
@@ -1289,24 +1290,31 @@ rollover, not silent pruning or an automatic migration.
 
 ## Limits and operational care
 
-For deployments where many agents claim or update tickets together, start the
-daemon with `workgraph serve "$REGISTRY" "$SOCKET" --group-planning-writes`.
-It shares disk publication across waiting writes while preserving each writer's
-durable acknowledgement. Ordinary local use can keep the default.
+A workspace has configurable quotas for tickets and history. To keep working in
+the same workspace as it grows, preview which closed sessions and completed
+tickets qualify for archiving, then enable an archive policy. You can pin records
+to keep them in active storage. Archived history retains its original IDs and
+receipts. [Capacity and retention](docs/operator-guide.md#archive-eligible-workspace-data)
+
+Start the daemon with `workgraph serve "$REGISTRY" "$SOCKET"`. Queued planning
+writes share a journal sync by default. Add `--individual-planning-writes` to
+sync each request separately.
+A ticket edit, comment, fact or inline text resource normally takes one journal
+sync. Writers already waiting on the same workspace can
+share that sync. Each receives its own revision and durable receipt. An idle
+workspace processes a single write immediately.
 See [high-concurrency operation and Mac connection backlogs](skills/workgraph/references/administration.md#group-queued-planning-writes).
 
 - The daemon is local and cooperative. Actor identity, capability declarations,
   reservations and reported run state do not authenticate users or prove liveness.
-- Current daemon reads support current schemas only. Use the explicit supported
-  [migration](docs/migration.md) for 0.6.2-format workspace copies; preserve other
-  old data with its matching executable. New registries, contexts and journals are separate.
-- Planning and history have separate lifetime admission limits and named meters;
-  inspect `workspace.metrics`. Current named maxima include 100000 planning commits,
-  512MiB planning transaction bytes, 256MiB planning payload bytes, 1000000 history
-  commits and 256MiB history batch bytes. The original guide's roughly 40000 writes
-  and 50000 events were average-size estimates against byte budgets, not count
-  limits. Other resource/fact/upload meters apply independently; no retained data
-  is silently deleted.
+- Format-6 workspace roots upgrade on first open. Use the [offline converter](docs/migration.md#convert-offline-to-a-separate-root)
+  for the released 0.6.2 format or to create a separate upgraded copy. Preserve
+  other preview data with its matching executable.
+- Planning and history have separate capacity meters in `workspace.metrics`.
+  Defaults include 100,000 planning commits, 512 MiB planning transaction bytes,
+  256 MiB planning payload bytes, one million hot history commits and 256 MiB of
+  hot history batch bytes. Resource, fact and upload quotas apply independently.
+  [Capacity profiles and retention](docs/operator-guide.md#set-workspace-capacity)
 - Ready/waiting are derived. Explicit holds, policy/gates, capabilities, pools,
   paths, dependencies and cancellations matter. A partial dashboard is not proof.
 - Timed expiry does not remove a holder. Recovery needs exact guards and an
@@ -1982,7 +1990,7 @@ cmd_output() (
 cmd_storage() {
   local value; value=$(wg workspace.metrics) || return 1
   render '(.data.planning_admission + .data.storage_admission)[] | meter, ("    remaining=\(.remaining // "unknown") lifetime=\(.lifetime)")' <<<"$value" || return 1
-  echo 'Advisory: at 80% of a cumulative meter, plan a successor workspace; retained data is not silently freed. See skills/workgraph/references/capacity-rollover.md.'
+  echo 'Advisory: check approaching capacity limits with workspace.metrics. Preview eligible archives with workspace.retention_preview, adjust quotas, or plan a successor workspace. See skills/workgraph/references/capacity-rollover.md.'
 }
 cmd_contention() {
   local target value page cursor='' next items='[]' count=0 bytes=0 size

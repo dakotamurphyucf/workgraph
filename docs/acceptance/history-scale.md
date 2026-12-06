@@ -163,3 +163,42 @@ python3 bench/history_scale.py /absolute/baseline/workgraph /absolute/candidate/
 ```
 
 For planning search, see the [retained-workspace comparisons](search-scale.md).
+
+## Real-time transcript capture and search
+
+On local build `c8838bb`, an open-loop Unix-socket client and daemon shared a Linux ARM64 VM with a three-CPU quota, 4 GiB limit and local overlay storage. Each request used a fresh connection without retries. The client scheduled arrivals independently, with at most 128 outstanding requests. Every event had a unique 2 KiB body, also supplied as its searchable text. After each trial the client restarted the daemon and checked the sequence and original bytes of every acknowledged event, including those used to seed the workspace.
+
+### Append-only traffic
+
+Each trial used a fresh workspace, 64 sessions, 1,000 tickets and 2,000 comments. The four-event batch contained four distinct messages from one session. RPC latency includes scheduling and waiting for the durable reply; a harness that buffers events before submitting a batch adds its own delay.
+
+| Offered append RPC/s | Events per RPC | Duration (s) | Completed events/s | Append p95 | Scheduled RPCs skipped by client |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 | 1 | 30 | 199.6 | 342.6 ms | 0 |
+| 400 | 1 | 30 | 216.4 | 656.2 ms | 5,388 |
+| 600 | 1 | 30 | 228.2 | 592.8 ms | 11,026 |
+| 100 | 4 | 30 | 400.0 | 11.6 ms | 0 |
+| 100 | 1 | 60 | 100.0 | 9.3 ms | 0 |
+| 200 | 1 | 60 | 200.0 | 273.1 ms | 0 |
+
+### Planning traffic and transcript searches
+
+Each row started with a freshly created workspace containing 16,384 searchable events totaling 32 MiB. One session contained 8,192 events. The other 64 sessions shared the rest. Each fixture ran a first global search to build the index and then five warm searches of each scope. All transcript queries looked for an absent literal, which forces an exhaustive search. The per-workspace text cache is 16 MiB. The OS page cache was available.
+
+The first row offered 400 planning reads/s for 30 seconds: 200 ticket-context reads, 100 ticket lists and 100 workspace text searches per second. The other rows added 100 single-event append RPC/s to those same reads. The last three also scheduled one transcript search/s. New events were distributed across 64 sessions, except in the final row where all new events went to the session being searched. All offered calls completed. Elapsed includes draining outstanding requests after 30 seconds of arrivals.
+
+| Traffic | Ticket context p95 | Planning search p95 | Append p95 | Transcript search p95 | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Planning reads alone | 3.90 ms | 3.69 ms | — | — | 30.00 s |
+| Add 100 appends/s | 3.82 ms | 4.49 ms | 8.32 ms | — | 30.00 s |
+| Also search one large session once/s | 3.53 ms | 4.30 ms | 9.47 ms | 958.93 ms | 31.15 s |
+| Also search workspace history once/s | 3.48 ms | 4.13 ms | 9.24 ms | 5801.02 ms | 36.46 s |
+| Search and append to the same large session | 3.49 ms | 4.24 ms | 9.28 ms | 2525.57 ms | 33.07 s |
+
+The reader and writer contend for host resources but execute different work. A new event with a distinct body needs a durable blob; each append publishes a history batch and replaces the durable history head. Batching amortizes publication across same-session events. A search at a changed head visits the workspace event list, prepares newly seen text, and then scans the selected scope. Searching outside the verified text cache can open and stream many per-event files. These trials characterize one machine, page-cache state, payload shape and query selectivity. They do not establish a production ceiling or multi-week retention capacity.
+
+Long-lived workloads also need a retention budget. Current per-workspace admission limits are 1,000,000 history commits and 256 MiB of retained history batch JSON, separate from payload blob bytes. At 100 single-event appends/s, the commit-count limit alone represents at most 2.8 hours from empty. The metadata byte limit can bind earlier. The short ingest trials did not exercise either limit.
+
+The [buffered transcript qualification](buffered-transcripts.md) measures
+the subsequent implementation, including acceptance, visibility, restart
+verification, and searches at a stable head with different query shapes.

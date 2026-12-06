@@ -93,7 +93,7 @@ let%expect_test
     {|
     critical
     1
-    11
+    12
     3
     false
     false

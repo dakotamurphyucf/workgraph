@@ -215,6 +215,7 @@ async def trial(args):
                     workspace,
                     [scale.seed_ticket(i) for i in range(count)]
                     + list(scale.seed_comments(count, 2)),
+                    search=args.search and workspace == "other",
                 )
             head = int(
                 (await rpc.call("workspace.get", dict(workspace_id="work")))["meta"][

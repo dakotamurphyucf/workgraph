@@ -1,16 +1,16 @@
 # Match binaries, APIs and stored formats
 
-Workgraph supports one current schema per representation. The 0.9.0 release retains the representations introduced in package 0.7.0:
-application API 0.7, workspace/export format 6, history batch format 2 and saved
-upload plan 2. Registry and planning transaction/event formats remain 5; planning
-and history heads remain 1. Independent identifiers do not need to match.
+Workgraph 0.9.0 uses
+application API 0.7, workspace/export format 8, history batch format 2 and saved
+upload plan 2. Registry and planning transaction/event formats are 5. Planning
+and history heads are 1. Each representation has its own identifier.
 
-The 0.7.0 release changed stored history metadata and public read views. Normal daemon
-startup, registration and restore do not convert older formats. The explicit
-[offline migration helper](migration.md) accepts only the released 0.6.2 workspace
-representation and writes a new root while preserving its source. Resolve uncertain
-old requests with their old executable first, then use a fresh registry, socket,
-contexts and request journals. Older preview formats are outside its scope.
+The first successful open of a released format-6 root upgrades its descriptor.
+The existing registry continues to track that workspace with the same ID and
+path. The offline helper accepts format 6 and the released 0.6.2 workspace
+representation and writes a separate root. Resolve uncertain old requests with
+their old executable and back up stopped roots before either path. Format 7 was
+an internal history-only candidate with its own binary. [Upgrade and migration](migration.md)
 
 ## Identify the representation before reading it
 
@@ -24,8 +24,8 @@ version markers, counters and heads.
 Readers inspect a root's format marker before decoding its version-dependent
 fields. A missing or unsupported string marker reports `Unsupported_version` with
 `representation`, `observed` and `supported` details. A malformed marker type or
-duplicate field remains `Invalid_argument`. Unknown or missing fields within the
-current format also fail validation. Only the current complete shape is accepted.
+duplicate field remains `Invalid_argument`. Each accepted format validates its
+complete documented shape.
 
 Portable workspace storage separates stored event definitions from evolving
 in-memory records. A validated conversion connects current domain events with
@@ -42,11 +42,11 @@ head.
 | --- | --- | --- |
 | Application request and saved retry envelope | `workgraph_api:"0.7"` | JSON-RPC 2.0 envelope and current method parameters |
 | `initialize` result | `workgraph_api:"0.7"` | Current capabilities; `registry_format_version:"5"` |
-| Workspace descriptor | `version:"6"` | Workspace identity and complete current fields |
+| Workspace descriptor | `version:"8"` | Workspace identity and complete current fields |
 | Planning transaction and planning event envelope | `version:"5"` | Complete current transaction/events and durable receipt |
 | Local registry | `version:"5"` | Workspaces, receipts, creates, exports, and restores maps |
-| Workspace export manifest | `version:"6"` | Full state, head, history head, options, and files |
-| Workspace-set export manifest | `version:"6"` | Exact workspace vector, omissions, and member manifest hashes |
+| Workspace export manifest | `version:"8"` | Full state, head, history head, options, and files |
+| Workspace-set export manifest | `version:"8"` | Exact workspace vector, omissions, and member manifest hashes |
 | Planning HEAD and history HEAD | `version:"1"` | Their unchanged independent representations |
 | History batch | `version:"2"` | Session creation/last-event times and append commit time are required nullable epoch-ms fields |
 | Advisory heartbeat cache | `version:"1"` | Its unchanged independent representation |
@@ -55,22 +55,22 @@ head.
 Unchanged nested event representations retain their own identifiers. A new workspace
 or export marker does not renumber planning transactions, events or heads.
 
-## Convert supported old workspaces explicitly
+## Upgrade and convert supported older workspaces
 
 Keep the matching old binary, stopped roots, exports and exact saved requests.
-Use [migration](migration.md) to validate and translate the supported 0.6.2-format
-workspace into a fresh root. The converter verifies source chains and blobs, replays
-the translated result with current readers and publishes without replacing a target.
-Planning bytes, IDs, revisions and heads remain unchanged. History batches acquire
-nullable server timestamps, so history digests change; the report maps old batch
-heads to new ones. Unknown old times stay null. The daemon does not alias old pins.
+On format-6 first open, the daemon verifies identity, the loose planning and
+history prefixes, referenced bytes, and applicable registry pins before it
+publishes the format-8 descriptor. Planning bytes, IDs, revisions, heads and
+receipts survive. Format-6 history bytes and pins survive too. The old binary
+requires the pre-upgrade backup to reopen the original representation.
 
-Create a fresh registry and contexts pointing at the new socket. Preserve old
-journals intact: API 0.6 saved requests cannot be retried unchanged against API 0.7,
-even where internal receipt identity survives. Old registry jobs, unfinished uploads,
-exports and request directories are not converter inputs. Generate new exports
-from the migrated workspace. Earlier preview formats need their matching binary;
-never edit format markers or copy old registry files to bypass these checks.
+For the offline paths, the converter verifies source chains and blobs, replays
+the result with current readers and publishes a fresh root. Register the copy in
+a fresh registry and point new contexts at its socket. In 0.6.2 conversion,
+history batches acquire nullable server timestamps, so history digests change.
+Use the report to map old batch heads to new ones. Unknown old times stay null.
+Resolve saved API 0.6 operations with their matching old executable. Generate new
+exports from the converted root. [Procedure and export handling](migration.md)
 
 Unsupported registry startup rejects before creating its daemon lock; unsupported
 workspace descriptors reject before creating workspace lock/repair directories.
@@ -80,16 +80,16 @@ corruption in a supported format never invokes ordinary recovery.
 
 The registry stores machine-local paths, receipts, jobs, and intents; it is not
 portable workspace data. Snapshot manifests cover the full state and file
-inventory. Restore verifies manifest hashes, replays canonical history, and
-checks blobs before registering roots closed. Export verification checks the
-inventory and hashes; it does not claim canonical replay validation.
+inventory. Restore accepts complete format-8 and released format-6 exports.
+It verifies manifest hashes, replays canonical history, and checks blobs before
+registering roots closed. Export verification checks the inventory and hashes.
+Use restore to validate canonical replay. [Older exports and jobs](migration.md#old-exports-and-jobs)
 
-No automatic history rewrite, checkpoint, compaction, or garbage collection
-runs. Orphan transaction/blob and abandoned export/restore stages are retained.
-Back up closed workspaces and the registry when preserving local job and
-administrative history. Unsupported or corrupt data is rejected for operator
-recovery; do not edit HEAD or registry JSON to force it to load. Downgrades and
-conversion from representations outside the explicit migration contract are unsupported.
+Retention starts disabled. When configured, archival preserves committed events,
+exact receipts and archive references. Orphan transactions and blobs and abandoned
+export or restore stages are retained. Back up stopped workspaces and the registry
+to preserve their local job and administrative history. Preserve an unsupported or
+corrupt root for operator recovery. Restore the pre-upgrade backup for rollback.
 
 ## Bytes and numbers
 
@@ -107,8 +107,8 @@ decimal strings: no sign, leading zeros, separators, fractions, or exponent synt
 The wire decimal parser accepts the nonnegative signed 64-bit range, 0 through
 9223372036854775807. Native-domain conversion is checked separately. Supported
 runtime builds are 64-bit; native counters cannot exceed 4611686018427387903.
-Operational bounds are smaller: 100000 workspace transactions, 128 commands per
-transaction, 512MiB resource files, 64MiB history blobs, and the documented
+Operational defaults and limits include a 100,000-transaction workspace quota,
+128 commands per transaction, 512 MiB resource files, 64 MiB history blobs and the documented
 per-field/query limits. Values outside a field's supported range are rejected;
 arithmetic never relies on accepting the
 full int64 range for a sequence or allocation. JSON-RPC error codes and numeric

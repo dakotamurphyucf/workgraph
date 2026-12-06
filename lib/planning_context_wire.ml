@@ -743,7 +743,9 @@ module Search = struct
              | _ -> false)
             &&
             match t.reason with
-            | Prefix_only -> t.indexed_bytes > 0 && t.omitted_bytes > 0
+            | Prefix_only ->
+              (* A byte budget may end inside the first UTF-8 code point. *)
+              t.omitted_bytes > 0
             | Invalid_utf8 | Not_requested | Query_text_budget | Unsupported_mime ->
               t.indexed_bytes = 0
           then Ok t
@@ -826,12 +828,99 @@ module Search = struct
           then Ok t
           else Error (Problem.create Invalid_argument "inconsistent Coverage record"))
         ~encode:Fn.id
-        ~description:"Validated Coverage metadata."
+        ~description:
+          "Resource coverage at index_revision. current_revisions_only means each source \
+           contributes its revision in that searched snapshot."
+    ;;
+  end
+
+  module Page = struct
+    type remaining = Search.Page.remaining =
+      | Exact of int
+      | Bounded of int option
+
+    type t =
+      { items : Item.t list
+      ; offset : int
+      ; remaining : remaining
+      ; next_offset : int option
+      }
+
+    let remaining_count = function
+      | Exact count -> Some count
+      | Bounded count -> count
+    ;;
+
+    let has_more remaining =
+      Option.value_map (remaining_count remaining) ~default:true ~f:(fun count ->
+        count > 0)
+    ;;
+
+    let next_offset ~offset ~count ~remaining =
+      if has_more remaining then Some (offset + count) else None
+    ;;
+
+    let create ~items ~offset ~remaining =
+      { items
+      ; offset
+      ; remaining
+      ; next_offset = next_offset ~offset ~count:(List.length items) ~remaining
+      }
+    ;;
+
+    let remove_items t ~items ~removed =
+      let remaining =
+        match t.remaining with
+        | Exact count -> Exact (count + removed)
+        | Bounded count -> Bounded (Option.map count ~f:(fun count -> count + removed))
+      in
+      create ~items ~offset:t.offset ~remaining
+    ;;
+
+    let codec =
+      Api_codec.object_
+        (Fields.required "items" (Api_codec.list Item.codec ~max_items:100)
+         ++ Fields.required "offset" counter
+         ++ Fields.required "remaining" (Api_codec.nullable counter)
+         ++ Fields.required "next_offset" (Api_codec.nullable counter)
+         ++ Fields.optional "has_more" Api_codec.boolean)
+      |> Api_codec.map
+           ~decode:(fun ((((items, offset), count_remaining), cursor), more) ->
+             let remaining =
+               match more, count_remaining with
+               | Some _, count -> Bounded count
+               | None, Some count -> Exact count
+               | None, None ->
+                 Json.fail Invalid_argument "unknown search count requires has_more"
+             in
+             let count = List.length items in
+             let more_expected = has_more remaining in
+             if
+               offset <= Int.max_value - count
+               && Option.for_all count_remaining ~f:(fun remaining ->
+                 remaining <= Int.max_value - count)
+               && Option.for_all more ~f:(Bool.equal more_expected)
+               && (count > 0 || not more_expected)
+               && Option.equal Int.equal cursor (next_offset ~offset ~count ~remaining)
+             then Ok { items; offset; remaining; next_offset = cursor }
+             else
+               Error (Problem.create Invalid_argument "inconsistent search page cursor"))
+           ~encode:(fun { items; offset; remaining; next_offset } ->
+             let more =
+               match remaining with
+               | Exact _ -> None
+               | Bounded _ -> Some (has_more remaining)
+             in
+             (((items, offset), remaining_count remaining), next_offset), more)
+           ~description:
+             "Next offsets advance by the returned item count. Bounded pages include \
+              has_more. Their remaining count is null if a verified lookahead stopped \
+              the search early. When the search is exhausted, remaining is exact."
     ;;
   end
 
   type t =
-    { results : Item.t Planning_wire.Page.t
+    { results : Page.t
     ; unindexed_resources : Unindexed_resource.t Planning_wire.Page.t
     ; index_revision : int
     ; sources_scanned : int
@@ -841,7 +930,7 @@ module Search = struct
   let codec =
     Api_codec.map
       (Api_codec.merge_objects
-         (Planning_wire.Page.codec Item.codec)
+         Page.codec
          (Api_codec.object_
             (Fields.required
                "unindexed_resources"
@@ -858,7 +947,8 @@ module Search = struct
           { results; unindexed_resources; index_revision; sources_scanned; coverage } ->
         results, (((unindexed_resources, index_revision), sources_scanned), coverage))
       ~description:
-        "Whole current search hits, exact byte offsets, and complete coverage counts."
+        "Whole search hits and exact byte offsets at index_revision, which equals \
+         meta.workspace_revision. Coverage counts describe that same snapshot."
   ;;
 end
 
@@ -965,6 +1055,15 @@ module Response = struct
               text (path ^ "/acceptance_criteria") value.acceptance_criteria
           }
         in
+        let select_items ~path items =
+          let selected = List.take items item_cap in
+          let removed = List.length items - List.length selected in
+          if removed > 0
+          then (
+            omitted_items := !omitted_items + removed;
+            note (path ^ "/items") "items" removed);
+          selected, removed
+        in
         let page
           :  'a.
              path:string
@@ -973,12 +1072,7 @@ module Response = struct
           -> 'a Planning_wire.Page.t
           =
           fun ~path map value ->
-          let selected = List.take value.items item_cap in
-          let removed = List.length value.items - List.length selected in
-          if removed > 0
-          then (
-            omitted_items := !omitted_items + removed;
-            note (path ^ "/items") "items" removed);
+          let selected, removed = select_items ~path value.items in
           let items =
             List.mapi selected ~f:(fun index value ->
               map (path ^ "/items/" ^ Int.to_string index) value)
@@ -1019,9 +1113,10 @@ module Response = struct
           match t with
           | Activity value -> Activity (page ~path:"/data" exact value)
           | Search value ->
+            let items, removed = select_items ~path:"/data" value.results.items in
             Search
               { value with
-                results = page ~path:"/data" exact value.results
+                results = Search.Page.remove_items value.results ~items ~removed
               ; unindexed_resources =
                   page ~path:"/data/unindexed_resources" exact value.unindexed_resources
               }

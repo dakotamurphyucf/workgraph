@@ -41,6 +41,7 @@ type t =
   ; receipts : Receipt.t String.Map.t
   ; creates : Create_intent.t String.Map.t
   ; exports : Export_job.t String.Map.t
+  ; retention : Retention_control.t String.Map.t
   ; restores : Restore_plan.t String.Map.t
   }
 

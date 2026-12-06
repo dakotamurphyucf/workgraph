@@ -271,7 +271,18 @@ class Journals(unittest.TestCase):
         history = self.request('session.create', session_id='chat', title='Chat')
         saved = self.directory / 'history.json'
         self.cli('call', self.address, history['method'], json.dumps(history['params']), '--save-request', saved)
-        batches = list((self.root / 'workspace' / 'history' / 'batches').glob('*.json'))
+        export = self.root / 'snapshot'
+        job = call('workspace.export', workspace_id='demo', actor_id='worker',
+                   mutation_id='snapshot', destination=str(export))['data']
+        deadline = time.monotonic() + 10
+        while True:
+            status = call('export.get', job_id=job['job_id'])['data']['status']
+            if status == 'completed':
+                break
+            self.assertNotIn(status, ('failed', 'canceled'))
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        batches = list((export / 'portable' / 'history' / 'batches').glob('*.json'))
         self.assertEqual(len(batches), 1)
         self.assertEqual(json.loads(batches[0].read_text())['request_hash'], self.inspect(saved)['mutation']['request_hash'])
         empty = self.request('ticket.claim_next', target_run_id='run', run_id='run', attempt_id='empty')

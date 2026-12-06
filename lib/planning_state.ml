@@ -244,6 +244,7 @@ module Event = struct
     | Project_put of Project.t
     | Milestone_put of Milestone.t
     | Ticket_put of Ticket.t
+    | Ticket_cold of Ticket_retention.Entry.t
     | Ticket_recovered of Ticket_recovery.t
     | Signal_receipt of External_condition.Repeat.t
     | Comment_changed of Discussion.Change.t
@@ -252,15 +253,97 @@ module Event = struct
   [@@deriving sexp, jsonaf]
 end
 
+module Search_document = struct
+  let create source target revision fields =
+    { Search.Document.source; target; revision; fields }
+  ;;
+
+  let workspace ~workspace ~name (settings : Workspace_settings.t) =
+    create
+      (Workspace workspace)
+      Workspace
+      settings.revision
+      [ "name", Option.value settings.name ~default:name
+      ; "description", settings.description
+      ; "instructions", settings.instructions
+      ; "summary", settings.summary
+      ]
+  ;;
+
+  let project (project : Project.t) =
+    create
+      (Project project.id)
+      (Project project.id)
+      project.revision
+      [ "title", project.title
+      ; "description", project.description
+      ; "summary", project.summary
+      ; "acceptance_criteria", project.acceptance_criteria
+      ]
+  ;;
+
+  let milestone (milestone : Milestone.t) =
+    create
+      (Milestone milestone.id)
+      (Milestone milestone.id)
+      milestone.revision
+      [ "title", milestone.title; "description", milestone.description ]
+  ;;
+
+  let ticket (ticket : Ticket.t) =
+    create
+      (Ticket ticket.id)
+      (Ticket ticket.id)
+      ticket.revision
+      [ "title", ticket.title
+      ; "description", ticket.description
+      ; "acceptance_criteria", ticket.acceptance_criteria
+      ]
+  ;;
+
+  let handoff (handoff : Handoff.t) =
+    create
+      (Handoff handoff.ticket)
+      (Ticket handoff.ticket)
+      handoff.revision
+      [ "summary", handoff.summary
+      ; "objective", handoff.objective
+      ; "completed", handoff.completed
+      ; "decisions", handoff.decisions
+      ; "blockers", handoff.blockers
+      ; "next_steps", handoff.next_steps
+      ; "evidence", handoff.evidence
+      ]
+  ;;
+
+  let resource (resource : Resource.t) =
+    create
+      (Resource resource.id)
+      (Resource resource.id)
+      resource.revision
+      [ "title", resource.metadata.title
+      ; "filename", resource.metadata.filename
+      ; "description", resource.metadata.description
+      ]
+  ;;
+end
+
 type t =
   { workspace : Id.Workspace.t
   ; name : string
   ; revision : int
+  ; capacity : Admission.Profile.t
   ; settings : Workspace_settings.t
   ; workflow : Workflow.t
   ; projects : Project.t Id.Project.Map.t
   ; milestones : Milestone.t Id.Milestone.Map.t
   ; tickets : Ticket.t Id.Ticket.Map.t
+  ; cold_tickets : Id.Ticket.Set.t
+  ; ticket_archives : Ticket_retention.Entry.t Id.Ticket.Map.t
+  ; search_index : Planning_search_index.t
+  ; search_index_revision : int
+  ; resources_by_target :
+      (Entity_ref.t, Id.Resource.Set.t, Entity_ref.comparator_witness) Map.t
   ; children_by_parent : Id.Ticket.Set.t Id.Ticket.Map.t
   ; ticket_keys : Id.Ticket.t String.Map.t
   ; ticket_recoveries : Ticket_recovery.t Coordination_id.Recovery.Map.t
@@ -333,7 +416,7 @@ let workspace t = t.workspace
 let name t = Option.value t.settings.name ~default:t.name
 let archived t = t.settings.archived
 
-let empty ~workspace ~name =
+let empty_with_capacity ~capacity ~workspace ~name =
   if String.is_empty (String.strip name) || String.length name > 512
   then Error (Problem.create Invalid_argument "workspace name requires 1..512 bytes")
   else
@@ -341,11 +424,20 @@ let empty ~workspace ~name =
       { workspace
       ; name
       ; revision = 0
+      ; capacity
       ; settings = Workspace_settings.empty
       ; workflow = Workflow.empty
       ; projects = Id.Project.Map.empty
       ; milestones = Id.Milestone.Map.empty
       ; tickets = Id.Ticket.Map.empty
+      ; cold_tickets = Id.Ticket.Set.empty
+      ; ticket_archives = Id.Ticket.Map.empty
+      ; search_index =
+          Planning_search_index.set
+            Planning_search_index.empty
+            (Search_document.workspace ~workspace ~name Workspace_settings.empty)
+      ; search_index_revision = 0
+      ; resources_by_target = Map.empty (module Entity_ref)
       ; children_by_parent = Id.Ticket.Map.empty
       ; ticket_keys = String.Map.empty
       ; ticket_recoveries = Coordination_id.Recovery.Map.empty
@@ -366,12 +458,107 @@ let empty ~workspace ~name =
       }
 ;;
 
+let empty = empty_with_capacity ~capacity:Admission.Profile.default
 let require condition kind message = if not condition then Json.fail kind message
 
 let find_ticket t id =
   match Map.find t.tickets id with
   | Some ticket -> ticket
   | None -> Json.fail Not_found ("ticket not found: " ^ Id.Ticket.to_string id)
+;;
+
+let hot_ticket_count t = Map.length t.tickets - Set.length t.cold_tickets
+
+let terminal_ticket (ticket : Ticket.t) =
+  match ticket.status with
+  | Done | Canceled -> true
+  | Backlog | Todo | In_progress -> false
+;;
+
+let latest_ticket_activity t (ticket : Ticket.t) =
+  let target = Entity_ref.Ticket ticket.id in
+  let timestamp = Ticket_retention.timestamp_ms in
+  let observed activity = timestamp (Json.text (Json.field activity "timestamp")) in
+  match timestamp ticket.updated_at, Map.find t.activity_by_target target with
+  | Some updated, Some (latest :: remaining) ->
+    Option.map (observed latest) ~f:(fun latest ->
+      List.fold remaining ~init:(Int64.max updated latest) ~f:(fun latest activity ->
+        Option.value_map (observed activity) ~default:latest ~f:(Int64.max latest)))
+  | Some updated, (None | Some []) -> Some updated
+  | None, _ -> None
+;;
+
+let ticket_retention_candidate t ~cutoff_unix_ms id =
+  let ticket = find_ticket t id in
+  let terminal = terminal_ticket ticket in
+  let cold = Set.mem t.cold_tickets id in
+  let updated_unix_ms =
+    if terminal && not cold
+    then latest_ticket_activity t ticket
+    else Ticket_retention.timestamp_ms ticket.updated_at
+  in
+  let attempts = Agent_run.attempts_for_ticket t.agent_runs id in
+  let active_run =
+    List.exists attempts ~f:(fun attempt ->
+      match Agent_run.get_run t.agent_runs attempt.Attempt.run with
+      | Some run -> not (Agent_run.Status.terminal run.status)
+      | None -> true)
+  in
+  let exclusions =
+    let open Ticket_retention.Exclusion in
+    List.filter_map
+      [ cold, Already_cold
+      ; not terminal, Nonterminal
+      ; Option.is_some ticket.claim, Claimed
+      ; Map.mem (Agent_run.active_attempts_by_ticket t.agent_runs) id, Active_attempt
+      ; active_run, Active_run
+      ; Option.is_none updated_unix_ms, Unknown_activity
+      ; ( Option.exists updated_unix_ms ~f:(fun updated ->
+            Int64.(updated > cutoff_unix_ms))
+        , Recent_activity )
+      ]
+      ~f:(fun (applies, reason) -> Option.some_if applies reason)
+  in
+  Ticket_retention.Candidate.create
+    ~ticket:id
+    ~revision:ticket.revision
+    ~updated_unix_ms
+    ~exclusions
+;;
+
+let ticket_retention_candidates t ~cutoff_unix_ms =
+  Map.keys t.tickets
+  |> List.map ~f:(ticket_retention_candidate t ~cutoff_unix_ms)
+  |> List.sort ~compare:Ticket_retention.Candidate.compare
+;;
+
+let ticket_archive_bytes t id =
+  Json.canonical
+    (Json.obj
+       [ "version", Json.string "1"
+       ; "workspace_id", Id.Workspace.jsonaf_of_t t.workspace
+       ; "ticket", Ticket.jsonaf_of_t (find_ticket t id)
+       ])
+;;
+
+let mark_ticket_cold t (entry : Ticket_retention.Entry.t) =
+  let current =
+    ticket_retention_candidate t ~cutoff_unix_ms:entry.cutoff_unix_ms entry.ticket
+  in
+  require
+    (Ticket_retention.Candidate.eligible current && current.revision = entry.revision)
+    Conflict
+    "ticket is no longer eligible for terminal retention";
+  let bytes = ticket_archive_bytes t entry.ticket in
+  require
+    (String.length bytes <= Ticket_retention.max_archive_bytes
+     && String.equal (Json.hash bytes) entry.digest)
+    Corrupt_store
+    "ticket archive digest differs from the retained projection";
+  { t with
+    cold_tickets = Set.add t.cold_tickets entry.ticket
+  ; ticket_archives = Map.set t.ticket_archives ~key:entry.ticket ~data:entry
+  }
 ;;
 
 let find_project t id =
@@ -399,6 +586,231 @@ let active_scope t (ticket : Ticket.t) =
   && (not ticket.archived)
   && Option.for_all ticket.project ~f:(fun id -> not (find_project t id).archived)
   && Option.for_all ticket.milestone ~f:(fun id -> not (find_milestone t id).archived)
+;;
+
+let rec search_visible t = function
+  | Entity_ref.Workspace -> true
+  | Project id -> not (find_project t id).archived
+  | Milestone id ->
+    let milestone = find_milestone t id in
+    (not milestone.archived) && search_visible t (Project milestone.project)
+  | Ticket id -> active_scope t (find_ticket t id)
+  | Resource id -> not (Map.find_exn t.resources id).metadata.archived
+;;
+
+let search_project t = function
+  | Entity_ref.Workspace | Resource _ -> None
+  | Project id -> Some id
+  | Milestone id -> Some (find_milestone t id).project
+  | Ticket id -> (find_ticket t id).project
+;;
+
+let set_search_scope t index target =
+  Planning_search_index.set_scope
+    index
+    target
+    ~visible:(search_visible t target)
+    ~project:(search_project t target)
+;;
+
+let update_ticket_visibility t index ~in_scope =
+  Map.fold t.tickets ~init:index ~f:(fun ~key ~data index ->
+    if in_scope data then set_search_scope t index (Ticket key) else index)
+;;
+
+let index_search_workspace t ~previous =
+  let search_index =
+    Planning_search_index.set
+      t.search_index
+      (Search_document.workspace ~workspace:t.workspace ~name:t.name t.settings)
+  in
+  let search_index =
+    if Bool.equal previous.settings.archived t.settings.archived
+    then search_index
+    else update_ticket_visibility t search_index ~in_scope:(fun _ -> true)
+  in
+  { t with search_index }
+;;
+
+let index_search_project t ~previous id =
+  let project = find_project t id in
+  let search_index =
+    Planning_search_index.set t.search_index (Search_document.project project)
+  in
+  let was_archived =
+    Option.value_map (Map.find previous.projects id) ~default:false ~f:(fun old ->
+      old.archived)
+  in
+  let search_index = set_search_scope t search_index (Project id) in
+  if Bool.equal was_archived project.archived
+  then { t with search_index }
+  else (
+    let search_index =
+      Map.fold t.milestones ~init:search_index ~f:(fun ~key ~data index ->
+        if Id.Project.equal id data.project
+        then set_search_scope t index (Milestone key)
+        else index)
+    in
+    let search_index =
+      update_ticket_visibility t search_index ~in_scope:(fun ticket ->
+        Option.exists ticket.project ~f:(Id.Project.equal id))
+    in
+    { t with search_index })
+;;
+
+let index_search_milestone t ~previous id =
+  let milestone = find_milestone t id in
+  let search_index =
+    Planning_search_index.set t.search_index (Search_document.milestone milestone)
+  in
+  let target = Entity_ref.Milestone id in
+  let search_index = set_search_scope t search_index target in
+  let visibility_changed =
+    Option.exists (Map.find previous.milestones id) ~f:(fun before ->
+      (not (Bool.equal before.archived milestone.archived))
+      || not (Id.Project.equal before.project milestone.project))
+  in
+  let search_index =
+    if visibility_changed
+    then
+      update_ticket_visibility t search_index ~in_scope:(fun ticket ->
+        Option.exists ticket.milestone ~f:(Id.Milestone.equal id))
+    else search_index
+  in
+  { t with search_index }
+;;
+
+let put_resource t (resource : Resource.t) =
+  let id = resource.id in
+  let current_targets = resource.metadata.targets in
+  let previous_targets =
+    Option.value_map (Map.find t.resources id) ~default:[] ~f:(fun resource ->
+      resource.metadata.targets)
+  in
+  let resources_by_target =
+    if List.equal Entity_ref.equal previous_targets current_targets
+    then t.resources_by_target
+    else (
+      let removed =
+        List.fold previous_targets ~init:t.resources_by_target ~f:(fun index target ->
+          Map.change index target ~f:(fun ids ->
+            Option.bind ids ~f:(fun ids ->
+              let remaining = Set.remove ids id in
+              Option.some_if (not (Set.is_empty remaining)) remaining)))
+      in
+      List.fold current_targets ~init:removed ~f:(fun index target ->
+        Map.update index target ~f:(fun previous ->
+          Set.add (Option.value previous ~default:Id.Resource.Set.empty) id)))
+  in
+  { t with resources = Map.set t.resources ~key:id ~data:resource; resources_by_target }
+;;
+
+let index_search_resource t id =
+  let resource = Map.find_exn t.resources id in
+  let search_index =
+    Planning_search_index.set t.search_index (Search_document.resource resource)
+  in
+  let search_index = set_search_scope t search_index (Resource id) in
+  { t with search_index }
+;;
+
+let index_search_ticket t id =
+  let search_index =
+    Planning_search_index.set t.search_index (Search_document.ticket (find_ticket t id))
+  in
+  { t with search_index = set_search_scope t search_index (Ticket id) }
+;;
+
+let index_search_handoff t id =
+  let document = Search_document.handoff (Map.find_exn t.handoffs id) in
+  { t with search_index = Planning_search_index.set t.search_index document }
+;;
+
+let set_search_document t source document =
+  let search_index =
+    match document with
+    | Some document -> Planning_search_index.set t.search_index document
+    | None -> Planning_search_index.remove t.search_index source
+  in
+  { t with search_index }
+;;
+
+let index_search_comment t id =
+  set_search_document t (Comment id) (Discussion.search_document t.discussion id)
+;;
+
+let index_search_fact t ~scope ~key =
+  let source =
+    Search.Source.Fact { scope = Facts.Scope.target scope; key = Facts.Key.to_string key }
+  in
+  set_search_document t source (Facts.search_document t.facts ~scope ~key)
+;;
+
+let update_search_index t ~previous ~events =
+  require
+    (previous.search_index_revision = previous.revision)
+    Conflict
+    "planning metadata search index requires reconciliation before incremental update";
+  let t =
+    List.fold events ~init:t ~f:(fun t -> function
+      | Event.Workspace_updated _ -> index_search_workspace t ~previous
+      | Project_put project -> index_search_project t ~previous project.id
+      | Milestone_put milestone -> index_search_milestone t ~previous milestone.id
+      | Ticket_put ticket -> index_search_ticket t ticket.id
+      | Ticket_recovered recovery -> index_search_ticket t recovery.request.ticket_id
+      | Handoff_put handoff -> index_search_handoff t handoff.ticket
+      | Resource_changed (Published { id; _ } | Metadata_changed { id; _ }) ->
+        index_search_resource t id
+      | Comment_changed (Create { id; _ } | Revise { id; _ }) -> index_search_comment t id
+      | Facts_changed change ->
+        index_search_fact
+          t
+          ~scope:(Facts.Change.scope change)
+          ~key:(Facts.Change.key change)
+      | Communication_changed _
+      | Agent_run_changed _
+      | Hierarchy_policy_put _
+      | Amendment_changed _
+      | Amendment_unchanged _
+      | Evidence_changed _
+      | Policy_changed _
+      | Policy_unchanged _
+      | Allocation_empty _
+      | Ticket_cold _
+      | Settings_changed _
+      | Signal_receipt _ -> t)
+  in
+  { t with search_index_revision = previous.revision + 1 }
+;;
+
+let index_search_since t ~previous =
+  require
+    (Id.Workspace.equal previous.workspace t.workspace
+     && previous.revision <= t.revision
+     && previous.search_index_revision = previous.revision)
+    Conflict
+    "metadata index reconciliation requires an indexed workspace ancestor";
+  let current = ref { t with search_index = previous.search_index } in
+  let reconcile before after ~f =
+    Map.symmetric_diff before after ~data_equal:phys_equal
+    |> Sequence.iter ~f:(function
+      | id, (`Right _ | `Unequal _) -> current := f !current id
+      | _, `Left _ -> ())
+  in
+  if not (phys_equal previous.settings t.settings)
+  then current := index_search_workspace !current ~previous;
+  reconcile previous.projects t.projects ~f:(fun t id ->
+    index_search_project t ~previous id);
+  reconcile previous.milestones t.milestones ~f:(fun t id ->
+    index_search_milestone t ~previous id);
+  reconcile previous.tickets t.tickets ~f:index_search_ticket;
+  reconcile previous.handoffs t.handoffs ~f:index_search_handoff;
+  reconcile previous.resources t.resources ~f:index_search_resource;
+  Discussion.iter_search_changes t.discussion ~previous:previous.discussion ~f:(fun id ->
+    current := index_search_comment !current id);
+  Facts.iter_search_changes t.facts ~previous:previous.facts ~f:(fun ~scope ~key ->
+    current := index_search_fact !current ~scope ~key);
+  { !current with search_index_revision = t.revision }
 ;;
 
 let expected actual expected =
@@ -910,7 +1322,14 @@ let put_ticket t (ticket : Ticket.t) =
         Map.update removed parent ~f:(fun ids ->
           Set.add (Option.value ids ~default:Id.Ticket.Set.empty) ticket.id)))
   in
-  { t with tickets = Map.set t.tickets ~key:ticket.id ~data:ticket; children_by_parent }
+  let cold_tickets =
+    if terminal_ticket ticket then t.cold_tickets else Set.remove t.cold_tickets ticket.id
+  in
+  { t with
+    tickets = Map.set t.tickets ~key:ticket.id ~data:ticket
+  ; cold_tickets
+  ; children_by_parent
+  }
 ;;
 
 let children t parent =
@@ -1425,16 +1844,20 @@ let validate_targets t targets =
   Json.decode (fun () -> List.iter targets ~f:(validate_target t))
 ;;
 
+let history_event_references t =
+  Evidence.event_references t.evidence
+  @ Agent_run.event_references t.agent_runs
+  @ Ticket_recovery.event_references (Map.data t.ticket_recoveries)
+;;
+
+let ticket_is_terminal t id = Option.exists (Map.find t.tickets id) ~f:terminal_ticket
+
 let validate_history t ~session_exists ~event_exists =
   Json.decode (fun () ->
     List.iter (Agent_run.session_references t.agent_runs) ~f:(fun id ->
       require (session_exists id) Not_found "run/attempt session reference not found");
-    List.iter
-      (Evidence.event_references t.evidence
-       @ Agent_run.event_references t.agent_runs
-       @ Ticket_recovery.event_references (Map.data t.ticket_recoveries))
-      ~f:(fun ref_ ->
-        require (event_exists ref_) Not_found "pinned session event reference not found"))
+    List.iter (history_event_references t) ~f:(fun ref_ ->
+      require (event_exists ref_) Not_found "pinned session event reference not found"))
 ;;
 
 let resource_version_exists t id ~revision =
@@ -1603,15 +2026,12 @@ let ticket_changes_for_validation ~previous t =
     else None)
 ;;
 
-let validate_projection ?previous ~ticket_changes t =
+let validate_projection ?(replay = false) ?previous ~ticket_changes t =
   let capacity limit ~used ~attempted =
-    if attempted > Admission.Limit.maximum limit
-    then
-      raise
-        (Json.Decode_error
-           (Admission.refusal limit ~used ~attempted ~kind:Invalid_argument))
+    Admission.check ~replay t.capacity limit ~used ~attempted ~kind:Invalid_argument
+    |> unwrap_domain
   in
-  let previous_used f = Option.value_map previous ~default:(f t) ~f in
+  let previous_used f = Option.value_map previous ~default:0 ~f in
   Option.iter previous ~f:(fun previous ->
     List.iter (Agent_run_policy.instances t.policies) ~f:(fun instance ->
       if Option.is_none (Agent_run_policy.get_instance previous.policies instance.id)
@@ -1813,10 +2233,11 @@ let validate_projection ?previous ~ticket_changes t =
   bounded t.settings.description 65_536;
   bounded t.settings.instructions 65_536;
   bounded t.settings.summary 65_536;
-  capacity
-    Tickets
-    ~used:(previous_used (fun state -> Map.length state.tickets))
-    ~attempted:(Map.length t.tickets);
+  require
+    (Map.length t.tickets <= Admission.Limit.ceiling Tickets)
+    Corrupt_store
+    "retained ticket count exceeds the storage safety ceiling";
+  capacity Tickets ~used:(previous_used hot_ticket_count) ~attempted:(hot_ticket_count t);
   capacity
     Projects
     ~used:(previous_used (fun state -> Map.length state.projects))
@@ -2055,8 +2476,9 @@ let validate_projection ?previous ~ticket_changes t =
 
 let validate ?previous t = validate_projection ?previous ~ticket_changes:None t
 
-let validate_successor ~previous t =
+let validate_successor ?replay ~previous t =
   validate_projection
+    ?replay
     ~previous
     ~ticket_changes:(ticket_changes_for_validation ~previous t)
     t
@@ -2190,15 +2612,17 @@ let coordination_tickets ?run ?now_unix_ms t =
 ;;
 
 let admission t =
-  let meter limit used = unwrap_domain (Admission.create limit ~used) in
+  let meter limit used =
+    unwrap_domain (Admission.create ~profile:t.capacity limit ~used)
+  in
   [ meter Planning_payload_bytes t.retained_bytes
-  ; meter Tickets (Map.length t.tickets)
+  ; meter Tickets (hot_ticket_count t)
   ; meter Projects (Map.length t.projects)
   ; meter Milestones (Map.length t.milestones)
   ; meter Resources (Map.length t.resources)
   ; meter Referenced_resource_bytes (resource_admission_bytes t.resources)
   ]
-  @ Facts.admission t.facts
+  @ Facts.admission ~profile:t.capacity t.facts
 ;;
 
 let project_view (value : Project.t) : Planning_wire.Project.t =

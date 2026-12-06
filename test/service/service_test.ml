@@ -157,7 +157,11 @@ let%expect_test "service history workers, feeds, restart and shutdown over memor
               in
               let finished =
                 Eio.Fiber.fork_promise ~sw (fun () ->
-                  Service.serve ~env ~registry ~listener)
+                  Service.serve_with_history_policy
+                    ~history_durability:Durable
+                    ~env
+                    ~registry
+                    ~listener)
               in
               let connect () =
                 let client, server = Flow.pair () in

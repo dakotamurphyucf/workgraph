@@ -155,7 +155,7 @@ let recover job ~fs =
         let manifest =
           Disk.read Eio.Path.(root / "manifest.json") |> Json.parse |> Disk.unwrap
         in
-        Current_format.validate Registry_export manifest |> Disk.unwrap;
+        let format = Snapshot.Format.workspace_set manifest |> Disk.unwrap in
         let names = Eio.Path.read_dir root |> String.Set.of_list in
         if not (Set.equal names (String.Set.of_list [ "manifest.json"; "workspaces" ]))
         then Json.fail Corrupt_store "export-all inventory differs";
@@ -206,6 +206,8 @@ let recover job ~fs =
           let id = Id.Workspace.to_string expected.Export_job.Capture.workspace in
           let directory = job.destination ^ "/workspaces/" ^ id in
           let verified = Snapshot.verify ~fs ~directory |> Disk.unwrap in
+          if not (Snapshot.Format.equal format (Snapshot.Verified.format verified))
+          then Json.fail Corrupt_store "workspace-set export contains mixed formats";
           verify_capture verified expected;
           let expected_hash = Json.text (Map.find_exn members id) in
           let actual_hash, _ =

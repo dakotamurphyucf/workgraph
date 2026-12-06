@@ -104,8 +104,8 @@ function historyTarget(params: URLSearchParams, view: ViewId): HistoryRouteTarge
     (head !== "empty" && !/^[a-f0-9]{64}(?![\s\S])/u.test(head)) ||
     (sequence !== null &&
       (head === "empty" ||
-        !/^[1-9][0-9]{0,6}(?![\s\S])/u.test(sequence) ||
-        BigInt(sequence) > 1000000n))
+        !/^[1-9][0-9]{0,7}(?![\s\S])/u.test(sequence) ||
+        BigInt(sequence) > d.SESSION_SEQUENCE_CEILING))
   )
     return false;
   return {

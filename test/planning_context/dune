@@ -47,4 +47,9 @@
     python3
     %{dep:group_commit_test.py}
     %{exe:../../bin/main.exe}
+    %{dep:fault_shim.so})
+   (run
+    python3
+    %{dep:buffered_history_fault_test.py}
+    %{exe:../../bin/main.exe}
     %{dep:fault_shim.so}))))

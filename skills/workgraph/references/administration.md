@@ -38,10 +38,11 @@ uncertain storage outcome until recovery can establish the durable state.
   state alone cannot establish that request's outcome.
 
 Read [format compatibility](compatibility.md) before moving data between binaries.
-Normal startup and restore accept only current formats. To convert the supported
-0.6.2 workspace representation, stop the old owner and use [offline migration](migration.md)
-into a fresh root, then register it in a fresh registry. Old request files must be
-resolved with their old binary before conversion.
+The 0.9.0 daemon upgrades a format-6 workspace on first open. Back up the stopped
+registry and all registered roots before cutover. To convert the released 0.6.2
+workspace representation, stop the old owner and use the offline converter into a
+fresh root, then register it in a fresh registry. Resolve uncertain requests with
+the old binary before conversion. [Upgrade and offline conversion](migration.md)
 
 ## Registry-scoped writes and private roots
 
@@ -100,25 +101,69 @@ If registry_requires_restart is true, restart the daemon before non-diagnostic o
 
 [Request and result contract](api/daemon.shutdown.md).
 
-Gracefully drains admitted operations and active export cancellation/results. Reconnect by restarting the same daemon configuration; do not delete stored data.
+Gracefully drains admitted operations and buffered history, and processes active
+export cancellation and results. Reconnect by restarting the same daemon
+configuration.
 
 ### Group queued planning writes
 
-Enable grouped publication when starting the daemon with absolute paths.
+Start the daemon with absolute paths. Queued planning writes share a sync by default.
 
 ```sh
-workgraph serve "$REGISTRY" "$SOCKET" --group-planning-writes
+workgraph serve "$REGISTRY" "$SOCKET"
 ```
 
-The daemon can share a disk publication across consecutive eligible writes
-already queued for one workspace. Eligible methods are `comment.add`,
-`run.register`, `ticket.claim_next`, `ticket.start`, `ticket.progress`, and
-`ticket.finish`. Each committed request keeps its own revision, receipt and
-exact retry identity. Keep saving each durable request before sending it.
-Ordinary daemon startup publishes writes one at a time. We recommend grouping
-for high-concurrency deployments with bursts of claims, progress updates or
-finishes. Grouping starts with writes already waiting, so a single writer does
-not wait for a batch to fill.
+After journal activation, the daemon appends each ordinary planning transaction
+and its retry receipt to one workspace journal and syncs the file once. Text
+resources created inline travel in that same write. Creating the journal and
+adopting external upload bytes can require extra syncs. Recovery replays the
+journal in order. Export produces the portable transaction and resource files.
+
+With the default group limits, up to 64 consecutive eligible requests already waiting
+for one workspace can share that sync. The count bounds preparation work even
+for tiny comments. A group also stops at 4 MiB of encoded transactions or 32 MiB of
+transactions and inline payloads combined. These byte bounds limit temporary
+memory and recovery work per frame. Remaining writes continue in subsequent
+groups. A different workspace or an ineligible request also ends the group.
+
+Eligible methods are `comment.add`, `ticket.update`,
+`fact.put`, `resource.put_text`, `run.register`, `ticket.claim_next`, `ticket.start`,
+`ticket.progress` and `ticket.finish`. Each committed request has its own revision,
+receipt and exact retry identity. Keep saving each durable request before sending
+it. All writers in a group receive their acknowledgements after its sync succeeds.
+
+To sync one request at a time, pass `--individual-planning-writes` to `serve`.
+Existing commands with `--group-planning-writes` explicitly select the default. A quiet workspace processes the first write immediately in either mode.
+Requests arriving while it syncs can form the next group. The dispatcher
+prepares that group in order. While the persistence worker syncs it, eligible
+planning reads can use the last published revision.
+New revisions become visible before the writers receive their acknowledgements.
+
+For a daemon with sustained write bursts, set the limits on the serve command
+and restart the daemon. Values are decimal integers. The first limit reached
+ends the group.
+
+| Option | Default | Allowed range | What it counts |
+| --- | ---: | ---: | --- |
+| `--planning-group-max-writes` | 64 | 1–1,024 | Independent queued writes for one workspace |
+| `--planning-group-max-transaction-bytes` | 4,194,304 | 1–67,108,864 | Sum of the encoded transactions, including receipts |
+| `--planning-group-max-bytes` | 33,554,432 | 1–134,217,728 | Encoded transactions plus new inline payload bytes |
+
+For example, to allow 256 queued writes to share a sync when they fit in
+16 MiB of transactions and 64 MiB including inline content:
+
+```sh
+workgraph serve "$REGISTRY" "$SOCKET" \
+  --planning-group-max-writes 256 \
+  --planning-group-max-transaction-bytes 16777216 \
+  --planning-group-max-bytes 67108864
+```
+
+These settings govern grouping. A valid write too large for the configured
+group is committed individually. The existing 4 MiB limit on an individual
+encoded transaction still applies. Large uploads use separate content files.
+Changing these settings does not change workspace lifetime budgets. A daemon
+started with defaults can reopen frames produced with higher settings.
 
 Planning feed readers (`changes.read` and `changes.wait`) share one reserved
 opportunity to read the last durable revision while other work is queued. This
@@ -261,9 +306,12 @@ backup. A matching fully verified destination can establish completed after inte
 Completed is publication history; verify stored output again before relying on its integrity.
 
 A workspace export contains readable Markdown projections, workspace JSON, audit records,
-resource versions, and portable/ with canonical data. An export-all container has manifest.json
-and workspaces/ID/ members. Restore requires full current-format snapshots; unknown formats,
-partial containers, extra/missing files, unsafe paths, symlinks and bad hashes reject.
+resource versions, and portable/ with canonical data. The portable directory renders
+captured planning transactions, history batches and exact blob bytes as logical files.
+An export-all container has `manifest.json` and `workspaces/ID/` members.
+Restore accepts complete format-8 or released format-6 workspace snapshots.
+A complete set must have consistent container and member formats. Unknown formats,
+partial containers, extra or missing files, unsafe paths, symlinks and bad hashes reject.
 Keep exports outside active workspace roots. Registry receipts/export-job metadata are local;
 back up the registry separately if you need that machine's administrative history.
 
@@ -271,9 +319,9 @@ back up the registry separately if you need that machine's administrative histor
 
 One writer at a time, including across machines. To transfer:
 1. Finish/cancel active exports; workspace.close and wait for success before copy/commit/pull.
-2. Use ordinary Git tools to track the portable workspace tree: workspace.json, HEAD.json,
-   transactions/, blobs/, the generated .gitignore, and the managed history tree if present.
-   Track the workspace's portable contents as a whole, not a manually selected old subset.
+2. Use ordinary Git tools to track the whole closed workspace tree. Include workspace.json,
+   HEAD.json, transactions/, blobs/, the generated .gitignore, planning journal files,
+   and the managed history directory when present.
    Leave .local/ ignored; keep machine registry/socket/retry files outside the workspace.
 3. Hand ownership off explicitly. Clone/pull only while the receiving workspace is closed.
    Register the new copied root, or open its existing registration. Existing registrations
@@ -295,3 +343,22 @@ Timeout is not proof a detached daemon stopped: the temporary supervisor is reap
 an intended daemon may continue. A tool harness can also kill a spawned child when its
 shell ends; distinguish that external lifecycle from product readiness. Preserve logs and
 use a foreground terminal or a harness-managed persistent process when diagnosing.
+
+
+### Concurrent workspace searches
+
+A daemon runs one planning search worker by default. On a multicore machine,
+use `workgraph serve ABS_REGISTRY ABS_SOCKET --search-workers 2` to allow two
+workspace searches to execute concurrently. Queued workspaces take turns as a
+slot becomes available, with arrival order preserved inside each workspace.
+Use one worker when CPU headroom is limited. This setting affects `search.query`.
+
+The daemon builds the planning index on a separate OCaml domain after durable
+publication. It coalesces writes to each workspace against the newest pending
+revision. Ordinary planning reads and write acknowledgements can proceed during
+that build. A default search uses the latest completed index. On cold open,
+the first search waits for an initial complete index. For a write-then-search
+workflow use `freshness: "published"`; the wait belongs to that search.
+The returned `index_revision` identifies the searchable state, including
+resource versions and coverage. CPU, memory, and the OCaml runtime are shared
+across these domains.

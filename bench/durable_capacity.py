@@ -83,7 +83,7 @@ class Fixture:
 
     def start(self, exe):
         assert self.process is None
-        self.process = subprocess.Popen([str(exe), 'serve', str(self.root / 'registry'), str(self.address)],
+        self.process = subprocess.Popen([str(exe), 'serve', str(self.root / 'registry'), str(self.address), "--history-durability", "durable"],
                                         stdout=self.log, stderr=self.log)
         self.stop_sampling = threading.Event()
         self.sampler = threading.Thread(target=self.sample_rss)
@@ -153,13 +153,19 @@ class Fixture:
         assert self.ok(method, params) == receipt, method
 
     def reopen_and_restore(self, validate):
-        names = ('HEAD.json', 'history/HEAD.json')
-        heads = {name: (self.workspace / name).read_bytes() for name in names}
+        planning_head = (self.workspace / 'HEAD.json').read_bytes()
+
+        def history_capture():
+            return self.ok('session.get', dict(workspace_id=WORKSPACE,
+                                               session_id='transcript'))['meta']['history_capture']
+
+        history_head = history_capture()
         self.stop()
         with self.measure('restart'):
             self.start(self.args.binary)
             validate()
             self.assert_receipts()
+            assert history_capture() == history_head
         export = self.root / 'export'
         with self.measure('export'):
             job = self.admin('workspace.export', workspace_id=WORKSPACE, destination=str(export))
@@ -179,11 +185,14 @@ class Fixture:
             self.admin('workspace.open', workspace_id=WORKSPACE)
             validate()
             self.assert_receipts()
-        for name, original in heads.items():
-            assert (export / 'portable' / name).read_bytes() == original, name
-            assert (restored / name).read_bytes() == original, name
-        emit(self.case, 'heads', planning=json.loads(heads['HEAD.json'])['digest'],
-             history=json.loads(heads['history/HEAD.json'])['digest'])
+            assert history_capture() == history_head
+        assert (export / 'portable/HEAD.json').read_bytes() == planning_head
+        assert (restored / 'HEAD.json').read_bytes() == planning_head
+        portable_history = json.loads((export / 'portable/history/HEAD.json').read_bytes())
+        for logical, portable in [('head', 'digest'), ('sequence', 'sequence')]:
+            assert history_head[logical] == portable_history[portable]
+        emit(self.case, 'heads', planning=json.loads(planning_head)['digest'],
+             history=history_head['head'])
         for root in [self.workspace, export, restored]:
             emit(self.case, 'disk', root=root.name, **disk_usage(root))
 

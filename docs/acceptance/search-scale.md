@@ -1,5 +1,7 @@
 # Workspace search on retained comment history
 
+For the subsequent immutable index and background publication measurements, see [Workspace search under concurrent reads and writes](workspace-search-index.md).
+
 Workgraph search preserves source order when the input is already ordered and
 uses the same stable sort for other inputs. For text of at least four bytes, a
 query-local byte table skips starting positions that cannot match. The existing

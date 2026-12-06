@@ -1,5 +1,16 @@
 open Core
 
+let consume decoder bytes =
+  Uutf.Manual.src decoder bytes 0 (Bytes.length bytes);
+  let rec decode () =
+    match Uutf.decode decoder with
+    | `End | `Await -> ()
+    | `Malformed _ -> Json.fail Invalid_argument "searchable text must be complete UTF-8"
+    | `Uchar _ -> decode ()
+  in
+  decode ()
+;;
+
 let validate path =
   Disk.protect (fun () ->
     (match Eio.Path.kind ~follow:false path with
@@ -15,19 +26,26 @@ let validate path =
       let buffer = Cstruct.create capacity in
       let decoder = Uutf.decoder ~encoding:`UTF_8 `Manual in
       let rec loop () =
-        match Uutf.decode decoder with
-        | `End -> ()
-        | `Malformed _ ->
-          Json.fail Invalid_argument "searchable text must be complete UTF-8"
-        | `Uchar _ -> loop ()
-        | `Await ->
-          let count =
-            try Eio.Flow.single_read file buffer with
-            | End_of_file -> 0
-          in
-          let bytes = Bytes.of_string (Cstruct.to_string (Cstruct.sub buffer 0 count)) in
-          Uutf.Manual.src decoder bytes 0 count;
+        match Eio.Flow.single_read file buffer with
+        | count ->
+          consume decoder (Cstruct.to_bytes ~len:count buffer);
           loop ()
+        | exception End_of_file -> consume decoder (Bytes.create 0)
       in
       loop ()))
+;;
+
+let inspect_location location ~root =
+  Disk.protect (fun () ->
+    let decoder = Uutf.decoder ~encoding:`UTF_8 `Manual in
+    let digest_size =
+      File_content.Location.inspect_chunks
+        location
+        ~root
+        ~max_bytes:Resource.max_blob_bytes
+        ~f:(fun _ chunk -> consume decoder (Cstruct.to_bytes chunk))
+      |> Disk.unwrap
+    in
+    consume decoder (Bytes.create 0);
+    digest_size)
 ;;

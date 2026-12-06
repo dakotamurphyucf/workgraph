@@ -1419,6 +1419,62 @@ let%expect_test "search first byte offsets agree with the original exact matcher
   done
 ;;
 
+let%expect_test "bounded search stops after the first verified continuation hit" =
+  let document id field : Search.Document.t =
+    let ticket = Id.Ticket.of_string id |> Disk.unwrap in
+    { source = Ticket ticket
+    ; target = Ticket ticket
+    ; revision = 1
+    ; fields = [ "body", field ]
+    }
+  in
+  let candidates =
+    [ document "a" "needle"
+    ; document "b" "near miss"
+    ; document "c" "NEEDLE"
+    ; document "d" "not a match"
+    ; document "e" "another needle"
+    ]
+    |> Sequence.of_list
+  in
+  let check candidates ~offset ~limit =
+    let page =
+      Search.typed_page
+        candidates
+        ~text:"needle"
+        ~kinds:None
+        ~offset
+        ~limit
+        ~count_mode:Bounded
+    in
+    let ids =
+      List.map page.items ~f:(fun item -> [%sexp (item.source : Search.Source.t)])
+    in
+    let remaining =
+      match page.remaining with
+      | Bounded count -> count
+      | Exact _ -> failwith "expected bounded count"
+    in
+    print_s [%sexp (ids : Sexp.t list), (remaining : int option)]
+  in
+  let guarded =
+    Sequence.append
+      candidates
+      (Sequence.map (Sequence.singleton ()) ~f:(fun () -> failwith "read after lookahead"))
+  in
+  check guarded ~offset:0 ~limit:2;
+  check candidates ~offset:0 ~limit:3;
+  check candidates ~offset:2 ~limit:1;
+  check candidates ~offset:Int.max_value ~limit:1;
+  [%expect
+    {|
+    (((Ticket a) (Ticket c)) ())
+    (((Ticket a) (Ticket c) (Ticket e)) (0))
+    (((Ticket e)) (0))
+    (() (0))
+    |}]
+;;
+
 let%expect_test "search target includes discussion on linked visible resources" =
   let state =
     apply
@@ -1530,9 +1586,37 @@ let%expect_test "search rejects stale extracted resource versions and malformed 
          (Json.obj
             [ "text", Json.string "needle"; "kinds", `Array [ Json.string "unknown" ] ]));
   outcome (State.search_resources state ~params:(Json.obj [ "text", Json.string "" ]));
+  List.iter
+    [ Json.string "bounded"; Json.string "unknown"; `True; `Null ]
+    ~f:(fun mode ->
+      outcome
+        (State.search_resources
+           state
+           ~params:(Json.obj [ "text", Json.string "needle"; "count_mode", mode ])));
+  List.iter
+    [ Json.string "indexed"
+    ; Json.string "published"
+    ; Json.string "current"
+    ; `True
+    ; `Null
+    ]
+    ~f:(fun freshness ->
+      outcome
+        (State.search_resources
+           state
+           ~params:(Json.obj [ "text", Json.string "needle"; "freshness", freshness ])));
   [%expect
     {|
     Conflict
+    Invalid_argument
+    Invalid_argument
+    ok
+    Invalid_argument
+    Invalid_argument
+    Invalid_argument
+    ok
+    ok
+    Invalid_argument
     Invalid_argument
     Invalid_argument |}]
 ;;
@@ -1808,4 +1892,53 @@ let%expect_test "claim run identity fences the same actor across invocations" =
     run1
     Stale_claim
     ok |}]
+;;
+
+let%expect_test "ticket search indexes track edits and retain old immutable snapshots" =
+  let state =
+    apply (empty ()) "ticket.create" {|{"ticket_id":"task","title":"Path/Before"}|}
+  in
+  let updated =
+    apply
+      state
+      "ticket.update"
+      {|{"ticket_id":"task","expected_revision":"1","title":"Path/After","description":"Verified"}|}
+  in
+  let check state text =
+    let query extra =
+      State.query
+        state
+        ~method_:"search.query"
+        ~params:
+          (Json.obj
+             ([ "text", Json.string text; "kinds", `Array [ Json.string "ticket" ] ]
+              @ extra))
+      |> Disk.unwrap
+    in
+    let result = query [] in
+    List.iter [ "indexed"; "published" ] ~f:(fun mode ->
+      [%test_result: string]
+        (query [ "freshness", Json.string mode ] |> Json.canonical)
+        ~expect:(Json.canonical result));
+    let data = Json.field result "data" in
+    print_s
+      [%sexp
+        (List.map
+           (Json.field data "items" |> Json.list)
+           ~f:(fun item ->
+             Json.field (Json.field item "source") "revision" |> Json.integer)
+         : int list)]
+  in
+  check state "h/bEFOre";
+  check updated "h/bEFOre";
+  check updated "h/aftER";
+  check updated "VERIFIED";
+  check state "VERIFIED";
+  [%expect
+    {|
+    (1)
+    ()
+    (2)
+    (2)
+    () |}]
 ;;

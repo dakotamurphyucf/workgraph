@@ -18,6 +18,9 @@ let local_methods =
   ; "journal.inspect"
   ; "journal.list"
   ; "migrate"
+  ; "capacity.defaults"
+  ; "capacity.show"
+  ; "capacity.set"
   ; "resource.publish_text"
   ; "template.publish"
   ; "resource.upload-abort"
@@ -28,17 +31,29 @@ let local_methods =
 ;;
 
 let existing_helper_help = function
+  | "capacity" | "capacity.defaults" | "capacity.show" | "capacity.set" ->
+    Some
+      {|capacity [offline helper]
+  workgraph capacity defaults
+  workgraph capacity show --root ABS_ROOT
+  workgraph capacity set --root ABS_ROOT --profile ABS_PROFILE
+Generate or view a complete version 1 profile as JSON. Change the desired entries
+in the limits object and leave every meter present with a positive decimal string.
+Close the workspace before applying a profile, then reopen it to use the new limits.
+The profile travels with workspace exports and restores. Lowering a quota leaves
+existing data readable, preserves exact retry receipts, and blocks new growth on
+the affected meter while it is at or above its limit.|}
   | "migrate" ->
     Some
-      {|migrate --from 0.6.2 --source ABS_OLD_ROOT --destination ABS_NEW_ROOT [offline helper]
-Convert only the released 0.6.2 workspace representations into a fresh root.
+      {|migrate --from (workspace-6|0.6.2) --source ABS_OLD_ROOT --destination ABS_NEW_ROOT [offline helper]
+Convert a released format-6 or 0.6.2 workspace into a fresh root.
 Stop the old daemon and resolve uncertain writes with the old executable first.
 Source canonical data stays unchanged. Register the verified new root separately
 in a fresh registry. Old registries, export jobs, uploads, caches and saved API
 envelopes are not converted. Regenerate exports from the new root.
 Unknown session creation/last-event timestamps become null; no clock is invented.
-Planning journal bytes and mutation identities are preserved. History hashes
-change; JSON output maps every old history head to its new digest. Reacquire read
+Planning journal bytes and mutation identities are preserved. Format 6 retains
+history hashes. In the 0.6.2 conversion history hashes change; JSON output maps every old history head to its new digest. Reacquire read
 captures/cursors. Old 0.6 request envelopes are not accepted by the 0.7 API.
 The source format tuple is checked; files do not identify their writer's patch
 version. Earlier formats, corruption, held locks, overlapping paths and existing
@@ -353,12 +368,40 @@ No automatic idle expiry; inspect upload.list and explicitly abort abandoned wor
        Understands saved resource upload plans. Never reruns an evidence command."
   | "serve" ->
     Some
-      "serve [local helper]\n\
-       Usage: workgraph serve ABS_REGISTRY_DIRECTORY ABS_SOCKET\n\
-       Run in a separate process. Preserve managed data and ownership guards; never\n\
-       remove an occupied socket based only on connection refusal. SIGTERM, Ctrl-C\n\
-       or daemon.shutdown drains admitted work. Read \
-       skills/workgraph/references/administration.md."
+      (let limits = Planning_group_limits.default in
+       sprintf
+         {|serve [local helper]
+Usage: workgraph serve ABS_REGISTRY_DIRECTORY ABS_SOCKET
+  [--promote-waiting-reads] [--individual-planning-writes | --group-planning-writes]
+  [--planning-group-max-writes N] [--planning-group-max-transaction-bytes BYTES]
+  [--planning-group-max-bytes BYTES] [--search-workers 1|2]
+  [--history-durability buffered|durable]
+History appends default to buffered acceptance. A crash can lose the unpublished tail.
+Choose durable to wait for a committed event receipt for every append on this daemon.
+Planning writes always wait for durable publication.
+The optional search worker count controls concurrent workspace searches.
+Grouping shares one durability barrier across consecutive planning writes already
+waiting for one workspace. Grouping is the default. Use --individual-planning-writes
+to sync each planning request separately. --group-planning-writes explicitly selects
+the default. Group limits apply only with grouping:
+  --planning-group-max-writes             Members (default %d, ceiling %d)
+  --planning-group-max-transaction-bytes  Canonical transaction bytes per group
+                                         (default %d, ceiling %d)
+  --planning-group-max-bytes              Transaction and inline blob bytes per group
+                                         (default %d, ceiling %d)
+Set each limit using a positive decimal integer. These limits apply when forming
+new groups. A write that exceeds a group budget uses the single-write rules.
+Reopening can replay groups written under previous settings.
+Run in a separate process. Preserve managed data and ownership guards. Leave an
+occupied socket in place if the only evidence is a refused connection. SIGTERM,
+Ctrl-C or daemon.shutdown drains admitted work. Read
+skills/workgraph/references/administration.md.|}
+         (Planning_group_limits.max_members limits)
+         Planning_group_limits.maximum_members
+         (Planning_group_limits.max_transaction_bytes limits)
+         Planning_group_limits.maximum_transaction_bytes
+         (Planning_group_limits.max_frame_bytes limits)
+         Planning_group_limits.maximum_frame_bytes)
   | "call" ->
     Some
       "call [local helper]\n\
@@ -837,6 +880,15 @@ let preconditions name mode request =
          the exact entity expected_revision guard. Omitted filename/MIME are retained. \
          Content version.revision/digest identify immutable bytes, not the entity guard."
       ]
+    | "search.query" ->
+      [ "Default --freshness indexed may search an earlier durable revision. --freshness \
+         published waits for the durable revision visible at admission."
+      ; "Use --count-mode bounded to stop after verifying one match beyond --limit. \
+         Bounded pages have has_more and return null remaining if the count is unknown."
+      ; "Use next_offset with the original selectors and the actual revision shown in \
+         both index_revision and meta.workspace_revision as at_revision. The next offset \
+         accounts for whole hits removed by max_bytes."
+      ]
     | "board.put" | "thread.put" ->
       [ "Use expected_revision 0 to create; updating requires the entity's current \
          revision."
@@ -1030,6 +1082,10 @@ let result_paths = function
      answer is the exact comment/version reference or null"
   | "ticket.context" ->
     ".result.data.ticket.{ticket_id,description,status,claim}; .result.data.handoff"
+  | "search.query" ->
+    ".result.data.{items,remaining,next_offset,index_revision,coverage}; bounded pages \
+     include .result.data.has_more. Both index_revision and meta.workspace_revision \
+     report the searched revision."
   | "ticket.list" ->
     ".result.data.items[].ticket_id; .result.data.next_offset; \
      .result.meta.workspace_revision"
@@ -1139,6 +1195,15 @@ let brief method_ =
       let sample =
         if String.equal name "resource.put_text"
         then set sample "title" (Json.string "Recorded notes")
+        else sample
+      in
+      let sample =
+        if String.equal name "search.query"
+        then
+          set
+            (set sample "text" (Json.string "handoff"))
+            "freshness"
+            (Json.string "published")
         else sample
       in
       let sample =

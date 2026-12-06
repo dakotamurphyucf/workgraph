@@ -80,7 +80,7 @@ class PaginationTests(unittest.TestCase):
         self.socket = self.root / "s"
         self.log = (self.root / "daemon.log").open("w")
         self.addCleanup(self.log.close)
-        self.daemon = subprocess.Popen([EXE, "serve", str(self.root / "registry"), str(self.socket)], stdout=subprocess.DEVNULL, stderr=self.log)
+        self.daemon = subprocess.Popen([EXE, "serve", str(self.root / "registry"), str(self.socket), "--history-durability", "durable"], stdout=subprocess.DEVNULL, stderr=self.log)
         self.addCleanup(self.shutdown)
         deadline = time.monotonic()+10
         while time.monotonic() < deadline:

@@ -68,6 +68,196 @@ let append store ~key inputs =
 let current store = Session_store.capture store |> Disk.unwrap
 let ref_ sequence = Session.Event_ref.create ~session ~sequence |> Disk.unwrap
 let count capture = Session_store.Capture.upper_bound capture ~session
+let segment fs root = Eio.Path.(fs / root / "history/journal.v1.wgs")
+
+let rotated_segment fs root number =
+  Eio.Path.(fs / root / sprintf "history/journal.v1.%06d.wgs" number)
+;;
+
+let marker fs root = Eio.Path.(fs / root / "history/journal.v1.json")
+
+let file_size path =
+  Eio.Path.with_open_in path (fun file -> Eio.File.size file |> Optint.Int63.to_int)
+;;
+
+let write_at path offset bytes =
+  Eio.Path.with_open_out ~create:`Never path (fun file ->
+    Eio.File.pwrite_all
+      file
+      ~file_offset:(Optint.Int63.of_int offset)
+      [ Cstruct.of_string bytes ];
+    Eio.File.sync file)
+;;
+
+let segment_append path objects =
+  History_segment.append path ~expected_end:(file_size path) objects
+  |> Disk.unwrap
+  |> ignore
+;;
+
+let batch_object json =
+  let bytes = Json.canonical json in
+  { History_segment.kind = Batch; digest = hash bytes; bytes }
+;;
+
+let blob_object bytes = { History_segment.kind = Blob; digest = hash bytes; bytes }
+
+let captured_batch capture ~fs ~root =
+  let digest = Session_store.Capture.head capture |> Option.value_exn in
+  let location =
+    Session_store.Capture.portable_file
+      capture
+      ~relative:("history/batches/" ^ digest ^ ".json")
+    |> Disk.unwrap
+  in
+  let bytes = Buffer.create 4096 in
+  let actual, _ =
+    File_content.Location.inspect_chunks
+      location
+      ~root:Eio.Path.(fs / root)
+      ~max_bytes:(4 * 1024 * 1024)
+      ~f:(fun _ cstruct -> Buffer.add_string bytes (Cstruct.to_string cstruct))
+    |> Disk.unwrap
+  in
+  assert (String.equal actual digest);
+  Json.parse (Buffer.contents bytes) |> Disk.unwrap
+;;
+
+let%expect_test "rotation preserves pinned reads, exact receipts and sealed boundaries" =
+  with_store (fun _env fs root _store ->
+    let reopen () =
+      Session_store.For_testing.open_existing ~segment_limit_bytes:1 ~fs ~root ~workspace
+    in
+    let store = reopen () |> Disk.unwrap in
+    ignore (create store : Jsonaf.t);
+    let base = segment fs root in
+    let base_end = file_size base in
+    let first_file = rotated_segment fs root 1 in
+    History_segment.create first_file |> Disk.unwrap;
+    let store = reopen () |> Disk.unwrap in
+    printf "empty prepared successor reopened through=%d\n" (current store |> count);
+    let base_head = Session_store.Capture.head (current store) |> Option.value_exn in
+    let marker = marker fs root in
+    let fields =
+      match Json.parse (Disk.read marker) |> Disk.unwrap with
+      | `Object fields -> fields
+      | _ -> failwith "expected a segment marker object"
+    in
+    let authorize head =
+      let seal = Json.obj [ "head", Json.string head; "length", Json.int base_end ] in
+      Disk.replace
+        marker
+        (Json.canonical (Json.obj (("sealed_segments", `Array [ seal ]) :: fields)))
+    in
+    authorize (hash "wrong sealed head");
+    show (reopen ());
+    authorize base_head;
+    let store = reopen () |> Disk.unwrap in
+    printf "empty authorized segment reopened through=%d\n" (current store |> count);
+    let first = input "first" "old" in
+    ignore (append store ~key:"first" [ first ] |> Disk.unwrap : Jsonaf.t);
+    let pinned = current store in
+    let second = input "second" "new" in
+    let pending =
+      Session_store.buffer_append
+        store
+        ~session
+        ~actor
+        ~inputs:[ second ]
+        ~key:"agent:second"
+        ~request_hash:(hash "second")
+        ~available_bytes:Int.max_value
+        ()
+      |> Disk.unwrap
+    in
+    printf
+      "second append pending=%b\n"
+      (String.equal "false" (Json.canonical (Json.field pending "durable")));
+    let plan =
+      Session_store.start_buffered_flush store () |> Disk.unwrap |> Option.value_exn
+    in
+    let persisted = Session_store.Buffered_flush.persist plan in
+    printf "still published through=%d\n" (current store |> count);
+    let read capture sequence =
+      let event = Session_store.Capture.event capture (ref_ sequence) |> Disk.unwrap in
+      Session_store.read_capture_blob
+        capture
+        ~fs
+        ~root
+        (Session_event.payload event)
+        ~offset:0
+        ~length:3
+      |> Disk.unwrap
+      |> fst
+    in
+    printf "pinned payload on sealed segment=%s\n" (read pinned 1);
+    ignore
+      (Session_store.finish_buffered_flush store plan persisted |> Disk.unwrap : bool);
+    let active = rotated_segment fs root 2 in
+    let active_end = file_size active in
+    write_at active active_end "short";
+    let store = reopen () |> Disk.unwrap in
+    let capture = current store in
+    printf
+      "recovered through=%d payloads=%s/%s repaired=%b\n"
+      (count capture)
+      (read capture 1)
+      (read capture 2)
+      (file_size active = active_end);
+    List.iter
+      [ "first", first; "second", second ]
+      ~f:(fun (key, event) ->
+        let receipt = append store ~key [ event ] |> Disk.unwrap in
+        printf "retry %s through=%d\n" key (Json.integer (Json.field receipt "through")));
+    write_at base base_end "extra";
+    show (reopen ());
+    printf "sealed segment retained its extra bytes=%b\n" (file_size base = base_end + 5);
+    Eio.Path.unlink base;
+    show (reopen ()));
+  [%expect
+    {|
+    empty prepared successor reopened through=0
+    Corrupt_store
+    empty authorized segment reopened through=0
+    second append pending=true
+    still published through=1
+    pinned payload on sealed segment=old
+    recovered through=2 payloads=old/new repaired=true
+    retry first through=1
+    retry second through=2
+    Conflict
+    sealed segment retained its extra bytes=true
+    Corrupt_store
+    |}]
+;;
+
+let%expect_test "unexpected successor bytes fence rotation and fail reopen" =
+  with_store (fun _env fs root _store ->
+    let reopen () =
+      Session_store.For_testing.open_existing ~segment_limit_bytes:1 ~fs ~root ~workspace
+    in
+    let store = reopen () |> Disk.unwrap in
+    ignore (create store : Jsonaf.t);
+    let marker = marker fs root in
+    let prior = Disk.read marker in
+    let orphan = rotated_segment fs root 1 in
+    Disk.write_new orphan "uncommitted";
+    show (append store ~key:"blocked" [ input "blocked" "body" ]);
+    show (Session_store.capture store);
+    printf "marker unchanged=%b\n" (String.equal (Disk.read marker) prior);
+    show (reopen ());
+    Eio.Path.unlink orphan;
+    let store = reopen () |> Disk.unwrap in
+    printf "recovered prior prefix=%d\n" (current store |> count));
+  [%expect
+    {|
+    Corrupt_store
+    Outcome_unknown
+    marker unchanged=true
+    Corrupt_store
+    recovered prior prefix=0
+    |}]
+;;
 
 let%expect_test
     "readable history pages pin events and expose clipped text and binary links"
@@ -320,7 +510,7 @@ let%expect_test
 ;;
 
 let%expect_test
-    "fork and archived sessions retain refs, orphan tails ignored, corruption detected"
+    "fork and archived sessions retain refs, short tails repaired, corruption detected"
   =
   with_store (fun _env fs root store ->
     ignore (create store : Jsonaf.t);
@@ -354,11 +544,14 @@ let%expect_test
          ~request_hash:(hash "archive"));
     show (append store ~key:"late" [ input "two" "new" ]);
     show (History_query.get (current store) (ref_ 1));
-    Disk.write_new
-      Eio.Path.(fs / root / "history/batches/orphan.json")
-      "interrupted garbage";
+    let path = segment fs root in
+    let committed_end = file_size path in
+    write_at path committed_end "short";
     let recovered = Session_store.open_existing ~fs ~root ~workspace |> Disk.unwrap in
-    printf "orphan ignored: %d\n" (count (current recovered));
+    printf
+      "short tail repaired=%b, events=%d\n"
+      (file_size path = committed_end)
+      (count (current recovered));
     let ancestor =
       Session_store.capture_at recovered ~head:(Session_store.Capture.head frozen)
       |> Disk.unwrap
@@ -369,9 +562,14 @@ let%expect_test
          (Session_store.Capture.head_bytes frozen)
          (Session_store.Capture.head_bytes ancestor));
     let stored = Session_store.Capture.event frozen (ref_ 1) |> Disk.unwrap in
-    Disk.replace
-      Eio.Path.(fs / root / "blobs" / (Session_event.payload stored).digest)
-      "tampered";
+    let digest = (Session_event.payload stored).digest in
+    let location = ref None in
+    History_segment.scan path ~through:committed_end ~f:(fun objects ->
+      List.iter objects ~f:(fun ((entry : History_segment.location), _) ->
+        if History_segment.equal_kind entry.kind Blob && String.equal entry.digest digest
+        then location := Some entry.offset))
+    |> Disk.unwrap;
+    write_at path (Option.value_exn !location) "X";
     show (Session_store.open_existing ~fs ~root ~workspace));
   [%expect
     {|
@@ -380,25 +578,25 @@ let%expect_test
     ok
     Conflict
     ok
-    orphan ignored: 1
+    short tail repaired=true, events=1
     captured ancestor: true
     Corrupt_store
     |}]
 ;;
 
 let%expect_test
-    "uncertain publication fences owner; restoring authoritative head excludes tail"
+    "segment write failure fences owner and restart accepts only the verified prefix"
   =
   with_store (fun env fs root store ->
     ignore (create store : Jsonaf.t);
-    let history = Filename.concat root "history" in
-    Eio.Process.run (Eio.Stdenv.process_mgr env) [ "chmod"; "500"; history ];
+    let history = Eio.Path.native_exn (segment fs root) in
+    Eio.Process.run (Eio.Stdenv.process_mgr env) [ "chmod"; "400"; history ];
     Exn.protect
       ~f:(fun () ->
         show (append store ~key:"interrupted" [ input "one" "body" ]);
         show (Session_store.capture store))
       ~finally:(fun () ->
-        Eio.Process.run (Eio.Stdenv.process_mgr env) [ "chmod"; "700"; history ]);
+        Eio.Process.run (Eio.Stdenv.process_mgr env) [ "chmod"; "600"; history ]);
     let recovered = Session_store.open_existing ~fs ~root ~workspace |> Disk.unwrap in
     printf "recovered events: %d\n" (count (current recovered));
     show (append recovered ~key:"interrupted" [ input "one" "body" ]);
@@ -535,22 +733,111 @@ let%expect_test "searchable blob must be complete UTF-8, bodies remain opaque" =
     |}]
 ;;
 
-let%expect_test "external journal HEAD changes fence mutation and immutable capture" =
+let%expect_test "external segment replacement fences mutation and immutable capture" =
   with_store (fun _env fs root store ->
     ignore (create store : Jsonaf.t);
-    let before = current store in
-    Disk.replace
-      Eio.Path.(fs / root / "history/HEAD.json")
-      (Session_store.Capture.head_bytes before ^ "\n");
+    let path = segment fs root in
+    Disk.replace path (Disk.read path);
     show (Session_store.capture store);
     show (append store ~key:"stale" [ input "one" "body" ]);
     let recovered = Session_store.open_existing ~fs ~root ~workspace |> Disk.unwrap in
-    printf "recovered external head events: %d\n" (count (current recovered)));
+    printf "recovered exact copy events: %d\n" (count (current recovered)));
   [%expect
     {|
     Conflict
     Outcome_unknown
-    recovered external head events: 0
+    recovered exact copy events: 0
+    |}]
+;;
+
+let%expect_test "portable loose base activates lazily and preserves cold ancestor bytes" =
+  with_store (fun _env source_fs source source_store ->
+    ignore (create source_store : Jsonaf.t);
+    ignore
+      (append source_store ~key:"base" [ input "base" "portable" ] |> Disk.unwrap
+       : Jsonaf.t);
+    let base = current source_store in
+    with_store (fun _env fs root _store ->
+      let history = Eio.Path.(fs / root / "history") in
+      Disk.ensure_directory history;
+      Disk.ensure_directory Eio.Path.(history / "batches");
+      List.iter
+        (Session_store.Capture.portable_files base)
+        ~f:(fun (relative, digest, size) ->
+          let location =
+            Session_store.Capture.portable_file base ~relative |> Disk.unwrap
+          in
+          let actual_digest, actual_size =
+            File_content.Location.copy
+              location
+              ~root:Eio.Path.(source_fs / source)
+              ~dst:Eio.Path.(fs / root / relative)
+              ~max_bytes:4096
+            |> Disk.unwrap
+          in
+          assert (String.equal actual_digest digest && actual_size = size));
+      let head_bytes = Session_store.Capture.head_bytes base in
+      Disk.write_new Eio.Path.(history / "HEAD.json") head_bytes;
+      let reopen () = Session_store.open_existing ~fs ~root ~workspace |> Disk.unwrap in
+      let migrated = reopen () in
+      printf
+        "read-only base open leaves segment absent=%b\n"
+        (match Eio.Path.kind ~follow:false (segment fs root) with
+         | `Not_found -> true
+         | _ -> false);
+      let exact_base =
+        append migrated ~key:"base" [ input "base" "portable" ] |> Disk.unwrap
+      in
+      printf
+        "base exact retry through=%d\n"
+        (Json.field exact_base "through" |> Json.integer);
+      let native =
+        append migrated ~key:"native" [ input "native" "segmented" ] |> Disk.unwrap
+      in
+      printf "native suffix through=%d\n" (Json.field native "through" |> Json.integer);
+      let native_head = Session_store.last_committed_head migrated in
+      for index = 1 to 9 do
+        let id = "later-" ^ Int.to_string index in
+        ignore (append migrated ~key:id [ input id id ] |> Disk.unwrap : Jsonaf.t)
+      done;
+      let recovered = reopen () in
+      printf
+        "loose base HEAD unchanged=%b\n"
+        (String.equal head_bytes (Disk.read Eio.Path.(history / "HEAD.json")));
+      let live = current recovered in
+      assert (Option.is_none (Session_store.Capture.recent_capture live native_head));
+      let cold =
+        Session_store.resolve_capture live ~fs ~root ~head:native_head |> Disk.unwrap
+      in
+      let read sequence length =
+        let event = Session_store.Capture.event cold (ref_ sequence) |> Disk.unwrap in
+        Session_store.read_capture_blob
+          cold
+          ~fs
+          ~root
+          (Session_event.payload event)
+          ~offset:0
+          ~length
+        |> Disk.unwrap
+        |> fst
+      in
+      printf "cold head through=%d payloads=%s/%s\n" (count cold) (read 1 8) (read 2 9);
+      let planning_bytes =
+        Session_store.inline_blob_for_planning recovered ~digest:(hash "segmented")
+        |> Disk.unwrap
+      in
+      printf "segment-only bytes for planning=%s\n" (Option.value_exn planning_bytes);
+      Eio.Path.unlink (segment fs root);
+      show (Session_store.open_existing ~fs ~root ~workspace)));
+  [%expect
+    {|
+    read-only base open leaves segment absent=true
+    base exact retry through=1
+    native suffix through=2
+    loose base HEAD unchanged=true
+    cold head through=2 payloads=portable/segmented
+    segment-only bytes for planning=segmented
+    Corrupt_store
     |}]
 ;;
 
@@ -648,68 +935,83 @@ let%expect_test "search snippets remain UTF-8 when stream reads split a scalar" 
     |}]
 ;;
 
-let%expect_test "recovery rejects searchable blobs that violate UTF-8 semantics" =
-  with_store (fun _env fs root store ->
-    ignore (create store : Jsonaf.t);
-    let previous = current store |> Session_store.Capture.head in
-    let bytes = "\255" in
-    let blob =
-      Session_event.Blob_ref.create ~digest:(Json.hash bytes) ~size_bytes:1 |> Disk.unwrap
-    in
-    Disk.write_new Eio.Path.(fs / root / "blobs" / blob.digest) bytes;
-    let input =
-      Session_event.Input.create
-        ~client_id:"invalid-text"
-        ~role:"assistant"
-        ~kind:"message"
-        ~phase:"completed"
-        ~payload:(Blob blob)
-        ~searchable_text:(Blob blob)
-        ~attachments:[]
-        ()
-      |> Disk.unwrap
-    in
-    let event =
-      Session_event.commit input ~ref_:(ref_ 1) ~actor ~run:None ~install:(fun _ -> blob)
-    in
-    let batch =
-      History_storage.Batch.create
-        ~workspace
-        ~sequence:2
-        ~previous
-        ~key:"agent:invalid-text"
-        ~request_hash:(hash "invalid-text")
-        ~change:
-          (Json.obj
-             [ "kind", Json.string "append"
-             ; "session_id", Session_id.jsonaf_of_t session
-             ; "actor", Id.Actor.jsonaf_of_t actor
-             ; "run", `Null
-             ; "committed_at_unix_ms", `Null
-             ; "events", `Array [ Session_event.to_json event ]
-             ])
-        ~response:
-          (Json.obj
-             [ "durable", `True
-             ; "session_id", Session_id.jsonaf_of_t session
-             ; "through", Json.int 1
-             ; "events", `Array [ Session.Event_ref.to_json (ref_ 1) ]
-             ])
-      |> Disk.unwrap
-      |> History_storage.Batch.to_json
-      |> Json.canonical
-    in
-    let digest = hash batch in
-    Disk.write_new Eio.Path.(fs / root / "history/batches" / (digest ^ ".json")) batch;
-    let head =
-      History_storage.Head.create ~workspace ~sequence:2 ~digest:(Some digest)
-      |> Disk.unwrap
-      |> History_storage.Head.to_json
-      |> Json.canonical
-    in
-    Disk.replace Eio.Path.(fs / root / "history/HEAD.json") head;
-    show (Session_store.open_existing ~fs ~root ~workspace));
-  [%expect {| Invalid_argument |}]
+let%expect_test "recovery checks searchable text and reference sizes across frames" =
+  let replay ~earlier ~size_bytes bytes =
+    with_store (fun _env fs root store ->
+      ignore (create store : Jsonaf.t);
+      if earlier
+      then
+        ignore
+          (append store ~key:"opaque" [ input ~text:"already searchable" "opaque" bytes ]
+           |> Disk.unwrap
+           : Jsonaf.t);
+      let prior = current store in
+      let sequence = count prior + 1 in
+      let blob =
+        Session_event.Blob_ref.create ~digest:(Json.hash bytes) ~size_bytes |> Disk.unwrap
+      in
+      let input =
+        Session_event.Input.create
+          ~client_id:"referenced-text"
+          ~role:"assistant"
+          ~kind:"message"
+          ~phase:"completed"
+          ~payload:(Blob blob)
+          ~searchable_text:(Blob blob)
+          ~attachments:[]
+          ()
+        |> Disk.unwrap
+      in
+      let event =
+        Session_event.commit
+          input
+          ~ref_:(ref_ sequence)
+          ~actor
+          ~run:None
+          ~install:(fun _ -> blob)
+      in
+      let batch =
+        History_storage.Batch.create
+          ~workspace
+          ~sequence:(Session_store.Capture.sequence prior + 1)
+          ~previous:(Session_store.Capture.head prior)
+          ~key:"agent:referenced-text"
+          ~request_hash:(hash "referenced-text")
+          ~change:
+            (Json.obj
+               [ "kind", Json.string "append"
+               ; "session_id", Session_id.jsonaf_of_t session
+               ; "actor", Id.Actor.jsonaf_of_t actor
+               ; "run", `Null
+               ; "committed_at_unix_ms", `Null
+               ; "events", `Array [ Session_event.to_json event ]
+               ])
+          ~response:
+            (Json.obj
+               [ "durable", `True
+               ; "session_id", Session_id.jsonaf_of_t session
+               ; "through", Json.int sequence
+               ; "events", `Array [ Session.Event_ref.to_json (ref_ sequence) ]
+               ])
+        |> Disk.unwrap
+        |> History_storage.Batch.to_json
+      in
+      segment_append
+        (segment fs root)
+        (batch_object batch :: (if earlier then [] else [ blob_object bytes ]));
+      show (Session_store.open_existing ~fs ~root ~workspace))
+  in
+  replay ~earlier:false ~size_bytes:1 "\255";
+  replay ~earlier:true ~size_bytes:1 "\255";
+  replay ~earlier:true ~size_bytes:2 "é";
+  replay ~earlier:true ~size_bytes:1 "é";
+  [%expect
+    {|
+    Invalid_argument
+    Invalid_argument
+    ok
+    Corrupt_store
+    |}]
 ;;
 
 let%expect_test "rehashed history batches cannot forge attribution or durable receipts" =
@@ -720,12 +1022,7 @@ let%expect_test "rehashed history batches cannot forge attribution or durable re
   in
   with_store (fun _env fs root store ->
     ignore (create store : Jsonaf.t);
-    let batch capture =
-      let digest = Session_store.Capture.head capture |> Option.value_exn in
-      Disk.read Eio.Path.(fs / root / "history/batches" / (digest ^ ".json"))
-      |> Json.parse
-      |> Disk.unwrap
-    in
+    let batch capture = captured_batch capture ~fs ~root in
     let created = current store |> batch in
     ignore
       (append store ~key:"append" [ input "one" "first"; input "two" "second" ]
@@ -778,21 +1075,25 @@ let%expect_test "rehashed history batches cannot forge attribution or durable re
       ]
     in
     List.iter cases ~f:(fun (label, json) ->
-      let bytes = Json.canonical json in
-      let digest = hash bytes in
-      Disk.write_new Eio.Path.(fs / root / "history/batches" / (digest ^ ".json")) bytes;
-      let head =
-        History_storage.Head.create
-          ~workspace
-          ~sequence:(Json.integer (Json.field json "sequence"))
-          ~digest:(Some digest)
-        |> Disk.unwrap
-        |> History_storage.Head.to_json
-        |> Json.canonical
-      in
-      Disk.replace Eio.Path.(fs / root / "history/HEAD.json") head;
-      printf "%s: " label;
-      show (Session_store.open_existing ~fs ~root ~workspace)));
+      with_store (fun _env target_fs target _store ->
+        Disk.ensure_directory Eio.Path.(target_fs / target / "history");
+        Disk.write_new (marker target_fs target) (Disk.read (marker fs root));
+        let path = segment target_fs target in
+        History_segment.create path |> Disk.unwrap;
+        let sequence = Json.integer (Json.field json "sequence") in
+        if sequence > 1 then segment_append path [ batch_object created ];
+        if sequence > 2
+        then
+          segment_append
+            path
+            [ batch_object appended; blob_object "first"; blob_object "second" ];
+        let objects =
+          batch_object json
+          :: (if sequence = 2 then [ blob_object "first"; blob_object "second" ] else [])
+        in
+        segment_append path objects;
+        printf "%s: " label;
+        show (Session_store.open_existing ~fs:target_fs ~root:target ~workspace))));
   [%expect
     {|
     create metadata: Corrupt_store

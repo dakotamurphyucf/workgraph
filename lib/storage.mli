@@ -3,15 +3,22 @@ open Core
 (** Current portable canonical file schemas. Readers reject unknown fields and
     versions before replay. Constructors validate exactly the same invariants as
     readers. JSON integers are canonical nonnegative signed-int64 decimal strings;
-    this profile additionally bounds sequences to 100000. *)
+    planning positions additionally observe a storage safety ceiling. *)
 module Descriptor : sig
   type t
 
   val create : workspace:Id.Workspace.t -> name:string -> (t, Problem.t) Result.t
   val of_json : Jsonaf.t -> (t, Problem.t) Result.t
+
+  (** Validate the released Workgraph 0.8.3 descriptor for upgrade or restore.
+      Format 6 has no capacity field and uses the default limits. *)
+  val released_v6_of_json : Jsonaf.t -> (t, Problem.t) Result.t
+
   val to_json : t -> Jsonaf.t
   val workspace : t -> Id.Workspace.t
   val name : t -> string
+  val capacity : t -> Admission.Profile.t
+  val with_capacity : t -> Admission.Profile.t -> t
 end
 
 module Head : sig

@@ -86,141 +86,160 @@ def passed(case, receipt=None):
 
 def planning_cases(probe, root):
     payload = b"interrupted resource publication"
+    filename = "planning.journal.v1.wgs"
     reference = root / "planning-reference"
     assert probe.ok("create", reference) == {}
+    assert probe.ok("seed", reference)["workspace_revision"] == "1"
     receipt = probe.ok("commit", reference)
-    assert receipt["durable"] and receipt["workspace_revision"] == "1"
-    [reference_tx] = files(reference, "transactions")
+    assert receipt["durable"] and receipt["workspace_revision"] == "2"
+    complete_reference = (reference / filename).read_bytes()
+    base_head = (reference / "HEAD.json").read_bytes()
+    assert probe.ok("open", reference) == receipt
+    assert not files(reference, "transactions") and not files(reference, "blobs")
 
-    for case, retry in (
-        ("blob", "commit"), ("blob-reference", "publish"),
-        ("transaction", "commit"), ("head", "commit"),
-    ):
-        workspace = root / f"planning-{case}"
+    for corruption in ("torn", "complete-corrupt"):
+        workspace = root / f"planning-{corruption}"
         assert probe.ok("create", workspace) == {}
-        head = workspace / "HEAD.json"
-        previous = head.read_bytes()
-        if case == "head":
-            assert probe.run("commit", workspace, Fault("rename", head, "after", "exit")) == ""
-            published = head.read_bytes()
-            assert published != previous
-            probe.fails("open", workspace, Fault("directory_sync", workspace))
-            assert head.read_bytes() == published
-        else:
-            if case in ("blob", "blob-reference"):
-                target = workspace / "blobs" / digest(payload)
-                expected = payload
-            else:
-                target = workspace / "transactions" / reference_tx.name
-                expected = reference_tx.read_bytes()
-            probe.fails("commit", workspace, Fault("rename", target, "after"))
-            assert target.read_bytes() == expected and head.read_bytes() == previous
+        assert probe.ok("seed", workspace)["workspace_revision"] == "1"
+        segment = workspace / filename
+        prefix = segment.read_bytes()
+        probe.fails("commit", workspace, Fault("file_sync", segment), error="Outcome_unknown")
+        complete = segment.read_bytes()
+        assert complete == complete_reference and complete.startswith(prefix)
+        if corruption == "torn":
+            segment.write_bytes(complete[:len(prefix) + 60])
             assert probe.ok("open", workspace) is None
-            target.chmod(0o400)
-            for fault in (Fault("file_sync", target), Fault("directory_sync", target.parent)):
-                probe.fails(retry, workspace, fault)
-                assert head.read_bytes() == previous and target.read_bytes() == expected
-                assert probe.ok("open", workspace) is None
-            assert probe.ok(retry, workspace) == receipt
+            assert segment.read_bytes() == prefix
+        else:
+            damaged = bytearray(complete)
+            damaged[-9] ^= 1
+            segment.write_bytes(damaged)
+            probe.fails("open", workspace, error="Corrupt_store")
+            assert segment.read_bytes() == damaged
+            segment.write_bytes(complete)
+            assert probe.ok("open", workspace) == receipt
+        assert probe.ok("commit", workspace) == receipt
         assert probe.ok("open", workspace) == receipt
-        [transaction] = files(workspace, "transactions")
-        [blob] = files(workspace, "blobs")
-        assert transaction.read_bytes() == reference_tx.read_bytes()
-        assert blob.read_bytes() == payload
-        assert head.read_bytes() == (reference / "HEAD.json").read_bytes()
-        passed(f"planning:{case}", receipt)
+        assert segment.read_bytes() == complete_reference
+        assert (workspace / "HEAD.json").read_bytes() == base_head
+        passed(f"planning:{corruption}", receipt)
 
-    for case, relative, name in (
-        ("blob", "blobs", digest(payload)),
-        ("transaction", "transactions", reference_tx.name),
-    ):
-        workspace = root / f"planning-invalid-{case}"
-        assert probe.ok("create", workspace) == {}
-        head = workspace / "HEAD.json"
-        previous = head.read_bytes()
-        target = workspace / relative / name
-        target.write_bytes(b"corrupt interrupted publication")
-        probe.fails("commit", workspace, error="Corrupt_store")
-        assert head.read_bytes() == previous and probe.ok("open", workspace) is None
-        passed(f"planning:invalid-{case}")
+    workspace = root / "planning-activation"
+    assert probe.ok("create", workspace) == {}
+    marker = workspace / "planning.journal.v1.json"
+    assert probe.run("commit", workspace, Fault("rename", marker, "after", "exit")) == ""
+    assert marker.is_file() and (workspace / filename).stat().st_size == 0
+    assert probe.ok("open", workspace) is None
+    activated = probe.ok("commit", workspace)
+    assert activated["durable"] and activated["workspace_revision"] == "1"
+    assert probe.ok("open", workspace) == activated
+    passed("planning:activation", activated)
+
+    workspace = root / "planning-loose-adoption"
+    assert probe.ok("create", workspace) == {}
+    target = workspace / "blobs" / digest(payload)
+    target.write_bytes(payload)
+    target.chmod(0o400)
+    for fault in (Fault("file_sync", target), Fault("directory_sync", target.parent)):
+        probe.fails("publish", workspace, fault)
+        assert target.read_bytes() == payload and probe.ok("open", workspace) is None
+        assert not (workspace / filename).exists()
+    adopted = probe.ok("publish", workspace)
+    assert adopted["durable"] and adopted["workspace_revision"] == "1"
+    assert probe.ok("open", workspace) == adopted
+    passed("planning:loose-adoption", adopted)
+
+    workspace = root / "planning-invalid-loose-blob"
+    assert probe.ok("create", workspace) == {}
+    target = workspace / "blobs" / digest(payload)
+    target.write_bytes(b"corrupt interrupted publication")
+    probe.fails("publish", workspace, error="Corrupt_store")
+    assert not (workspace / filename).exists() and probe.ok("open", workspace) is None
+    passed("planning:invalid-loose-blob")
 
 
 def setup_history(probe, workspace):
     assert probe.ok("create", workspace) == {}
     assert probe.ok("h_create", workspace)["durable"]
     assert probe.ok("h_open", workspace) is None
-    head = workspace / "history" / "HEAD.json"
-    return head, head.read_bytes()
+    segment = workspace / "history/journal.v1.wgs"
+    return segment, segment.read_bytes()
 
 
 def check_history_receipt(probe, operation, workspace):
+    segment = workspace / "history/journal.v1.wgs"
+    published = segment.read_bytes()
     receipt = probe.ok("h_open", workspace)
     assert receipt["durable"] and receipt["through"] == "1" and len(receipt["events"]) == 1
     assert probe.ok(operation, workspace) == receipt
-    assert len(files(workspace, "history/batches")) == 2
+    assert segment.read_bytes() == published
     return receipt
 
 
 def history_cases(probe, root):
     payload = b"inherited history needle payload"
+    workspace = root / "history-inline"
+    segment, previous = setup_history(probe, workspace)
+    probe.fails("h_inline", workspace, Fault("write", segment))
+    assert segment.read_bytes() == previous and probe.ok("h_open", workspace) is None
+    receipt = probe.ok("h_inline", workspace)
+    assert check_history_receipt(probe, "h_inline", workspace) == receipt
+    assert segment.read_bytes().startswith(previous)
+    passed("history:inline", receipt)
+
     for case, operation in (
-        ("inline", "h_inline"),
-        ("payload-ref", "h_ref"),
-        ("searchable-ref", "h_search"),
+        ("payload-ref", "h_ref"), ("searchable-ref", "h_search"),
         ("attachment-ref", "h_attachment"),
     ):
         workspace = root / f"history-{case}"
-        head, previous = setup_history(probe, workspace)
+        segment, previous = setup_history(probe, workspace)
         target = workspace / "blobs" / digest(payload)
-        file_fault = Fault("file_sync", target)
-        probe.fails("h_inline", workspace, file_fault)
-        assert target.read_bytes() == payload and head.read_bytes() == previous
+        # A complete-looking orphan can be left by an interrupted resource write.
+        target.write_bytes(payload)
         target.chmod(0o400)
-        probe.fails(operation, workspace, file_fault)
-        assert head.read_bytes() == previous and probe.ok("h_open", workspace) is None
-        if case == "inline":
-            # The first blob-directory sync here belongs to the orphan payload.
-            probe.fails(operation, workspace, Fault("directory_sync", target.parent))
-            assert head.read_bytes() == previous and probe.ok("h_open", workspace) is None
+        for fault in (Fault("file_sync", target), Fault("directory_sync", target.parent)):
+            probe.fails(operation, workspace, fault)
+            assert segment.read_bytes() == previous and probe.ok("h_open", workspace) is None
         receipt = probe.ok(operation, workspace)
         assert check_history_receipt(probe, operation, workspace) == receipt
         assert target.read_bytes() == payload
         passed(f"history:{case}", receipt)
 
-    workspace = root / "history-batch"
-    head, previous = setup_history(probe, workspace)
-    [old_batch] = files(workspace, "history/batches")
-    directory_fault = Fault("directory_sync", old_batch.parent)
-    probe.fails("h_inline", workspace, directory_fault)
-    [pending_batch] = set(files(workspace, "history/batches")) - {old_batch}
-    pending = pending_batch.read_bytes()
-    for fault in (Fault("file_sync", pending_batch), directory_fault):
-        probe.fails("h_inline", workspace, fault)
-        assert head.read_bytes() == previous and probe.ok("h_open", workspace) is None
-        assert pending_batch.read_bytes() == pending
-    pending_batch.write_bytes(b"corrupt interrupted batch")
-    probe.fails("h_inline", workspace, error="Corrupt_store")
-    assert head.read_bytes() == previous and probe.ok("h_open", workspace) is None
-    pending_batch.write_bytes(pending)
+    workspace = root / "history-torn-frame"
+    segment, previous = setup_history(probe, workspace)
+    probe.fails("h_inline", workspace, Fault("file_sync", segment))
+    candidate = segment.read_bytes()
+    assert candidate.startswith(previous) and len(candidate) > len(previous) + 60
+    segment.write_bytes(candidate[:len(previous) + 60])
+    assert probe.ok("h_open", workspace) is None
+    assert segment.read_bytes() == previous
     receipt = probe.ok("h_inline", workspace)
     assert check_history_receipt(probe, "h_inline", workspace) == receipt
-    assert pending_batch.read_bytes() == pending
-    passed("history:batch", receipt)
+    assert segment.read_bytes() == candidate
+    passed("history:torn-frame", receipt)
 
-    workspace = root / "history-head"
-    head, previous = setup_history(probe, workspace)
-    assert probe.run("h_inline", workspace, Fault("rename", head, "after", "exit")) == ""
-    published = head.read_bytes()
-    assert published != previous
-    probe.fails("h_open", workspace, Fault("directory_sync", head.parent))
-    assert head.read_bytes() == published
-    passed("history:head", check_history_receipt(probe, "h_inline", workspace))
+    workspace = root / "history-sync"
+    segment, previous = setup_history(probe, workspace)
+    assert probe.run("h_inline", workspace, Fault("file_sync", segment, "after", "exit")) == ""
+    published = segment.read_bytes()
+    assert published.startswith(previous) and published != previous
+    probe.fails("h_open", workspace, Fault("file_sync", segment))
+    assert segment.read_bytes() == published
+    # A complete frame with damaged bytes must not be treated as a torn suffix.
+    damaged = bytearray(published)
+    damaged[-9] ^= 1
+    segment.write_bytes(damaged)
+    probe.fails("h_open", workspace, error="Corrupt_store")
+    assert segment.read_bytes() == damaged
+    segment.write_bytes(published)
+    passed("history:sync", check_history_receipt(probe, "h_inline", workspace))
 
     workspace = root / "history-directory"
     assert probe.ok("create", workspace) == {}
     directory_fault = Fault("directory_sync", workspace)
     probe.fails("h_create", workspace, directory_fault)
-    assert (workspace / "history").is_dir() and not (workspace / "history/HEAD.json").exists()
+    assert (workspace / "history").is_dir()
+    assert not (workspace / "history/journal.v1.json").exists()
     probe.fails("h_open", workspace, directory_fault)
     assert probe.ok("h_create", workspace)["durable"]
     receipt = probe.ok("h_inline", workspace)
@@ -228,17 +247,60 @@ def history_cases(probe, root):
     passed("history:directory", receipt)
 
     workspace = root / "history-committed-reference"
-    setup_history(probe, workspace)
+    segment, _ = setup_history(probe, workspace)
     assert probe.ok("h_inline", workspace)["durable"]
     assert probe.ok("h_fork", workspace)["durable"]
     target = workspace / "blobs" / digest(payload)
-    # The same committed digest backs the inherited payload, searchable text
-    # and an attachment. A committed immutable blob needs no per-use sync.
+    # One committed segment extent backs payload, searchable text and attachment.
+    # Its logical digest remains available without a loose per-use sync.
     receipt = probe.ok("h_inherit", workspace, Fault("file_sync", target))
     assert receipt["through"] == "1" and receipt["durable"]
+    published = segment.read_bytes()
     assert probe.ok("h_open_child", workspace) == receipt
-    assert target.read_bytes() == payload and len(files(workspace, "history/batches")) == 4
+    assert probe.ok("h_inherit", workspace) == receipt
+    assert segment.read_bytes() == published
     passed("history:committed-reference", receipt)
+
+    # Native-only content can be adopted by a planning resource. A failure
+    # publishing the materialized copy must leave the planning HEAD untouched.
+    assert not target.exists()
+    old_planning_head = (workspace / "HEAD.json").read_bytes()
+    probe.fails("publish-history-blob", workspace, Fault("directory_sync", target.parent))
+    assert (workspace / "HEAD.json").read_bytes() == old_planning_head
+    assert probe.ok("open", workspace) is None
+    adoption = probe.ok("publish-history-blob", workspace)
+    assert adoption["durable"] and target.read_bytes() == payload
+    assert segment.read_bytes() == published and probe.ok("open", workspace) == adoption
+    passed("planning:adopt-native-history-blob", adoption)
+
+
+def rotation_cases(probe, root):
+    cases = (
+        ("prepare", "file_sync", "journal.v1.000001.wgs", "after", False),
+        ("authorize", "rename", "journal.v1.json", "after", False),
+        ("append", "write", "journal.v1.000001.wgs", "after", True),
+    )
+    for name, phase, filename, when, complete_frame in cases:
+        workspace = root / f"history-rotation-{name}"
+        sealed, old = setup_history(probe, workspace)
+        successor = sealed.parent / "journal.v1.000001.wgs"
+        if complete_frame:
+            # Start from an empty prepared successor so the intercepted
+            # write is the frame, even on a backend that issues empty writes.
+            successor.touch()
+        fault = Fault(phase, sealed.parent / filename, when, "exit")
+        assert probe.run("h_rotate", workspace, fault) == ""
+        prior = probe.ok("h_open", workspace)
+        assert (prior is not None) == complete_frame
+        receipt = probe.ok("h_rotate", workspace)
+        assert receipt["durable"] and receipt["through"] == "1"
+        if complete_frame:
+            assert receipt == prior
+        size = successor.stat().st_size
+        assert size > 0 and sealed.read_bytes() == old
+        assert probe.ok("h_rotate", workspace) == receipt
+        assert successor.stat().st_size == size
+        passed(f"history:rotation-{name}", receipt)
 
 
 def main():
@@ -247,6 +309,7 @@ def main():
     probe = Probe(executable, shim)
     planning_cases(probe, root)
     history_cases(probe, root)
+    rotation_cases(probe, root)
 
 
 if __name__ == "__main__":

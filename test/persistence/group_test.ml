@@ -63,12 +63,19 @@ let equal_responses expected actual =
     (List.map actual ~f:Json.canonical)
 ;;
 
-let%expect_test "group adopts an exact orphan without replacing its payload" =
+let segment ~fs ~root = Eio.Path.(fs / root / Planning_journal.segment_name)
+
+let segment_frames segment =
+  let frames = ref [] in
+  let through = (Eio.Path.stat ~follow:false segment).size |> Optint.Int63.to_int in
+  History_segment.scan segment ~through ~f:(fun frame -> frames := frame :: !frames) |> ok;
+  List.rev !frames
+;;
+
+let%expect_test "recovery discards a partial group and retries its exact receipts" =
   with_directory (fun ~sw ~fs ~base ->
-    let reference = base ^ "/reference" in
-    let target = base ^ "/target" in
-    create ~fs ~root:reference;
-    create ~fs ~root:target;
+    let root = base ^ "/workspace" in
+    create ~fs ~root;
     let commit_two store state =
       let first = prepare state (comment "first" "First") in
       let second =
@@ -81,38 +88,24 @@ let%expect_test "group adopts an exact orphan without replacing its payload" =
       Store.commit_group store group |> ok;
       [ first_response; second_response ]
     in
-    let expected = with_store ~sw ~fs ~root:reference commit_two in
-    let reference_transactions = Eio.Path.(fs / reference / "transactions") in
-    let filenames =
-      Eio.Path.read_dir reference_transactions |> List.sort ~compare:String.compare
-    in
-    let first_file, second_file =
-      match filenames with
-      | [ first; second ] -> first, second
-      | _ -> failwith "expected exactly two reference transactions"
-    in
-    let orphan = Eio.Path.(fs / target / "transactions" / first_file) in
-    Eio.Path.save
-      ~create:(`Exclusive 0o600)
-      orphan
-      (Disk.read Eio.Path.(reference_transactions / first_file));
-    let inode () = (Eio.Path.stat ~follow:false orphan).ino in
-    let orphan_inode = inode () in
-    with_store ~sw ~fs ~root:target (fun store state ->
+    let expected = with_store ~sw ~fs ~root commit_two in
+    let segment = segment ~fs ~root in
+    let complete = Disk.read segment in
+    let inode () = (Eio.Path.stat ~follow:false segment).ino in
+    let original_inode = inode () in
+    Eio.Path.with_open_out segment ~create:`Never (fun file ->
+      Eio.File.truncate file (Optint.Int63.of_int 60));
+    with_store ~sw ~fs ~root (fun store state ->
       print_s [%sexp (State.revision state : int)];
       print_s
         [%sexp
           (Option.is_none (Store.lookup_receipt store ~key:(key "first") |> ok) : bool)];
+      print_s [%sexp (String.is_empty (Disk.read segment) : bool)];
       let actual = commit_two store state in
       print_s [%sexp (equal_responses expected actual : bool)];
-      print_s [%sexp (Int64.equal orphan_inode (inode ()) : bool)]);
-    print_s
-      [%sexp
-        (String.equal
-           (Disk.read Eio.Path.(reference_transactions / second_file))
-           (Disk.read Eio.Path.(fs / target / "transactions" / second_file))
-         : bool)];
-    with_store ~sw ~fs ~root:target (fun store state ->
+      print_s [%sexp (Int64.equal original_inode (inode ()) : bool)]);
+    print_s [%sexp (String.equal complete (Disk.read segment) : bool)];
+    with_store ~sw ~fs ~root (fun store state ->
       print_s [%sexp (State.revision state : int)];
       let actual =
         List.map [ "first"; "second" ] ~f:(fun name ->
@@ -129,6 +122,7 @@ let%expect_test "group adopts an exact orphan without replacing its payload" =
     true
     true
     true
+    true
     2
     true
     |}]
@@ -141,7 +135,7 @@ let%expect_test "group bounds count and actual canonical bytes" =
     with_store ~sw ~fs ~root (fun store state ->
       let start = Store.begin_commit_group store |> ok in
       let full, candidate =
-        List.init 16 ~f:Int.to_string
+        List.init 64 ~f:Int.to_string
         |> List.fold ~init:(start, state) ~f:(fun (group, state) name ->
           let id = "small-" ^ name in
           let prepared = prepare state (comment id "Small") in
@@ -160,7 +154,7 @@ let%expect_test "group bounds count and actual canonical bytes" =
              (add full "extra" (prepare candidate (comment "extra" "Small")))
            : bool)];
       (* Each member has 1.25 MiB of input text. Escaping its quotes almost
-         doubles that size in the transaction file. *)
+         doubles that size in the canonical transaction. *)
       let large_commands prefix =
         let body = String.make 65_536 '"' in
         Domain_command.Batch
@@ -176,11 +170,12 @@ let%expect_test "group bounds count and actual canonical bytes" =
         add (Store.begin_commit_group store |> ok) "second" second |> require_added
       in
       Store.commit_group store next_group |> ok;
-      let transactions = Eio.Path.(fs / root / "transactions") in
       let encoded_sizes =
-        Eio.Path.read_dir transactions
-        |> List.map ~f:(fun name ->
-          String.length (Disk.read Eio.Path.(transactions / name)))
+        segment_frames (segment ~fs ~root)
+        |> List.concat_map ~f:(function
+          | [ (entry, bytes) ] when History_segment.equal_kind entry.kind Batch ->
+            [ String.length bytes ]
+          | _ -> failwith "expected one transaction per frame")
       in
       let limit = 4 * 1024 * 1024 in
       print_s [%sexp (List.for_all encoded_sizes ~f:(fun size -> size <= limit) : bool)];
@@ -193,6 +188,83 @@ let%expect_test "group bounds count and actual canonical bytes" =
     true
     true
     true
+    |}]
+;;
+
+let%expect_test "one frame retains mixed planning receipts and deduplicates blob bytes" =
+  with_directory (fun ~sw ~fs ~base ->
+    let root = base ^ "/workspace" in
+    create ~fs ~root;
+    let resource id expected_revision text =
+      Domain_command.Resource_put
+        { id = Id.Resource.of_string id |> ok
+        ; expected_revision
+        ; title = Some "Fixture"
+        ; text
+        ; filename = None
+        ; mime_type = None
+        }
+    in
+    let first = "first resource version" in
+    let second = "second resource version" in
+    let members =
+      [ "original", resource "document" 0 first
+      ; "discussion", comment "discussion" "Fixture"
+      ; "update", resource "document" 1 second
+      ; "copy", resource "copy" 0 first
+      ]
+    in
+    let receipts =
+      with_store ~sw ~fs ~root (fun store state ->
+        let start = Store.begin_commit_group store |> ok in
+        let (group, _), receipts =
+          List.fold_map
+            members
+            ~init:(start, state)
+            ~f:(fun (group, candidate) (name, command) ->
+              let prepared = prepare candidate command in
+              let group, response = add group name prepared |> require_added in
+              (group, State.candidate prepared), response)
+        in
+        Store.commit_group store group |> ok;
+        receipts)
+    in
+    let frame =
+      match segment_frames (segment ~fs ~root) with
+      | [ frame ] -> frame
+      | _ -> failwith "expected a single mixed planning frame"
+    in
+    let transactions, blobs =
+      List.partition_map frame ~f:(fun ((entry : History_segment.location), bytes) ->
+        match entry.kind with
+        | Batch -> First (Json.parse bytes |> ok)
+        | Blob -> Second bytes)
+    in
+    print_s
+      [%sexp
+        (List.map transactions ~f:(fun record ->
+           Json.field record "sequence" |> Json.integer)
+         : int list)];
+    print_s [%sexp (List.sort blobs ~compare:String.compare : string list)];
+    with_store ~sw ~fs ~root (fun store state ->
+      print_s [%sexp (State.revision state : int)];
+      let recovered =
+        List.map members ~f:(fun (name, _) ->
+          let receipt =
+            Store.lookup_receipt store ~key:(key name) |> ok |> Option.value_exn
+          in
+          receipt.response)
+      in
+      print_s [%sexp (equal_responses receipts recovered : bool)];
+      let read text = Store.read_blob store ~digest:(Json.hash text) |> ok in
+      print_s [%sexp (List.map [ first; second ] ~f:read : string list)]));
+  [%expect
+    {|
+    (1 2 3 4)
+    ("first resource version" "second resource version")
+    4
+    true
+    ("first resource version" "second resource version")
     |}]
 ;;
 
@@ -215,5 +287,32 @@ let%expect_test "a singleton probes replaced storage even for a stale candidate"
     {|
     Corrupt_store
     Outcome_unknown
+    |}]
+;;
+
+let%expect_test "a replacement active segment fences a fresh planning commit" =
+  with_directory (fun ~sw ~fs ~base ->
+    let root = base ^ "/workspace" in
+    create ~fs ~root;
+    with_store ~sw ~fs ~root (fun store state ->
+      let commit name prepared =
+        Store.commit store ~prepared ~key:(key name) ~request_hash:(Json.hash name)
+      in
+      let first = prepare state (comment "first" "Original") in
+      commit "first" first |> ok |> ignore;
+      let active = segment ~fs ~root in
+      let displaced = Eio.Path.(fs / root / "displaced-segment") in
+      let published = Disk.read active in
+      Eio.Path.rename active displaced;
+      Eio.Path.symlink ~link_to:"displaced-segment" active;
+      let fresh = prepare (State.candidate first) (comment "fresh" "Fresh") in
+      print_endline (outcome (commit "fresh" fresh));
+      print_endline (outcome (Store.lookup_receipt store ~key:(key "first")));
+      print_s [%sexp (String.equal (Disk.read displaced) published : bool)]));
+  [%expect
+    {|
+    Outcome_unknown
+    Outcome_unknown
+    true
     |}]
 ;;

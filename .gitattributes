@@ -2,3 +2,5 @@
 *.png binary
 *.gz binary
 *.rpm binary
+# Unified diffs prefix blank context lines with one space.
+*.patch whitespace=-blank-at-eol

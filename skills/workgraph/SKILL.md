@@ -9,11 +9,11 @@ This source skill targets the Workgraph **0.9.0 package**, whose daemon
 application API remains **0.7**. Use the matching supplied executable on macOS or
 Linux; the API number alone does not establish package compatibility. State operations
 also need a Unix socket service, reachable locally or through a configured SSH
-endpoint. Discovery and help work offline. Shell
-examples use POSIX shell and `jq` where shown. Runtime reads accept current formats;
-use [offline migration](references/migration.md) for supported 0.6.2-format workspace
-copies. Resolve uncertain old requests with their old binary before conversion;
-new registries, contexts and request journals remain separate.
+endpoint. Discovery and help work offline. Shell examples use POSIX shell and
+`jq` where shown. A format-6 workspace upgrades on first open. Back up the stopped
+registry and registered roots before starting the new daemon. The released 0.6.2
+workspace format uses the offline helper. Resolve uncertain old requests with
+their old binary before conversion. [Upgrade procedure](references/migration.md)
 
 Workgraph keeps a durable local record of work: what needs doing, who owns it,
 what was decided, and what evidence supports completion. A **ticket** is one unit
@@ -27,8 +27,8 @@ When connection setup is needed, use [getting started](references/getting-starte
 for setup and a complete first ticket. With a supplied context, start with discovery below. Read [concepts](references/concepts.md) when an
 unfamiliar term appears. Use an executable matching this skill's generated API
 contracts and package version.
-[Compatibility](references/compatibility.md) explains the separate API and storage
-versions and the explicit supported migration into a new root.
+[Compatibility](references/compatibility.md) explains the API and storage identifiers,
+first-open upgrade and offline conversion.
 
 ## Find the next operation
 
@@ -55,8 +55,10 @@ These feature categories are separate from a run's declared eligibility capabili
 
 For captured transcript content, use `history.payloads` for up to 100 exact event
 references and continue partial bodies through `history.payload` at the same head.
-Search `index_complete` describes coverage; `has_more` describes traversal. Keep
-both distinctions when interpreting empty or partial pages. Run read views include
+Transcript appends can return `meta.durable: false` under the default daemon
+policy. Keep the exact request until you receive a durable receipt if your workflow
+requires its event references or committed watermark. History search reports
+coverage through `index_complete` and pagination through `has_more`. Run read views include
 automatically attributed sessions; follow `run.sessions` continuations when their
 preview omits links. Usage `metrics_layout` selects existing rows, whole nested
 groups or totals-only summaries. The focused history/coordination/metrics guides
@@ -158,6 +160,10 @@ preview a coupled ticket/policy/template plan and check its write before dispatc
   `"$WG" retry "$SOCKET" /absolute/saved-request.json`. Retry preserves the
   operation's exact identity and inputs; issuing the command again creates a new
   operation. Read [CLI contracts](references/cli-contract.md) before a first write.
+- For transcript collection, check `meta.durable` on `session.append`. By default,
+  the daemon can acknowledge an event from memory. A crash can lose that tail.
+  To confirm publication, retry the original saved request until it returns
+  `meta.durable: true`. The operator selects the history policy at daemon startup.
 - Use the current owner, optional run ID, and actual returned claim token for
   protected work. Another owner's visible token grants no authority. An expired
   lease or cancellation record does not prove that an external process stopped.

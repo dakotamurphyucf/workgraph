@@ -130,9 +130,12 @@ export async function startDaemonFixture({
   let exit = null;
   let stdoutTail = Buffer.alloc(0);
   let stderrTail = Buffer.alloc(0);
-  const daemon = spawn(binary, ["serve", path.join(root, "registry"), socket], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  // Browser fixture writers issue immediate reads after append succeeds.
+  const daemon = spawn(
+    binary,
+    ["serve", path.join(root, "registry"), socket, "--history-durability", "durable"],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
   for (const stream of [daemon.stdout, daemon.stderr])
     stream.on("data", (chunk) => {
       log = (log + chunk.toString()).slice(-64 * 1024);

@@ -1,17 +1,22 @@
 open Core
 
+type durability =
+  | Durable
+  | Buffered
+
 type t =
   | Create of Session.t
   | Archive of Session_id.t
   | Append of
       { session : Session_id.t
       ; inputs : Session_event.Input.t list
+      ; durability : durability
       }
 
 let mutation_methods = History_api.mutation_methods
 let query_methods = History_api.query_methods
 
-let decode ~workspace ~actor ?run ?now_unix_ms ~method_ ~params () =
+let decode ~workspace ~actor ?run ~durability ?now_unix_ms ~method_ ~params () =
   let open Result.Let_syntax in
   let%bind () =
     if Option.exists now_unix_ms ~f:(fun value -> Int64.(value < 0L))
@@ -38,7 +43,7 @@ let decode ~workspace ~actor ?run ?now_unix_ms ~method_ ~params () =
          ())
       ~f:(fun session -> Create session)
   | Archive id -> Ok (Archive id)
-  | Append { session; inputs } -> Ok (Append { session; inputs })
+  | Append { session; inputs } -> Ok (Append { session; inputs; durability })
 ;;
 
 let session_scopes = function
@@ -52,16 +57,41 @@ let resource_versions = function
     List.concat_map inputs ~f:Session_event.Input.resource_versions
 ;;
 
-let execute store command ~actor ?run ?now_unix_ms ~key ~request_hash () =
+let execute
+      store
+      command
+      ~actor
+      ?run
+      ?now_unix_ms
+      ?(available_buffered_bytes = 0)
+      ?validate_buffered_owner
+      ?on_before_publish
+      ~key
+      ~request_hash
+      ()
+  =
   let method_, result =
     match command with
     | Create metadata ->
       "session.create", Session_store.create store metadata ~key ~request_hash
     | Archive session ->
       "session.archive", Session_store.archive store ~session ~key ~request_hash
-    | Append { session; inputs } ->
+    | Append { session; inputs; durability = Durable } ->
       ( "session.append"
       , Session_store.append
+          store
+          ~session
+          ~actor
+          ?run
+          ?now_unix_ms
+          ?on_before_publish
+          ~inputs
+          ~key
+          ~request_hash
+          () )
+    | Append { session; inputs; durability = Buffered } ->
+      ( "session.append"
+      , Session_store.buffer_append
           store
           ~session
           ~actor
@@ -70,6 +100,8 @@ let execute store command ~actor ?run ?now_unix_ms ~key ~request_hash () =
           ~inputs
           ~key
           ~request_hash
+          ~available_bytes:available_buffered_bytes
+          ?validate:validate_buffered_owner
           () )
   in
   Result.map result ~f:(History_api.mutation_result ~method_)
@@ -212,7 +244,7 @@ let query capture ~fs ~root ~index ~method_ ~params =
       | Read { session; anchor; direction; limit } ->
         History_query.read capture ~session ~anchor ~direction ~limit ~max_bytes
         |> Disk.unwrap
-      | Search { text; session; kinds; after; limit } ->
+      | Search { text; session; kinds; after; limit; freshness = _; include_cold } ->
         History_index.search
           index
           capture
@@ -220,6 +252,7 @@ let query capture ~fs ~root ~index ~method_ ~params =
           ?session
           ?kinds
           ?after
+          ~include_cold
           ~limit
           ~max_bytes
           ()

@@ -22,10 +22,47 @@ end
 (** Validate a nonempty name of at most 512 bytes before creating a state. *)
 val empty : workspace:Id.Workspace.t -> name:string -> (t, Problem.t) Result.t
 
+val empty_with_capacity
+  :  capacity:Admission.Profile.t
+  -> workspace:Id.Workspace.t
+  -> name:string
+  -> (t, Problem.t) Result.t
+
 val revision : t -> int
+val capacity : t -> Admission.Profile.t
 val workspace : t -> Id.Workspace.t
 val name : t -> string
 val archived : t -> bool
+val hot_ticket_count : t -> int
+
+(** Immutable hot-ticket eligibility, ordered by oldest known activity, then ID.
+    Store adds protection for linked active journal sessions before publication. *)
+val ticket_retention_candidates
+  :  t
+  -> cutoff_unix_ms:int64
+  -> Ticket_retention.Candidate.t list
+
+val ticket_archive : t -> Id.Ticket.t -> Ticket_retention.Entry.t option
+val has_ticket_archive : t -> bool
+val ticket_archive_size : t -> Id.Ticket.t -> int
+val ticket_is_terminal : t -> Id.Ticket.t -> bool
+val history_event_references : t -> Session.Event_ref.t list
+
+(** Revalidate selected revisions and rebuild exact content-addressed archive
+    bytes. Store must durably verify those bytes before publishing the candidate. *)
+val prepare_ticket_retention
+  :  t
+  -> ?defer_search_index:bool
+  -> candidates:Ticket_retention.Candidate.t list
+  -> cutoff_unix_ms:int64
+  -> actor:Id.Actor.t
+  -> timestamp:string
+  -> unit
+  -> ( prepared * (Ticket_retention.Entry.t * string) list * Ticket_retention.Report.t
+       , Problem.t )
+       Result.t
+
+val is_ticket_retention : prepared -> bool
 
 (** Immutable projections for pure coordinator views. *)
 val agent_runs : t -> Agent_run.t
@@ -77,6 +114,7 @@ val prepare
   :  t
   -> ?run:Id.Run.t
   -> ?now_unix_ms:int64
+  -> ?defer_search_index:bool
   -> Domain_command.t
   -> actor:Id.Actor.t
   -> timestamp:string
@@ -87,11 +125,13 @@ val prepare
     events, blobs or receipt. Retrying an empty identity reevaluates; a committed
     selection is thereafter governed by its exact stored receipt. Explicit
     transactions remain durable, including batches containing only empty claims.
-    [prepare] remains the deliberate pure transaction/preflight API. *)
+    [prepare] remains the deliberate pure transaction/preflight API. The
+    service may defer the lexical index and reconcile it before metadata search. *)
 val prepare_submission
   :  t
   -> ?run:Id.Run.t
   -> ?now_unix_ms:int64
+  -> ?defer_search_index:bool
   -> Domain_command.t
   -> actor:Id.Actor.t
   -> timestamp:string
@@ -119,12 +159,24 @@ val blobs : prepared -> (string * string) list
     recorded consumer actor/run and cannot revise inputs.
     Rebuilds immutable comment and audit target indexes. Scoped activity uses the
     targets captured at commit time, including both sides of project moves. *)
-val replay : t -> Jsonaf.t -> (t, Problem.t) Result.t
+val replay : ?defer_search_index:bool -> t -> Jsonaf.t -> (t, Problem.t) Result.t
 
 (** Reuse the storage decoder's envelope validation when replaying a verified
     transaction. Applies the same domain transitions and successor validation
     as [replay]. *)
-val replay_validated : t -> Storage_event.t -> (t, Problem.t) Result.t
+val replay_validated
+  :  ?defer_search_index:bool
+  -> t
+  -> Storage_event.t
+  -> (t, Problem.t) Result.t
+
+(** Reconcile the lexical index for this capture from an already indexed
+    ancestor of the same workspace. Intended for the service's search domain.
+    Neither capture is mutated. *)
+val index_search_since : previous:t -> t -> t
+
+(** Indexed revision zero for this workspace, using its original name. *)
+val search_index_base : t -> t
 
 (** Lists default to 50 items (maximum 100); subsequent offsets require the
     observed workspace revision. Ready work is ordered by priority (1..4, then
@@ -146,6 +198,16 @@ val query_with_texts
   :  ?now_unix_ms:int64
   -> t
   -> resource_texts:Search.Text.t list
+  -> method_:string
+  -> params:Jsonaf.t
+  -> (Jsonaf.t, Problem.t) Result.t
+
+(** Equivalent to [query_with_texts] with optional resource candidate filters
+    carried in the immutable capture. Candidates use the same exact matcher. *)
+val query_with_text_capture
+  :  ?now_unix_ms:int64
+  -> t
+  -> resource_texts:Search.Text.Capture.t
   -> method_:string
   -> params:Jsonaf.t
   -> (Jsonaf.t, Problem.t) Result.t

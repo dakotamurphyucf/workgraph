@@ -42,8 +42,12 @@ module Resource_ref = struct
   [@@deriving sexp, equal]
 
   let create ~id ~revision =
-    if revision < 1 || revision > 100_000
-    then Error (Problem.create Invalid_argument "resource version requires 1..100000")
+    if revision < 1 || revision > Admission.Limit.ceiling Planning_commits
+    then
+      Error
+        (Problem.create
+           Invalid_argument
+           "resource version is outside the supported range")
     else Ok { id; revision }
   ;;
 

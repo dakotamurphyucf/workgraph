@@ -70,7 +70,7 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual((target / "HEAD.json").read_bytes(), (source / "HEAD.json").read_bytes())
             for directory in ("transactions", "blobs"):
                 self.assertEqual(tree(target / directory), tree(source / directory))
-            self.assertEqual(json.loads((target / "workspace.json").read_text())["version"], "6")
+            self.assertEqual(json.loads((target / "workspace.json").read_text())["version"], "8")
             self.assertEqual(report["history_heads"][report["source_history_head"]], report["history_head"])
             self.assertEqual(len(report["history_heads"]), 5)
             for old, new in report["history_heads"].items():
@@ -87,7 +87,7 @@ class MigrationTest(unittest.TestCase):
             # Normal target runtime validates and serves this root after conversion.
             address = parent / "socket"
             with (parent / "daemon.log").open("w+") as log:
-                daemon = subprocess.Popen([str(EXE), "serve", str(parent / "registry"), str(address)],
+                daemon = subprocess.Popen([str(EXE), "serve", str(parent / "registry"), str(address), "--history-durability", "durable"],
                                           stdout=log, stderr=log)
                 try:
                     deadline = time.monotonic() + 10
@@ -134,6 +134,50 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(tree(source), before)
             self.migrate(source, target, ok=False)
             self.migrate(target, parent / "already-current", ok=False)
+
+    def test_format_six_preserves_pins_and_source(self):
+        with tempfile.TemporaryDirectory(prefix="wg-migration-six-", dir="/tmp") as temporary:
+            root = Path(temporary)
+            old = root / "loose-base"
+            self.migrate(self.source(root), old)
+            # The immutable loose prefix is exactly the released format-6
+            # representation, including history-v2 timestamps and receipts.
+            descriptor = old / "workspace.json"
+            fields = json.loads(descriptor.read_bytes())
+            fields["version"] = "6"
+            descriptor.write_text(json.dumps(fields))
+            before = tree(old)
+            new = root / "new"
+            report = self.invoke("migrate", "--from", "workspace-6", "--source", old,
+                                 "--destination", new)
+            self.assertEqual(report["source_format"], "6")
+            self.assertEqual(report["source_history_head"], report["history_head"])
+            self.assertTrue(all(k == v for k, v in report["history_heads"].items()))
+            after = tree(new)
+            self.assertNotEqual(after.pop("workspace.json"), before["workspace.json"])
+            self.assertEqual(after, {k: v for k, v in before.items() if k != "workspace.json"})
+            self.assertEqual(tree(old), before)
+            self.assertEqual(self.migrate(old, root / "wrong", ok=False)["error"]["data"]["kind"],
+                             "Unsupported_version")
+            planning_tail = old / "planning.journal.v1.wgs"
+            planning_tail.write_bytes(b"fragment")
+            refused = self.invoke("migrate", "--from", "workspace-6", "--source", old,
+                                  "--destination", root / "damaged-planning", ok=False)
+            self.assertEqual(refused["error"]["data"]["kind"], "Unsupported_version")
+            planning_tail.unlink()
+            # A surviving successor must not be silently lost if a damaged
+            # source has a format-6 descriptor and lacks the initial journal.
+            history_tail = old / "history" / "journal.v1.000001.wgs"
+            history_tail.write_bytes(b"fragment")
+            refused = self.invoke("migrate", "--from", "workspace-6", "--source", old,
+                                  "--destination", root / "damaged", ok=False)
+            self.assertEqual(refused["error"]["data"]["kind"], "Unsupported_version")
+            history_tail.unlink()
+            (old / "history" / "retention.v1.json").write_text("{}")
+            refused = self.invoke("migrate", "--from", "workspace-6", "--source", old,
+                                  "--destination", root / "catalog", ok=False)
+            self.assertEqual(refused["error"]["data"]["kind"], "Unsupported_version")
+            self.assertIn("cold history catalog", refused["error"]["message"])
 
     def test_refusals_and_owned_cleanup(self):
         with tempfile.TemporaryDirectory(prefix="wg-migration-refuse-", dir="/tmp") as temporary:

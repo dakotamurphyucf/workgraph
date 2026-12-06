@@ -100,6 +100,7 @@ let capture (state : Planning_state.t) ~observed_unix_ms =
         | Evidence_changed { update = Manifest_put manifest; _ } ->
           manifests := Set.add !manifests manifest.ticket
         | Ticket_recovered _
+        | Ticket_cold _
         | Signal_receipt _
         | Workspace_updated _
         | Project_put _

@@ -165,6 +165,7 @@ module Search : sig
   end
 
   module Coverage : sig
+    (** [current_revisions_only] describes the versions at the searched revision. *)
     type t =
       { current_revisions_only : bool
       ; eligible_text_resources : int
@@ -178,10 +179,26 @@ module Search : sig
     val codec : t Api_codec.t
   end
 
-  (** The typed results page encodes as the current flattened items/offset/
-      remaining/next_offset fields, beside the coverage metadata. *)
+  module Page : sig
+    type remaining = Search.Page.remaining =
+      | Exact of int
+      | Bounded of int option
+
+    (** [Bounded None] represents a verified next match and an unknown exact
+        count. Bounded pages expose [has_more] on the wire. *)
+    type t =
+      { items : Item.t list
+      ; offset : int
+      ; remaining : remaining
+      ; next_offset : int option
+      }
+
+    val create : items:Item.t list -> offset:int -> remaining:remaining -> t
+  end
+
+  (** The results page is flattened beside the coverage metadata. *)
   type t =
-    { results : Item.t Planning_wire.Page.t
+    { results : Page.t
     ; unindexed_resources : Unindexed_resource.t Planning_wire.Page.t
     ; index_revision : int
     ; sources_scanned : int

@@ -24,11 +24,29 @@ The adapter publishes a small ordinary `recovery-index` resource containing work
 [session.archive](../skills/workgraph/references/api/session.archive.md) and
 [session.append](../skills/workgraph/references/api/session.append.md) are separate from planning
 transactions. A session can link local scopes and an already committed parent/fork
-event. An archived session remains readable and searchable. Appending acknowledges
-its own journal commit; publishing a note/reference afterward is a separate planning
-transaction. Failure between commits leaves recoverable history without cross-stream
-atomicity. Generated method references describe canonical event references, content
-alternatives and scope fields; durable event encodings are not public requests.
+event. An archived session remains readable and searchable. A durable append waits for its own journal commit. Publishing a note or reference afterward is a
+separate planning transaction. Failure between commits leaves recoverable history
+without cross-stream atomicity. Generated method references describe canonical event
+references, content alternatives and scope fields.
+
+`session.append` defaults to buffered acceptance. Use `workgraph serve ABS_REGISTRY
+ABS_SOCKET --history-durability durable` for synchronous append acknowledgements.
+That setting applies to every workspace and client on the daemon and takes effect
+at daemon startup. A newly buffered request returns
+`meta.durable: false` and only `data.session_id`. A best-effort transcript producer can continue immediately and discard the
+request if losing an unpublished event is acceptable. To recover the event
+after a crash or obtain its committed reference, keep the original request,
+including its mutation ID. An exact retry after publication
+returns `meta.durable: true` with `data.through` and `data.events`. Space out
+retries while acceptance is pending or capacity is blocked. The CLI's
+`workgraph retry SOCKET REQUEST_FILE` accepts the saved buffered request and
+preserves its durability metadata in the result. A crash can lose accepted
+requests that have not published. The example adapter keeps the source and exact
+pending request until durable acknowledgement so it can recover without gaps.
+The previously released default acknowledged a committed append synchronously.
+Before switching clients that rely on that behavior, choose the durable launch
+policy or update client receipt validation and cursor advancement for buffered replies.
+Full bounds and recovery behavior are in [History reliability](history-reliability.md).
 
 Retrieve metadata with [session.get](../skills/workgraph/references/api/session.get.md),
 [session.list](../skills/workgraph/references/api/session.list.md), [history.get](../skills/workgraph/references/api/history.get.md)
@@ -36,6 +54,16 @@ or [history.read](../skills/workgraph/references/api/history.read.md).
 [history.search](../skills/workgraph/references/api/history.search.md) returns stable event references,
 snippets and UTF-8 byte offsets, with event-kind filtering. Search includes the
 entire supported text blob, including text beyond the resource search prefix.
+Set `include_cold: true` to search sessions moved to cold storage. The optional
+`cold_coverage` result records whether cold history was included and how many
+sessions and events were omitted. Session and event metadata remain available
+while the archive is offline. Searches or payload reads that need unavailable
+archive bytes return `Storage_unavailable`.
+Set `freshness: "published"` on an unpinned search to allow the previous durable
+capture during an active append with complete search coverage. Set `freshness:
+"indexed"` to also allow partial coverage. This lets the daemon reply between
+indexing batches and continue toward the captured head in the background. Use
+the returned capture head for complete-page pagination.
 [history.payload](../skills/workgraph/references/api/history.payload.md) expands the selected payload,
 searchable text or attachment into bounded base64 chunks. Metadata retrieval does
 not silently truncate retained bytes. Use the generated selector and continuation
@@ -43,9 +71,17 @@ contracts rather than rebuilding them from storage records.
 
 Every history query exposes `meta.history_capture`, including a captured `head`; send this head on later pages to exclude concurrent appends. Session sequences start at one, while an `after` read can start at anchor zero. Read limits are 1..100 metadata records; query budgets are 4KiB..1MiB. Payload chunks are at most 256KiB and are reduced to fit the requested result budget. Workgraph counts bytes; the harness decides tokenizer budgets and which results enter model context.
 
-Search coverage reports `indexed_through` and `committed_through` per session, `unindexed_events`, and `unsearchable_events`. When coverage is incomplete, `restart_after_indexing:true` and `next:null` require restarting the search after indexing catches up. An empty partial response never establishes absence. Rebuildable local indexes are secondary; acknowledged journal events and blob bytes are authoritative and readable immediately.
+Search coverage reports `indexed_through` and `committed_through` per session, `unindexed_events`, and `unsearchable_events`. When coverage is incomplete, `restart_after_indexing:true` and `next:null` require restarting the search after indexing catches up. An empty partial response never establishes absence. Restart at the returned `head` for complete coverage of the same capture. The in-memory search index can be rebuilt from the durable journal and blob bytes.
 
-Session history uses immutable journal batches and synced atomic HEAD publication. Recovery ignores uncommitted orphan tails and detects canonical/hash/blob inconsistencies. An uncertain publication fences that persistence owner until recovery. Retained metadata and file size limits are safety ceilings, not demonstrated capacity claims. The first history release retains all acknowledged events; exhaustion rejects new work and never silently deletes events. Exports capture one planning revision plus the immutable history head/session vector and associated blobs; the exporter writes frozen HEAD bytes rather than copying a mutable live HEAD.
+Session history publishes logical batches by appending a checksummed group to its
+journal and syncing once. Recovery checks the previous head, receipts and referenced
+bytes. It discards a short trailing frame and rejects a complete corrupt frame.
+An uncertain publication fences that persistence owner until recovery. Retained
+metadata and file size limits are safety ceilings. Exhausting a quota rejects
+new growth. An administrator can archive eligible closed sessions to reclaim hot
+capacity while preserving committed events and retry identities. Exports capture
+one planning revision plus the immutable history head, session vector and associated
+blobs. [Retention and cold history](operator-guide.md#archive-eligible-workspace-data)
 
 Run the external deterministic reset demonstration after building the executable:
 
@@ -58,8 +94,8 @@ The driver starts a local daemon, records a requirement, a 300KiB tool result an
 
 | Operation | Owner and commit boundary | Failure and retry |
 | --- | --- | --- |
-| Create/archive session | Dispatcher validation; persistence owner commits one history batch and HEAD | Retry exact actor-scoped mutation ID; invalid scopes/fork refs reject |
-| Append events | Persistence owner installs referenced bytes, immutable batch, then synced HEAD | Lost acknowledgement retries same request; changed event IDs/content conflict; uncertain owner fences |
+| Create/archive session | Dispatcher validation; persistence owner commits one history batch and syncs the journal | Retry exact actor-scoped mutation ID; invalid scopes/fork refs reject |
+| Append events | Durable mode waits for stable storage. The default buffered mode accepts entries in memory and can publish entries from several sessions together. | Retry the exact request. A crash can discard buffered entries. A durable receipt confirms the event references. |
 | Read event/payload | Worker reads pinned immutable capture and blob ranges | Capture excludes later events; unsupported/outside references reject; preserved bytes remain authoritative |
 | Search history | Bounded worker rebuilds derived local text index and searches fixed capture | Coverage and unsearchable parts are explicit; incomplete search restarts after indexing |
 | Publish note/recovery index | Existing planning transaction after history acknowledgement | Independent receipt; failure leaves committed history available for recovery |

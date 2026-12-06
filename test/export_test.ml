@@ -167,7 +167,7 @@ let%expect_test "export cancellation is idempotent before publication" =
 
 let%expect_test "registry writers and readers agree on captured revision bounds" =
   let workspace = Id.Workspace.of_string "demo" |> Disk.unwrap in
-  List.iter [ 0; 1; 100_000; 100_001; -1 ] ~f:(fun revision ->
+  List.iter [ 0; 1; 100_001; 1_000_000; 1_000_001; -1 ] ~f:(fun revision ->
     let capture =
       { Export_job.Capture.workspace
       ; revision
@@ -221,10 +221,12 @@ let%expect_test "registry writers and readers agree on captured revision bounds"
     restore 0: round trip
     export 1: round trip
     restore 1: round trip
-    export 100000: round trip
-    restore 100000: round trip
-    export 100001: Corrupt_store
-    restore 100001: Corrupt_store
+    export 100001: round trip
+    restore 100001: round trip
+    export 1000000: round trip
+    restore 1000000: round trip
+    export 1000001: Corrupt_store
+    restore 1000001: Corrupt_store
     export -1: Corrupt_store
     restore -1: Corrupt_store
     |}]

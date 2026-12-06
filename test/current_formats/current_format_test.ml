@@ -22,11 +22,11 @@ let%expect_test "unsupported roots are identified before unrelated payload field
   report (Storage.Descriptor.of_json (json {|{"name":"missing marker"}|}));
   [%expect
     {|
-    {"details":{"observed":"1","representation":"workspace descriptor","supported":"6","type":"version"},"kind":"Unsupported_version","message":"workspace descriptor requires format 6; observed 1"}
+    {"details":{"observed":"1","representation":"workspace descriptor","supported":"8","type":"version"},"kind":"Unsupported_version","message":"workspace descriptor requires format 8; observed 1"}
     {"details":{"observed":"1","representation":"planning transaction","supported":"5","type":"version"},"kind":"Unsupported_version","message":"planning transaction requires format 5; observed 1"}
     {"details":{"observed":"1","representation":"planning events","supported":"5","type":"version"},"kind":"Unsupported_version","message":"planning events requires format 5; observed 1"}
     {"details":{"observed":"1","representation":"registry","supported":"5","type":"version"},"kind":"Unsupported_version","message":"registry requires format 5; observed 1"}
-    {"details":{"observed":null,"representation":"workspace descriptor","supported":"6","type":"version"},"kind":"Unsupported_version","message":"workspace descriptor requires format 6; observed missing"}
+    {"details":{"observed":null,"representation":"workspace descriptor","supported":"8","type":"version"},"kind":"Unsupported_version","message":"workspace descriptor requires format 8; observed missing"}
     |}]
 ;;
 
@@ -69,11 +69,11 @@ let%expect_test "previous API and every changed durable root reject before paylo
     {|
     0.6 -> 0.7: Unsupported_version
     4 -> 5: Unsupported_version
-    4 -> 6: Unsupported_version
+    4 -> 8: Unsupported_version
     4 -> 5: Unsupported_version
     4 -> 5: Unsupported_version
-    4 -> 6: Unsupported_version
-    4 -> 6: Unsupported_version
+    4 -> 8: Unsupported_version
+    4 -> 8: Unsupported_version
     Unsupported_version
     Unsupported_version
     Unsupported_version

@@ -1,7 +1,22 @@
 open Core
 
+type source_format =
+  | Release_062
+  | Workspace_6
+
+let source_version = function
+  | Release_062 -> "5"
+  | Workspace_6 -> "6"
+;;
+
+let batch_version = function
+  | Release_062 -> "1"
+  | Workspace_6 -> "2"
+;;
+
 type t =
-  { workspace : Id.Workspace.t
+  { format : source_format
+  ; workspace : Id.Workspace.t
   ; source : string
   ; destination : string
   ; revision : int
@@ -24,11 +39,17 @@ let to_json t =
     ; "history_head", nullable t.history_head
     ; ( "history_heads"
       , Json.obj (List.map t.history_heads ~f:(fun (a, b) -> a, Json.string b)) )
-    ; "from_release", Json.string "0.6.2"
-    ; "source_format", Json.string "5"
-    ; "source_history_format", Json.string "1"
+    ; ( "from_release"
+      , match t.format with
+        | Release_062 -> Json.string "0.6.2"
+        | Workspace_6 -> `Null )
+    ; "source_format", Json.string (source_version t.format)
+    ; "source_history_format", Json.string (batch_version t.format)
     ; "register_in_fresh_registry", `True
-    ; "old_api_requests_supported", `False
+    ; ( "old_api_requests_supported"
+      , match t.format with
+        | Release_062 -> `False
+        | Workspace_6 -> `True )
     ]
 ;;
 
@@ -56,8 +77,7 @@ let with_stage_lock ~sw path f =
 
 let version json expected =
   if not (String.equal (Json.text (Json.field json "version")) expected)
-  then
-    Json.fail Unsupported_version "migration supports only released 0.6.2 source formats"
+  then Json.fail Unsupported_version ("expected migration source format " ^ expected)
 ;;
 
 let digest value =
@@ -152,7 +172,12 @@ let canonical_destination destination =
   Filename.concat parent name
 ;;
 
-let run ~sw ~fs ~random ~source ~destination =
+let from_format ~format ~sw ~fs ~random ~source ~destination =
+  let limit legacy current =
+    match format with
+    | Release_062 -> legacy
+    | Workspace_6 -> current
+  in
   let staged = ref None in
   let cleanup_ready = ref false in
   let published = ref false in
@@ -171,7 +196,7 @@ let run ~sw ~fs ~random ~source ~destination =
        | _ -> Json.fail Conflict "migration destination already exists");
       let descriptor_bytes = read Eio.Path.(src / "workspace.json") in
       let descriptor_json = Json.parse descriptor_bytes |> Disk.unwrap in
-      version descriptor_json "5";
+      version descriptor_json (source_version format);
       Json.fields descriptor_json ~allowed:[ "version"; "workspace_id"; "name" ];
       let descriptor =
         Storage.Descriptor.create
@@ -194,6 +219,33 @@ let run ~sw ~fs ~random ~source ~destination =
           then Json.fail Conflict "stop the source daemon before migration";
           if not (String.equal descriptor_bytes (read Eio.Path.(src / "workspace.json")))
           then Json.fail Conflict "source descriptor changed during migration admission";
+          if
+            List.exists (Eio.Path.read_dir src) ~f:(fun name ->
+              String.is_prefix name ~prefix:"planning.journal.v1.")
+          then
+            Json.fail
+              Unsupported_version
+              "loose workspace source contains a planning journal";
+          let history_dir = Eio.Path.(src / "history") in
+          (match Eio.Path.kind ~follow:false history_dir with
+           | `Not_found -> ()
+           | `Directory ->
+             (match
+                Eio.Path.kind ~follow:false Eio.Path.(src / History_cold_catalog.marker)
+              with
+              | `Not_found -> ()
+              | _ ->
+                Json.fail
+                  Unsupported_version
+                  "loose workspace source contains a cold history catalog");
+             if
+               List.exists (Eio.Path.read_dir history_dir) ~f:(fun name ->
+                 String.is_prefix name ~prefix:"journal.v1.")
+             then
+               Json.fail
+                 Unsupported_version
+                 "loose workspace source contains a segment journal"
+           | _ -> Json.fail Corrupt_store "history must be a real directory");
           Disk.require_directory Eio.Path.(src / "transactions");
           Disk.require_directory Eio.Path.(src / "blobs");
           let head_bytes = read Eio.Path.(src / "HEAD.json") in
@@ -209,7 +261,11 @@ let run ~sw ~fs ~random ~source ~destination =
               if not (String.equal (Json.hash bytes) hash)
               then Json.fail Corrupt_store "source transaction digest mismatch";
               let total = total + String.length bytes in
-              if total > Source_v062.max_planning_transaction_bytes
+              if
+                total
+                > limit
+                    Source_v062.max_planning_transaction_bytes
+                    (Admission.Limit.maximum Planning_transaction_bytes)
               then Json.fail Corrupt_store "source planning metadata exceeds capacity";
               let json = Json.parse bytes |> Disk.unwrap in
               version json "5";
@@ -249,7 +305,11 @@ let run ~sw ~fs ~random ~source ~destination =
             |> Option.value_exn
             |> Admission.used
           in
-          if planning_payload > Source_v062.max_planning_payload_bytes
+          if
+            planning_payload
+            > limit
+                Source_v062.max_planning_payload_bytes
+                (Admission.Limit.maximum Planning_payload_bytes)
           then Json.fail Corrupt_store "source planning payload exceeds capacity";
           let history_head_path = Eio.Path.(src / "history/HEAD.json") in
           let source_history_bytes = ref None in
@@ -284,10 +344,14 @@ let run ~sw ~fs ~random ~source ~destination =
               if not (String.equal (Json.hash bytes) hash)
               then Json.fail Corrupt_store "source history digest mismatch";
               let total = total + String.length bytes in
-              if total > Source_v062.max_history_batch_bytes
+              if
+                total
+                > limit
+                    Source_v062.max_history_batch_bytes
+                    (Admission.Limit.maximum History_batch_bytes)
               then Json.fail Corrupt_store "source history metadata exceeds capacity";
               let json = Json.parse bytes |> Disk.unwrap in
-              version json "1";
+              version json (batch_version format);
               if
                 Json.integer (Json.field json "sequence") <> sequence
                 || not
@@ -299,7 +363,7 @@ let run ~sw ~fs ~random ~source ~destination =
                 (sequence - 1)
                 (digest (Json.field json "previous"))
                 total
-                ((hash, json) :: acc)
+                ((hash, json, bytes) :: acc)
             | _ -> Json.fail Corrupt_store "source history chain interrupted"
           in
           let batches =
@@ -314,9 +378,14 @@ let run ~sw ~fs ~random ~source ~destination =
             List.fold
               batches
               ~init:([], [], None, 0)
-              ~f:(fun (maps, files, previous, total) (old, json) ->
-                let json = Source_v062.batch json ~previous in
-                let bytes = Json.canonical json in
+              ~f:(fun (maps, files, previous, total) (old, json, original) ->
+                let bytes =
+                  match format with
+                  | Release_062 -> Source_v062.batch json ~previous |> Json.canonical
+                  | Workspace_6 ->
+                    History_storage.Batch.of_json json |> Disk.unwrap |> ignore;
+                    original
+                in
                 let total = total + String.length bytes in
                 if
                   String.length bytes > 4 * 1024 * 1024
@@ -336,6 +405,7 @@ let run ~sw ~fs ~random ~source ~destination =
           in
           let report =
             { workspace
+            ; format
             ; source
             ; destination
             ; revision = State.revision state
@@ -365,7 +435,7 @@ let run ~sw ~fs ~random ~source ~destination =
                    , History_storage.Head.to_json head |> Json.canonical )))
           in
           let blobs =
-            List.concat_map batches ~f:(fun (_, json) ->
+            List.concat_map batches ~f:(fun (_, json, _) ->
               let change = Json.field json "change" in
               if String.equal (Json.text (Json.field change "kind")) "append"
               then
@@ -428,7 +498,7 @@ let run ~sw ~fs ~random ~source ~destination =
                    File_content.copy
                      Eio.Path.(src / "blobs" / hash)
                      ~dst:Eio.Path.(stage_path / "blobs" / hash)
-                     ~max_bytes:Source_v062.max_blob_bytes
+                     ~max_bytes:(limit Source_v062.max_blob_bytes Resource.max_blob_bytes)
                    |> Disk.unwrap
                  in
                  if
@@ -516,6 +586,10 @@ let run ~sw ~fs ~random ~source ~destination =
     Error { error with message = error.message ^ suffix }
   | (Error _ as result), Some _ -> result
   | result, None | (Ok _ as result), Some _ -> result
+;;
+
+let run ~sw ~fs ~random ~source ~destination =
+  from_format ~format:Release_062 ~sw ~fs ~random ~source ~destination
 ;;
 
 let cleanup ~fs ~stage ~owner_token =

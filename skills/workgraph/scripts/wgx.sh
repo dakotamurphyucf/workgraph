@@ -400,7 +400,7 @@ cmd_output() (
 cmd_storage() {
   local value; value=$(wg workspace.metrics) || return 1
   render '(.data.planning_admission + .data.storage_admission)[] | meter, ("    remaining=\(.remaining // "unknown") lifetime=\(.lifetime)")' <<<"$value" || return 1
-  echo 'Advisory: at 80% of a cumulative meter, plan a successor workspace; retained data is not silently freed. See skills/workgraph/references/capacity-rollover.md.'
+  echo 'Advisory: check approaching capacity limits with workspace.metrics. Preview eligible archives with workspace.retention_preview, adjust quotas, or plan a successor workspace. See skills/workgraph/references/capacity-rollover.md.'
 }
 cmd_contention() {
   local target value page cursor='' next items='[]' count=0 bytes=0 size

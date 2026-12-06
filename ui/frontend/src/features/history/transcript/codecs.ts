@@ -15,10 +15,10 @@ const maximum = (max: bigint, positive = false) =>
     (value) => BigInt(value) <= max && (!positive || value !== "0"),
     `canonical ${positive ? "positive " : ""}decimal <=${max}`,
   );
-export const sequence = maximum(1_000_000n);
+export const sequence = maximum(d.SESSION_SEQUENCE_CEILING);
 export const eventRef: c.Codec<EventRef> = c.record({
   session_id: d.identifier,
-  sequence: maximum(1_000_000n, true),
+  sequence: maximum(d.SESSION_SEQUENCE_CEILING, true),
 });
 export const blobRef: c.Codec<BlobRef> = c.record({
   digest: d.digest,
@@ -71,7 +71,10 @@ export const eventRecord: c.Codec<EventRecord> = c.record({
     payload: committed,
     searchable_text: c.nullable(committed),
     resource_versions: c.array(
-      c.record({ resource_id: d.identifier, revision: maximum(100_000n, true) }),
+      c.record({
+        resource_id: d.identifier,
+        revision: maximum(d.PLANNING_REVISION_CEILING, true),
+      }),
       100,
     ),
     attachments: c.array(blobRef, 100),
@@ -81,8 +84,11 @@ export const historyCapture: c.Codec<HistoryCapture> = c.refine(
   c.record({
     workspace_id: d.identifier,
     head: c.nullable(d.digest),
-    sequence: sequence,
-    sessions: c.array(c.record({ session_id: d.identifier, through: sequence }), 100_000),
+    sequence: maximum(BigInt(d.HISTORY_COMMIT_CEILING)),
+    sessions: c.array(
+      c.record({ session_id: d.identifier, through: sequence }),
+      d.HISTORY_COMMIT_CEILING,
+    ),
   }),
   (value) =>
     new Set(value.sessions.map((item) => item.session_id)).size === value.sessions.length &&

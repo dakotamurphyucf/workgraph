@@ -1,4 +1,5 @@
-"""Independent profile fixtures and byte/metadata invariance of unsupported roots."""
+"""Independent profile, upgrade, and unsupported-root fixtures."""
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -41,6 +42,117 @@ def send(sock, request):
 
 
 class CurrentFormats(unittest.TestCase):
+    def test_automatic_workspace_upgrade_requires_validated_exclusive_open(self):
+        with tempfile.TemporaryDirectory(prefix="wg-upgrade-", dir="/tmp") as directory:
+            root = Path(directory)
+            address = root / "s"
+            registry = root / "registry"
+            registry.mkdir()
+
+            def workspace(name, *, identity=None, broken_head=False):
+                path = root / name
+                path.mkdir()
+                for child in ("transactions", "blobs", ".local/uploads"):
+                    (path / child).mkdir(parents=True)
+                (path / ".local/writer.lock").touch()
+                (path / "workspace.json").write_text(json.dumps({
+                    "version": "6", "workspace_id": identity or name, "name": name,
+                }))
+                (path / "HEAD.json").write_text(json.dumps({
+                    "version": "1", "sequence": "1" if broken_head else "0",
+                    "digest": "a" * 64 if broken_head else None,
+                }))
+                return path
+
+            opened = workspace("opened")
+            closed = workspace("closed")
+            diverged = workspace("diverged")
+            wrong_id = workspace("wrong-id", identity="other")
+            corrupt = workspace("corrupt", broken_head=True)
+            corrupt_history = workspace("corrupt-history")
+            (corrupt_history / "history/batches").mkdir(parents=True)
+            (corrupt_history / "history/HEAD.json").write_text(json.dumps({
+                "version": "1", "workspace_id": "corrupt-history", "sequence": "1",
+                "digest": "c" * 64,
+            }))
+            unsupported_layout = workspace("unsupported-layout")
+            orphan = unsupported_layout / "planning.journal.v1.wgs"
+            orphan.write_bytes(b"new-format data")
+            # An interrupted staging file is never authoritative.
+            (closed / "workspace.json.tmp-0").write_bytes(b"partial descriptor")
+
+            registry_file = registry / "registry.json"
+            registry_file.write_text(json.dumps({
+                "version": "5", "restores": {}, "exports": {}, "receipts": {},
+                "creates": {}, "workspaces": {
+                    ws.name: {"root": str(ws), "known_name": ws.name,
+                              "open": ws == opened, "known_history_head": None,
+                              "known_head": "b" * 64 if ws == diverged else None}
+                    for ws in (opened, closed, diverged, wrong_id)
+                },
+            }))
+            registry_before = registry_file.read_bytes()
+            rejected_before = {path: snapshot(path) for path in
+                               (diverged, wrong_id, corrupt, corrupt_history, unsupported_layout)}
+            opened_before = snapshot(opened)
+            closed_before = snapshot(closed)
+
+            def call(method, params):
+                with socket.socket(socket.AF_UNIX) as flow:
+                    flow.settimeout(10)
+                    flow.connect(str(address))
+                    send(flow, {"jsonrpc": "2.0", "workgraph_api": "0.7", "id": "upgrade",
+                                "method": method, "params": params})
+                    return receive(flow)
+
+            def write(method, mutation, **params):
+                return call(method, {"actor_id": "test", "mutation_id": mutation, **params})
+
+            def assert_upgraded(path, before):
+                after = snapshot(path)
+                self.assertEqual("8", json.loads((path / "workspace.json").read_text())["version"])
+                for changed in (".", "workspace.json"):
+                    del before[changed]
+                    del after[changed]
+                self.assertEqual(before, after)
+
+            with (root / "daemon.log").open("w+") as log:
+                daemon = subprocess.Popen([str(EXE), "serve", str(registry), str(address)],
+                                          stdout=log, stderr=subprocess.STDOUT)
+                try:
+                    deadline = time.monotonic() + 10
+                    while not is_listening(address):
+                        if daemon.poll() is not None or time.monotonic() > deadline:
+                            log.seek(0)
+                            self.fail(log.read())
+                        time.sleep(.01)
+                    self.assertEqual(registry_before, registry_file.read_bytes())
+                    self.assertEqual(closed_before, snapshot(closed))
+                    assert_upgraded(opened, opened_before)
+
+                    for workspace_id in ("diverged", "wrong-id"):
+                        response = write("workspace.open", workspace_id, workspace_id=workspace_id)
+                        self.assertEqual("Conflict", response["error"]["data"]["kind"], response)
+                    for path in (corrupt, corrupt_history, unsupported_layout):
+                        response = write("workspace.register", path.name, root=str(path))
+                        self.assertEqual("Corrupt_store", response["error"]["data"]["kind"], response)
+                    self.assertEqual(registry_before, registry_file.read_bytes())
+                    for path, before in rejected_before.items():
+                        self.assertEqual(before, snapshot(path))
+
+                    with (closed / ".local/writer.lock").open("r+") as held:
+                        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        response = write("workspace.open", "open-closed", workspace_id="closed")
+                        self.assertEqual("Conflict", response["error"]["data"]["kind"], response)
+                        self.assertEqual(closed_before, snapshot(closed))
+                    response = write("workspace.open", "open-closed", workspace_id="closed")
+                    self.assertIn("result", response, response)
+                    assert_upgraded(closed, closed_before)
+                finally:
+                    if daemon.poll() is None:
+                        daemon.terminate()
+                    daemon.wait(timeout=10)
+
     def test_profile_storage_export_and_saved_retry_boundaries(self):
         with tempfile.TemporaryDirectory(prefix="wg-format-", dir="/tmp") as directory:
             root = Path(directory)
@@ -109,7 +221,7 @@ class CurrentFormats(unittest.TestCase):
                     self.assertEqual(registry_before, snapshot(root / "registry"))
                     created = write("workspace.create", "create", workspace_id="w", name="Current", root=str(root / "workspace"))
                     self.assertIn("result", created, created)
-                    self.assertEqual("6", json.loads((root / "workspace/workspace.json").read_text())["version"])
+                    self.assertEqual("8", json.loads((root / "workspace/workspace.json").read_text())["version"])
                     saved_current = root / "current-request.json"
                     command = [str(EXE), "ticket", "create", str(address),
                                "--workspace-id", "w", "--actor-id", "test",
@@ -130,7 +242,7 @@ class CurrentFormats(unittest.TestCase):
                     self.assertIn("result", write("workspace.close", "close", workspace_id="w"))
                     descriptor = root / "workspace/workspace.json"
                     contents = json.loads(descriptor.read_text())
-                    contents["version"] = "4"
+                    contents["version"] = "7"
                     descriptor.write_text(json.dumps(contents))
                     before = snapshot(root / "workspace")
                     unsupported(write("workspace.open", "open-old", workspace_id="w"), "workspace descriptor")

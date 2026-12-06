@@ -2,6 +2,7 @@
  (name workgraph)
  (public_name workgraph)
  (private_modules
+  history_cold_catalog
   planning_state
   attention
   actor_overview
@@ -10,6 +11,7 @@
   planning_reopening
   planning_prepare
   planning_search
+  planning_search_index
   planning_query
   planning_metrics
   planning_resume

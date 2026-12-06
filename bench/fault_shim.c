@@ -25,6 +25,7 @@
 
 static const char *arm_path, *match_path, *phase_name, *when_name, *action_name;
 static const char *second_match_path, *second_phase_name, *second_when_name;
+static const char *sync_trace, *sync_trace_root;
 static int error_number, exact_path, occurrence, pause_twice, fail_second;
 static int second_exact_path, second_occurrence;
 static atomic_int fired, hits, second_armed, second_hits;
@@ -43,6 +44,8 @@ __attribute__((constructor)) static void initialize(void) {
   const char *nth = getenv("WG_FAULT_N");
   occurrence = nth ? atoi(nth) : 1;
   second_phase_name = getenv("WG_FAULT_SECOND_PHASE");
+  sync_trace = getenv("WG_FAULT_SYNC_TRACE");
+  sync_trace_root = getenv("WG_FAULT_SYNC_TRACE_ROOT");
   second_match_path = getenv("WG_FAULT_SECOND_MATCH");
   second_when_name = getenv("WG_FAULT_SECOND_WHEN");
   second_exact_path = getenv("WG_FAULT_SECOND_EXACT") != NULL;
@@ -129,6 +132,26 @@ static int inject(const char *phase, const char *path, const char *when) {
   return 1;
 }
 
+/* Optional test evidence. Trace only successful sync calls below the armed
+   workspace so fixture setup, unrelated sockets and registry I/O stay out. */
+static void trace_sync(const char *phase, const char *path) {
+  int saved_errno = errno;
+  if (sync_trace && sync_trace_root && arm_path && access(arm_path, F_OK) == 0) {
+    size_t root_length = strlen(sync_trace_root);
+    if (strncmp(path, sync_trace_root, root_length) == 0 &&
+        (path[root_length] == '/' || path[root_length] == '\0')) {
+      char line[PATH_MAX + 32];
+      int n = snprintf(line, sizeof line, "%s %s\n", phase, path);
+      int fd = open(sync_trace, O_CREAT | O_WRONLY | O_APPEND, 0600);
+      ssize_t (*real_write)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+      if (fd < 0 || n < 0 || n >= (int)sizeof line || real_write(fd, line, (size_t)n) != n)
+        _exit(90);
+      close(fd);
+    }
+  }
+  errno = saved_errno;
+}
+
 int fsync(int fd) {
   int (*real_fn)(int) = dlsym(RTLD_NEXT, "fsync");
   char path[PATH_MAX];
@@ -137,7 +160,10 @@ int fsync(int fd) {
   const char *phase = S_ISDIR(st.st_mode) ? "directory_sync" : "file_sync";
   if (inject(phase, path, "before")) return -1;
   int result = real_fn(fd);
-  if (!result && inject(phase, path, "after")) return -1;
+  if (!result) {
+    trace_sync(phase, path);
+    if (inject(phase, path, "after")) return -1;
+  }
   return result;
 }
 

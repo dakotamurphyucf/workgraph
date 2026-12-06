@@ -64,7 +64,7 @@ def options():
     parser.add_argument("--connect-retries", type=int, default=0,
                         help="Transient connect retries per RPC with bounded backoff and jitter.")
     parser.add_argument("--group-planning-writes", action="store_true",
-                        help="Opt in to grouped publication on the measured daemon.")
+                        help="Benchmark grouped publication (default comparison arm uses individual syncs).")
     args = parser.parse_args()
     if not args.directory.is_absolute():
         parser.error("output directory must be absolute")
@@ -286,19 +286,24 @@ def hardware():
 
 
 class Daemon:
-    def __init__(self, args, rpc, root, log, *, group_planning_writes=False):
+    def __init__(self, args, rpc, root, log, *, group_planning_writes=False, search_workers=None, history_durability="durable"):
         self.args = args
         self.rpc = rpc
         self.root = root
         self.log = log
+        self.history_durability = history_durability
+        self.search_workers = search_workers
         self.group_planning_writes = group_planning_writes
         self.process = None
 
     async def start(self):
         began = time.perf_counter()
         command = [str(self.args.executable), "serve", str(self.root / "registry"), self.rpc.address]
-        if self.group_planning_writes:
-            command.append("--group-planning-writes")
+        command.extend(["--history-durability", self.history_durability])
+        if self.search_workers is not None:
+            command.extend(["--search-workers", str(self.search_workers)])
+        command.append("--group-planning-writes" if self.group_planning_writes
+                       else "--individual-planning-writes")
         self.process = subprocess.Popen(
             command,
             stdout=self.log, stderr=self.log,
@@ -405,12 +410,40 @@ def seed_comments(ticket_count, comments_per_ticket):
                                    body=f"Synthetic checkpoint {note} for ticket {index}. " * 3))
 
 
-async def seed(rpc, daemon, workspace, operations):
+async def wait_for_search_capture(rpc, daemon, workspace):
+    """Warm a fixed fixture past asynchronous indexing before timing searches."""
+    schema = subprocess.run(
+        [str(daemon.args.executable), "schema", "search.query"],
+        check=True, capture_output=True, text=True, timeout=daemon.args.rpc_timeout,
+    )
+    method, = json.loads(schema.stdout)["methods"]
+    request = method["params"]
+    supports_freshness = any(
+        "freshness" in branch.get("properties", {})
+        for branch in (request, *request.get("allOf", []))
+    )
+    captured = await rpc.call("workspace.get", dict(workspace_id=workspace), record=False)
+    revision = captured["meta"]["workspace_revision"]
+    query = dict(workspace_id=workspace, text="synthetic ticket", kinds=["ticket"],
+                 limit="1", at_revision=revision)
+    if supports_freshness:
+        query["freshness"] = "published"
+    result = await rpc.call("search.query", query, record=False)
+    if (result["meta"]["workspace_revision"] != revision
+            or result["data"]["index_revision"] != revision
+            or not result["data"]["items"]):
+        raise ValueError(f"workspace {workspace!r} search missed its fixture revision {revision}")
+    return revision
+
+
+async def seed(rpc, daemon, workspace, operations, *, search=False):
     await rpc.mutate("workspace.create", workspace, f"fixture-create-{workspace}",
                      name=f"Production scale fixture {workspace}", root=str(daemon.root / workspace))
     for offset in range(0, len(operations), SEED_BATCH_OPERATIONS):
         batch = operations[offset:offset + SEED_BATCH_OPERATIONS]
         await rpc.mutate("transaction.apply", workspace, f"fixture-{offset}", operations=batch)
+    if search:
+        await wait_for_search_capture(rpc, daemon, workspace)
 
 
 async def setup_traffic(rpc, daemon, args, report, topology):
@@ -671,7 +704,7 @@ async def measure_request_mix(rpc, daemon, args, report, mode, has_daemon_load):
         ticket["params"]["project_id"] = project
         operations.append(ticket)
     operations.extend(seed_comments(args.tickets, args.fixture_comments))
-    await seed(rpc, daemon, workspace, operations)
+    await seed(rpc, daemon, workspace, operations, search=mode != "writes")
     captured = await rpc.call("workspace.get", dict(workspace_id=workspace))
     initial_revision = int(captured["meta"]["workspace_revision"])
     rpc.samples.clear()

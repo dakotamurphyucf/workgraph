@@ -40,8 +40,9 @@ and counters are never silently clipped.
 
 planning_commits: committed planning transactions, including durable no-op receipts.
 Exact transport retries retrieve the existing receipt without increasing this count.
-history_commits/history_head: independent committed session journal and its digest; head
-is null only for empty history. Queries and rejected operations increase neither.
+history_commits/history_head: lifetime committed session journal count and its digest;
+head is null only for empty history. A verified retention job can reduce the hot
+history meter while these lifetime fields retain their values.
 observed_unix_ms: server observation time used for open status intervals.
 
 statuses: five rows for backlog,todo,in_progress,done,canceled. Each contains tickets
@@ -70,18 +71,22 @@ reported. Totals saturate at signed 64-bit maximum with overflow=true.
 ## Interpret admission meters
 
 planning_admission and storage_admission contain {name,unit,used,limit,remaining}.
-remaining=limit-used uses the exact ceilings enforced by the owning module.
+`limit` is the corresponding configured workspace quota. `remaining` is zero
+when usage reaches or exceeds the quota. Percent used saturates at 100, and exact
+usage stays visible through an overage.
 
 Planning meters: planning_payload_bytes (retained event payloads), tickets,projects,
 milestones,resources,referenced_resource_bytes,fact_keys,fact_version_bytes. Resource
 accounting deduplicates digest identities across retained resource versions; unknown
 optional sizes use the same conservative 64KiB allowance as the admission guard. This
 measures resource-reference allowance, not all disk content. Fact keys include
-tombstones and fact bytes include retained versions.
+tombstones and fact bytes include retained versions. Ticket admission counts hot
+tickets. Workspace status rows also describe retained cold terminal records.
 
 Storage meters: planning_commits,planning_transaction_bytes (full encoded retained
-transactions including receipts),history_commits,history_batch_bytes (retained encoded
-journal batches),active_uploads,reserved_upload_bytes. Private upload reservations count
+transactions including receipts),history_commits,history_batch_bytes (hot journal
+batches),session_sequence (highest event sequence across hot sessions),active_uploads,
+reserved_upload_bytes. Private upload reservations count
 declared sizes, including completed staging until forgotten; restart discards
 unpublished staging. Planning payload bytes and complete transaction bytes are different
 guards, not additive estimates of disk footprint.

@@ -52,7 +52,7 @@ async def compare(binaries):
                 group_planning_writes=True,
             )
             try:
-                await daemon.start()
+                _, startup_ms = await daemon.start()
                 if index == 0:
                     await scale.seed(
                         rpc,
@@ -62,19 +62,37 @@ async def compare(binaries):
                         + list(scale.seed_comments(1000, 12)),
                     )
 
-                async def query(key):
+                if index == 0:
+                    await scale.seed(rpc, daemon, "peer", [scale.seed_ticket(999)])
+                    await daemon.stop()
+                    _, startup_ms = await daemon.start()
+                open_rss = daemon.rss_bytes()
+                before_fence = time.perf_counter()
+                searched_revisions = {
+                    workspace: await scale.wait_for_search_capture(rpc, daemon, workspace)
+                    for workspace in ("work", "peer")
+                }
+
+                search_ready_ms = startup_ms + (time.perf_counter() - before_fence) * 1000
+
+                async def query(key, workspace="work"):
                     method, params = CASES[key]
                     start = time.perf_counter_ns()
                     result = await rpc.call(
                         method,
-                        {"workspace_id": "work", "limit": "5", **params},
+                        {"workspace_id": workspace, "limit": "5", **params},
                         record=False,
                     )
                     elapsed = (time.perf_counter_ns() - start) / 1000
-                    if key in reference:
-                        assert reference[key] == result, (key, binary)
+                    if method == "search.query":
+                        revision = searched_revisions[workspace]
+                        assert result["meta"]["workspace_revision"] == revision
+                        assert result["data"]["index_revision"] == revision
+                    identity = (workspace, key)
+                    if identity in reference:
+                        assert reference[identity] == result, (identity, binary)
                     else:
-                        reference[key] = result
+                        reference[identity] = result
                     return elapsed
 
                 idle = {key: [] for key in CASES}
@@ -95,14 +113,19 @@ async def compare(binaries):
                         group.create_task(search())
                     try:
                         loaded = [await query("context") for _ in range(100)]
+                        peer = [await query("one-title", "peer") for _ in range(50)]
                     finally:
                         done.set()
                 print(
                     json.dumps(
                         {
                             "binary": str(binary),
+                            "startup_ms": round(startup_ms, 2),
+                            "search_ready_ms": round(search_ready_ms, 2),
+                            "opened_rss_bytes": open_rss,
+                            "final_rss_bytes": daemon.rss_bytes(),
                             "idle": summary(idle),
-                            "under_six_searchers": summary({"context": loaded}),
+                            "under_six_searchers": summary({"context": loaded, "peer_search": peer}),
                         }
                     ),
                     flush=True,

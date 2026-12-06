@@ -236,7 +236,7 @@ async def run(args, report, log):
         trial = Trial(rpc, args, report)
         try:
             await daemon.start()
-            await seed(rpc, daemon, workspace, operations)
+            await seed(rpc, daemon, workspace, operations, search=True)
             initial = int((await rpc.call('workspace.get', params, record=False))['meta']['workspace_revision'])
             accepted_before = int((await rpc.call('daemon.load', record=False))['data']['accepted_connections'])
             revisions, elapsed_ms, errors = await mixed(trial, workspace, project, args)

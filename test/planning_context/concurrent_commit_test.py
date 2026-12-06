@@ -3,6 +3,7 @@
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -58,6 +59,33 @@ def response(client):
     return json.loads(exact(struct.unpack(">I", exact(4))[0]))
 
 
+def journal_frames(segment):
+    """Decode and verify the physical framing before making test assertions."""
+    offset = 0
+    while offset < len(segment):
+        magic, length, complemented, expected = struct.unpack_from(">8sII32s", segment, offset)
+        assert magic == b"WGSEG001" and complemented == (length ^ 0xffffffff)
+        offset += 48
+        body = segment[offset:offset + length]
+        assert len(body) == length and hashlib.sha256(body).digest() == expected
+        offset += length
+        assert segment[offset:offset + 8] == b"WGEND001"
+        offset += 8
+        count, = struct.unpack_from(">I", body)
+        cursor = 4
+        entries = []
+        for _ in range(count):
+            kind, digest, size = struct.unpack_from(">B32sI", body, cursor)
+            cursor += 37
+            record = body[cursor:cursor + size]
+            assert len(record) == size and hashlib.sha256(record).digest() == digest
+            assert kind == 1 or kind == 2
+            cursor += size
+            entries.append((kind, digest.hex(), record))
+        assert cursor == len(body)
+        yield entries
+
+
 @dataclass(frozen=True)
 class FaultBoundary:
     phase: str
@@ -80,9 +108,12 @@ class PlanningDaemonTestCase(unittest.TestCase):
         self.second_fired = self.root / "arm.second.fired"
         self.second_release = self.root / "arm.second.release"
         self.log = self.root / "daemon.log"
+        self.sync_trace = self.root / "sync.trace"
+        self.trace_syncs = False
         self.daemon = None
         self.promote = False
         self.group = False
+        self.group_flags = []
         self.addCleanup(self.stop)
 
     def start(self, action=None, *, second_fault=None, history_publication=False):
@@ -92,15 +123,17 @@ class PlanningDaemonTestCase(unittest.TestCase):
                 LD_PRELOAD=str(SHIM),
                 WG_FAULT_ARM=str(self.arm),
                 WG_FAULT_ACTION=action,
-                WG_FAULT_MATCH=str(self.workspace / "history" if history_publication else self.workspace),
+                WG_FAULT_MATCH=str(self.workspace / ("history/journal.v1.wgs" if history_publication
+                                                    else "planning.journal.v1.wgs")),
                 WG_FAULT_EXACT="1",
                 WG_FAULT_ERRNO=str(errno.EIO),
-                WG_FAULT_PHASE="directory_sync",
+                WG_FAULT_PHASE="file_sync",
                 WG_FAULT_WHEN="before",
-                # The first root sync belongs to the temporary HEAD; the
-                # second follows its rename and precedes its durable publish.
-                WG_FAULT_N="2",
+                WG_FAULT_N="1",
             )
+            if self.trace_syncs:
+                env.update(WG_FAULT_SYNC_TRACE=str(self.sync_trace),
+                           WG_FAULT_SYNC_TRACE_ROOT=str(self.workspace))
             if second_fault is not None:
                 env.update(
                     WG_FAULT_SECOND_PHASE=second_fault.phase,
@@ -115,7 +148,7 @@ class PlanningDaemonTestCase(unittest.TestCase):
             self.daemon = subprocess.Popen(
                 [str(EXE), "serve", str(self.root / "registry"), str(self.address),
                  *(["--promote-waiting-reads"] if self.promote else []),
-                 *(["--group-planning-writes"] if self.group else [])],
+                 *([] if self.group else ["--individual-planning-writes"]), *self.group_flags],
                 env=env, stdout=log, stderr=log,
             )
         deadline = time.monotonic() + 10
@@ -179,7 +212,17 @@ class PlanningDaemonTestCase(unittest.TestCase):
         })
         self.assertEqual(seed["meta"]["workspace_revision"], "1")
 
+    def planning_segment(self):
+        return self.workspace / "planning.journal.v1.wgs"
+
+    def planning_frames(self):
+        return list(journal_frames(self.planning_segment().read_bytes()))
+
     def head(self):
+        for frame in reversed(self.planning_frames()):
+            for kind, digest, record in reversed(frame):
+                if kind == 1:
+                    return {"digest": digest, "sequence": json.loads(record)["sequence"]}
         return json.loads((self.workspace / "HEAD.json").read_text())
 
     def wait_for_publish_boundary(self, *, second=False, sequence="2"):
@@ -304,10 +347,14 @@ class ConcurrentCommitTest(PlanningDaemonTestCase):
         self.kind(self.call("ticket.list", {"workspace_id": "demo", **continuation}), "Conflict")
 
     def test_planning_read_finishes_during_history_publication(self):
+        self.group_flags += ["--history-durability", "durable"]
         self.seed(action="pause", history_publication=True)
         self.ok("session.create", {**IDENTITY, "mutation_id": "create-session",
                                    "session_id": "trace", "title": "Trace"})
         expected = self.workspace_read("ticket.context", ticket_id="task")
+        # Establish a complete index before testing reads during the paused history sync.
+        search = self.workspace_read("search.query", text="Original", freshness="published")
+        self.assertTrue(search["data"]["items"])
         params = {**IDENTITY, "mutation_id": "append", "session_id": "trace",
                   "events": [{"client_id": "event", "role": "assistant", "kind": "message",
                               "phase": "completed", "payload": {"kind": "inline", "bytes_base64": "aGk="}}]}
@@ -319,6 +366,7 @@ class ConcurrentCommitTest(PlanningDaemonTestCase):
                     self.assertLess(time.monotonic(), deadline, self.log.read_text())
                     time.sleep(.01)
                 self.assertEqual(self.workspace_read("ticket.context", ticket_id="task"), expected)
+                self.assertEqual(self.workspace_read("search.query", text="Original"), search)
                 self.assertEqual(select.select([writer], [], [], 0)[0], [])
             finally:
                 self.release.touch()
@@ -368,7 +416,7 @@ class ConcurrentCommitTest(PlanningDaemonTestCase):
             self.kind(self.call(method, {"workspace_id": "demo", **params}), "Workspace_closed")
         self.ok("workspace.open", {**IDENTITY, "mutation_id": "reopen"})
         self.assert_committed_revision(committed["result"])
-        found = self.workspace_read("search.query", text="Updated")
+        found = self.workspace_read("search.query", text="Updated", freshness="published")
         self.assertEqual(found["meta"]["workspace_revision"], committed["result"]["meta"]["workspace_revision"])
         self.assertTrue(found["data"]["items"])
 

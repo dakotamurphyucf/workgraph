@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import time
 
 
 def canonical(value):
@@ -88,6 +89,19 @@ def event_from_line(line, ordinal):
     }
 
 
+def durable_append(client, params):
+    deadline = time.monotonic() + 30
+    while True:
+        response = client.call("session.append", params)
+        if response["meta"].get("durable") is True:
+            return body(response)
+        if response["meta"].get("durable") is not False or body(response) != {"session_id": params["session_id"]}:
+            raise RuntimeError("invalid append acknowledgement")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("append is still pending; retry with the saved cursor")
+        time.sleep(0.05)
+
+
 def ingest(client, *, source, state_path, workspace, session, actor, crash_after_ack=False):
     source = Path(source).resolve()
     state_path = Path(state_path)
@@ -115,10 +129,7 @@ def ingest(client, *, source, state_path, workspace, session, actor, crash_after
             prefix.update(line)
             if prefix.hexdigest() != pending["prefix_sha256"]:
                 raise ValueError("pending source line changed")
-            response = client.call("session.append", pending["params"])
-            result = body(response)
-            if response["meta"].get("durable") is not True:
-                raise RuntimeError("append did not acknowledge durability")
+            result = durable_append(client, pending["params"])
             state.update(next_line=pending["next_line"], prefix_sha256=pending["prefix_sha256"],
                          through=result["through"], pending=None)
             synced_save(state_path, state)
@@ -132,10 +143,7 @@ def ingest(client, *, source, state_path, workspace, session, actor, crash_after
             state["pending"] = {"params": params, "next_line": ordinal + 1,
                                 "prefix_sha256": prefix.hexdigest()}
             synced_save(state_path, state)
-            response = client.call("session.append", params)
-            result = body(response)
-            if response["meta"].get("durable") is not True:
-                raise RuntimeError("append did not acknowledge durability")
+            result = durable_append(client, params)
             if crash_after_ack:
                 os._exit(75)  # External driver deliberately resets this adapter.
             state.update(next_line=ordinal + 1, prefix_sha256=prefix.hexdigest(),

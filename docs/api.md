@@ -1,13 +1,10 @@
 # API and runtime reference
 
-This guide describes the 0.7.0 preview contracts: API 0.7, workspace/export format 6
-and history batch format 2. Registry and planning transaction/event formats remain 5.
-Use matching executable, skill and guides. The offline [migration helper](migration.md)
-converts the supported 0.6.2 workspace representation into a fresh root; normal
-startup/restore do not convert old data. Resolve old uncertain writes with the old
-binary before migration, then use fresh registry, context and request journals.
-See [compatibility](../skills/workgraph/references/compatibility.md) for independent
-format identifiers.
+This guide describes Workgraph 0.9.0 and application API 0.7. New workspace and
+export data uses format 8. Registry and planning transaction/event formats are 5,
+and history batch format is 2. Use the matching executable, skill and guides.
+The first successful open upgrades a format-6 workspace. The released 0.6.2 format
+requires an offline conversion into a fresh root. [Upgrade and migration](migration.md) · [Format identifiers](../skills/workgraph/references/compatibility.md)
 
 | Capability | Focused operating contract |
 | --- | --- |
@@ -33,8 +30,12 @@ linked guides below.
 
 Every successful JSON-RPC response has `result.data` (the operation output) and
 `result.meta` (applicable durability, query revision, capture and budget metadata).
-Planning writes report `meta.durable` and `meta.workspace_revision`; domain query
-revisions and history positions remain distinct. See the exact
+Planning writes report `meta.durable: true` and `meta.workspace_revision`.
+By default, a newly buffered `session.append` returns only its session ID and
+`meta.durable: false`. Committed append receipts supply event references and a
+`through` watermark. [Transcript integration](history-integration.md)
+
+See the exact
 [shared contract](../skills/workgraph/references/cli-contract.md) and [capability index](../skills/workgraph/SKILL.md)
 for discovery. Exact parameters, defaults, tagged alternatives and complete results
 are generated from the executable in the [per-method reference](../skills/workgraph/references/api/index.md).
@@ -266,13 +267,28 @@ includes activity since handoff coverage. Use [ticket.resume](../skills/workgrap
 for a captured resume packet and [ticket.blockers](../skills/workgraph/references/api/ticket.blockers.md)
 for further prerequisite details.
 
-Search is an ASCII case-insensitive substring match over current workspace,
-project, milestone and ticket fields, comments, handoffs, resource metadata and
-text resource prefixes. `text` is 1–256 bytes. `kinds` may select `workspace`,
-`project`, `milestone`, `ticket`, `comment`, `handoff`, `resource`, `resource_text`.
+Search is an ASCII case-insensitive substring match over workspace, project,
+milestone and ticket fields, comments, handoffs, resources and facts in a captured
+planning revision. `text` is 1–256 bytes. `kinds` may select `workspace`,
+`project`, `milestone`, `ticket`, `comment`, `handoff`, `resource`, `resource_text`, `fact`.
 Results sort by that kind order, then stable ID. Each hit includes source revision,
-target, matched fields, original byte offsets and UTF-8 snippets. `index_revision`
-is the workspace revision read; there is no asynchronously stale index.
+target, matched fields, original byte offsets and UTF-8 snippets.
+
+The default `freshness: "indexed"` uses an available indexed snapshot, which may
+lag the latest durable revision. Use `freshness: "published"` for a search that
+waits for the durable revision observed at admission. `data.index_revision` and
+`meta.workspace_revision` both report the revision that was actually searched.
+Coverage, including `current_revisions_only`, is relative to that revision.
+
+The default `count_mode: "exact"` counts all matching sources. Use
+`count_mode: "bounded"` to stop after verifying one hit past the requested
+`limit`. Bounded pages include `has_more` and report `remaining: null` when
+the exact count is unknown. If verification exhausts the candidates, `remaining`
+is exact. `next_offset` advances by the number of whole hits actually returned,
+including when `max_bytes` shortens the page. Continue with the original filters,
+`offset: next_offset` and `at_revision: meta.workspace_revision`. `sources_scanned`
+describes the scoped source corpus before match verification.
+If the next search selects a different revision, the continuation returns `Conflict`.
 
 Text extraction reads at most 32 current files, 64 KiB per file and 1 MiB total per
 request. Supported MIME types are text/*, application/json, application/xml and
@@ -443,9 +459,10 @@ model account, or first-party MCP server is required.
 
 Exports contain readable project/milestone/ticket Markdown, complete workspace JSON,
 resource versions, transaction audit records and a `portable/` directory holding
-the canonical workspace tree. The current version-1 manifest records file hashes,
-workspace identity, captured planning revision/head, history head and full-export
-options. Earlier prototype manifest shapes are unsupported. Output is published
+the canonical workspace tree. The format-8 manifest records file hashes, workspace
+identity, captured planning revision/head, history head and full-export options.
+The daemon verifies released format-6 workspace exports and accepts them for
+restore into fresh format-8 roots. Output is published
 by an exclusive directory rename after staging is complete.
 A small POSIX adapter uses macOS `renamex_np(RENAME_EXCL)` or Linux
 `renameat2(RENAME_NOREPLACE)` so even a raced empty destination is never overwritten.
@@ -478,8 +495,9 @@ snapshot; the container includes member hashes and no original-machine root path
 `export list` uses bounded pages. Pass its `snapshot` value as `--at-snapshot` for
 subsequent offsets; changes to jobs invalidate the listing instead of mixing pages.
 
-After `workspace.close`, commit/copy the workspace's `workspace.json`, `HEAD.json`,
-`transactions/`, `blobs/` and generated `.gitignore` using your normal Git tools.
+After `workspace.close`, commit or copy the closed workspace tree, including its
+descriptor, loose planning prefix, blobs, planning journal, complete `history/`
+directory and generated `.gitignore`. Preserve any external archive separately.
 Keep `.local/` untracked. Pull on the receiving machine while its workspace is
 closed, then `workspace.register` the new root or `workspace.open` its existing
 registration. Only one machine writes at a time. No automatic Git operations run.
@@ -560,19 +578,21 @@ allowed; dependency cycles remain rejected.
 ## Storage and ownership
 
 The main Eio domain owns in-memory projections and serializes requests. One Eio
-worker domain owns disk operations and its own switch/file lifetimes. A request
-first produces validated resolved events, then installs blobs and an immutable
-transaction, then replaces/syncs `HEAD.json`. Only after durable acknowledgement
-does the dispatcher publish the candidate and answer. Client disconnection does
-not cancel an admitted mutation. The socket listener remains concurrent while
-the dispatcher waits for persistence.
+worker domain owns planning persistence and its switch and file lifetimes. The
+dispatcher prepares validated planning events in order. The storage owner appends
+transactions, exact receipts and eligible inline blobs to a checksummed journal
+frame and syncs it. The dispatcher publishes the durable revision before sending
+acknowledgements. Client disconnection can leave an admitted mutation running.
+While the storage owner waits for I/O, eligible reads can use the last published
+revision. [Planning journal and recovery](acceptance/planning-journal.md)
 
 The registry and each workspace have OS advisory locks. Recovery follows the
 authoritative head, ignores uncommitted orphan files and quarantines invalid
-chains/blobs. External head/descriptor edits fence further writes. An uncertain
-head write requires closing/recovering the workspace before retrying. A registry
-write failure requires daemon restart. Closed intent and last-closed head survive
-restart, allowing detection of rollback/divergence against that known head.
+chains and blobs. External edits to managed state fence further writes. An
+uncertain publication requires workspace recovery before retrying the exact
+request. A registry write fence requires daemon restart. Closed intent and
+last-closed heads survive restart, allowing detection of rollback or divergence
+against those heads.
 
 Workgraph is for a trusted local user and local filesystems. Actor names are audit
 attribution, not authentication. Keep runtime/root parent directories private.

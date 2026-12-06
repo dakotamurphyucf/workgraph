@@ -8,6 +8,7 @@ type t =
   ; events : Jsonaf.t
   ; result : Jsonaf.t
   ; blobs : (string * string) list
+  ; ticket_retention : bool
   }
 
 module Observation = struct
@@ -33,6 +34,7 @@ let expanded_operation_count t = t.expanded_operation_count
 let events t = t.events
 let result t = t.result
 let blobs t = t.blobs
+let is_ticket_retention t = t.ticket_retention
 
 let claim_path_cleanup t (ticket : Ticket.t) ~actor ~run ~timestamp =
   Option.value_map ticket.claim ~default:[] ~f:(fun claim ->
@@ -1486,6 +1488,7 @@ let rec stage ?(validated_snapshot = false) t command ~actor ~run ~timestamp ~no
       let change, result =
         unwrap_domain
           (Facts.prepare
+             ~profile:t.capacity
              t.facts
              command
              ~actor
@@ -2392,6 +2395,7 @@ let rec stage ?(validated_snapshot = false) t command ~actor ~run ~timestamp ~no
       | Project_put _
       | Milestone_put _
       | Ticket_put _
+      | Ticket_cold _
       | Comment_changed (Create _)
       | Handoff_put _
       | Resource_changed (Metadata_changed _) -> updated, change :: resolved)
@@ -2399,7 +2403,16 @@ let rec stage ?(validated_snapshot = false) t command ~actor ~run ~timestamp ~no
   staged, List.rev resolved, result, blobs
 ;;
 
-let prepare_outcome t ?run ?now_unix_ms command ~actor ~timestamp ~observe_empty =
+let prepare_outcome
+      t
+      ?run
+      ?now_unix_ms
+      command
+      ~actor
+      ~timestamp
+      ~observe_empty
+      ~defer_search_index
+  =
   Json.decode (fun () ->
     let commands, is_batch =
       match command with
@@ -2512,7 +2525,13 @@ let prepare_outcome t ?run ?now_unix_ms command ~actor ~timestamp ~observe_empty
       Submission.Observed
         { Observation.workspace_revision = t.revision; result = List.hd_exn results }
     else (
-      require (t.revision < 100_000) Invalid_argument "MVP transaction limit is 100000";
+      Admission.check
+        t.capacity
+        Planning_commits
+        ~used:t.revision
+        ~attempted:(t.revision + 1)
+        ~kind:Invalid_argument
+      |> unwrap_domain;
       validate_successor ~previous:t staged;
       List.iter changes ~f:(function
         | Event.Agent_run_changed
@@ -2614,7 +2633,7 @@ let prepare_outcome t ?run ?now_unix_ms command ~actor ~timestamp ~observe_empty
         | _, Some _ -> assert false
       in
       let candidate =
-        match replay t events with
+        match replay ~defer_search_index ~admit:true t events with
         | Ok state -> state
         | Error error -> raise (Json.Decode_error error)
       in
@@ -2628,19 +2647,133 @@ let prepare_outcome t ?run ?now_unix_ms command ~actor ~timestamp ~observe_empty
         else List.hd_exn results
       in
       Submission.Prepared
-        { candidate; expanded_operation_count; events; result; blobs = List.rev blobs }))
+        { candidate
+        ; expanded_operation_count
+        ; events
+        ; result
+        ; blobs = List.rev blobs
+        ; ticket_retention = false
+        }))
 ;;
 
-let prepare t ?run ?now_unix_ms command ~actor ~timestamp =
+let prepare_ticket_retention
+      t
+      ?(defer_search_index = false)
+      ~candidates
+      ~cutoff_unix_ms
+      ~actor
+      ~timestamp
+      ()
+  =
+  Json.decode (fun () ->
+    let count = List.length candidates in
+    require
+      (count > 0 && count <= Ticket_retention.max_cohort)
+      Invalid_argument
+      "ticket retention requires a nonempty bounded cohort";
+    let observed = Ticket_retention.timestamp_ms timestamp in
+    require
+      (Int64.(cutoff_unix_ms >= 0L)
+       && Option.exists observed ~f:(fun now -> Int64.(cutoff_unix_ms <= now)))
+      Invalid_argument
+      "ticket retention cutoff must precede a valid UTC observation";
+    let archive_bytes, archives =
+      List.fold_map candidates ~init:0 ~f:(fun total selected ->
+        let selected : Ticket_retention.Candidate.t = selected in
+        let current = ticket_retention_candidate t ~cutoff_unix_ms selected.ticket in
+        require
+          (selected.revision = current.revision
+           && Ticket_retention.Candidate.eligible selected
+           && Ticket_retention.Candidate.eligible current)
+          Conflict
+          "ticket retention candidate changed or is no longer eligible";
+        let bytes = ticket_archive_bytes t selected.ticket in
+        let size = String.length bytes in
+        let total = total + size in
+        require
+          (size <= Ticket_retention.max_archive_bytes
+           && total <= Ticket_retention.max_cohort_bytes)
+          Invalid_argument
+          "ticket retention cohort exceeds the archive byte budget";
+        let entry =
+          Ticket_retention.Entry.create
+            ~ticket:selected.ticket
+            ~revision:selected.revision
+            ~cutoff_unix_ms
+            ~digest:(Json.hash bytes)
+          |> unwrap_domain
+        in
+        total, (entry, bytes))
+    in
+    let workspace_revision = t.revision + 1 in
+    let events =
+      Json.obj
+        [ "version", Current_format.value Planning_events
+        ; "revision", Json.int workspace_revision
+        ; "actor", Id.Actor.jsonaf_of_t actor
+        ; "timestamp", Json.string timestamp
+        ; ( "changes"
+          , `Array
+              (List.map archives ~f:(fun (entry, _) ->
+                 Event.jsonaf_of_t (Event.Ticket_cold entry))) )
+        ]
+    in
+    let defer_search_index =
+      defer_search_index || t.search_index_revision <> t.revision
+    in
+    let candidate = replay ~defer_search_index t events |> unwrap_domain in
+    let report =
+      Ticket_retention.Report.create
+        ~archived_tickets:count
+        ~archive_bytes
+        ~workspace_revision
+    in
+    let prepared =
+      { candidate
+      ; expanded_operation_count = count
+      ; events
+      ; result = Ticket_retention.Report.to_json report
+      ; blobs = []
+      ; ticket_retention = true
+      }
+    in
+    prepared, archives, report)
+;;
+
+let prepare t ?run ?now_unix_ms ?(defer_search_index = false) command ~actor ~timestamp =
   Result.map
-    (prepare_outcome t ?run ?now_unix_ms command ~actor ~timestamp ~observe_empty:false)
+    (prepare_outcome
+       t
+       ?run
+       ?now_unix_ms
+       command
+       ~actor
+       ~timestamp
+       ~observe_empty:false
+       ~defer_search_index)
     ~f:(function
     | Submission.Prepared prepared -> prepared
     | Observed _ -> assert false)
 ;;
 
-let prepare_submission t ?run ?now_unix_ms command ~actor ~timestamp =
-  prepare_outcome t ?run ?now_unix_ms command ~actor ~timestamp ~observe_empty:true
+let prepare_submission
+      t
+      ?run
+      ?now_unix_ms
+      ?(defer_search_index = false)
+      command
+      ~actor
+      ~timestamp
+  =
+  prepare_outcome
+    t
+    ?run
+    ?now_unix_ms
+    command
+    ~actor
+    ~timestamp
+    ~observe_empty:true
+    ~defer_search_index
 ;;
 
 let required_blobs prepared =
@@ -2665,6 +2798,7 @@ let required_blobs prepared =
     | Project_put _
     | Milestone_put _
     | Ticket_put _
+    | Ticket_cold _
     | Comment_changed _
     | Handoff_put _
     | Settings_changed _

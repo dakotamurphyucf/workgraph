@@ -44,6 +44,8 @@ class Runner:
                 raise ValueError('saved step changed: ' + step + '; use a fresh workspace/state directory')
         else:
             adapter.synced_save(path, request)
+        if request['method'] == 'session.append':
+            return adapter.durable_append(self.client, request['params'])
         response = self.client.call(request['method'], request['params'])
         return adapter.body(response)
 

@@ -137,9 +137,11 @@ let%expect_test "fenced history retains safe close baseline and permits recovery
               |> ignore;
               let capture = Store.history_capture store |> ok in
               let head = Session_store.Capture.head capture in
-              Disk.replace
-                Eio.Path.(fs / root / "history/HEAD.json")
-                (Session_store.Capture.head_bytes capture ^ "\n");
+              Eio.Path.with_open_out
+                Eio.Path.(fs / root / "history/journal.v1.wgs")
+                ~append:true
+                ~create:`Never
+                (fun file -> Eio.Flow.copy_string "short tail" file);
               report "first guarded capture" (Store.history_capture store);
               report "subsequent guarded capture" (Store.history_capture store);
               printf
@@ -276,7 +278,7 @@ let%expect_test "live canonical directory substitution fences before publication
     |}]
 ;;
 
-let%expect_test "history batch directory symlinks fail live capture and reopen" =
+let%expect_test "history segment symlinks fail live capture and reopen" =
   with_workspace (fun ~sw ~fs ~directory ~root ->
     let store, _ = Store.open_existing ~sw ~fs ~root |> ok in
     Exn.protect
@@ -294,10 +296,10 @@ let%expect_test "history batch directory symlinks fail live capture and reopen" 
             ~request_hash:(Json.hash "create"))
         |> ok
         |> ignore;
-        let batches = Eio.Path.(fs / root / "history/batches") in
-        let external_root = directory ^ "/external" in
-        Eio.Path.rename batches Eio.Path.(fs / external_root);
-        Eio.Path.symlink ~link_to:external_root batches;
+        let segment = Eio.Path.(fs / root / "history/journal.v1.wgs") in
+        let external_file = directory ^ "/external" in
+        Eio.Path.rename segment Eio.Path.(fs / external_file);
+        Eio.Path.symlink ~link_to:external_file segment;
         show_kind "live history capture" (Store.history_capture store);
         show_kind "subsequent history capture" (Store.history_capture store);
         Store.close store;

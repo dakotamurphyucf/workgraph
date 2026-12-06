@@ -13,6 +13,9 @@ val fit : ?measure:(Jsonaf.t -> int) -> max_bytes:int -> Jsonaf.t -> Jsonaf.t
 
 val prefix : string -> max_bytes:int -> string
 
+(** Byte length of [prefix] without copying its text. *)
+val prefix_length : string -> max_bytes:int -> int
+
 (** Add exact budget metadata without changing any payload field or item. The
     caller selects a whole-item prefix and supplies the count omitted by byte
     fitting (not ordinary limit pagination). [returned_bytes] uses [measure]

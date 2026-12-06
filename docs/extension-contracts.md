@@ -12,14 +12,13 @@ owns model calls, context selection, compaction policy, agent launching, externa
 side effects, provider token accounting, and deciding which work to pursue. No
 MCP server, external database, broker, or distributed consensus service is needed.
 
-This preview has one current format. Earlier prototype schemas and migrations are
-not supported. Format tags reject unexpected data; they do not introduce a second
-implementation or compatibility branch.
+The daemon opens workspaces in the current format. The offline migration command
+can copy a supported older root into a new directory. [Supported source formats](migration.md)
 
 | Operations | Owner and durable boundary | Retry and retrieval |
 | --- | --- | --- |
-| Planning, boards, threads, requests, teams, subscriptions, runs, attempts, reservations, evidence, review, templates, budgets | The serial dispatcher prepares an immutable transaction; the persistence worker syncs referenced blobs, the transaction, and HEAD before publishing state | Actor-scoped mutation IDs return the original committed receipt; changed content conflicts. Standalone empty claim-next is a nondurable observation with no receipt and may reevaluate. Explicit atomic batches either publish all effects or none |
-| Session create/archive/append | The same persistence owner maintains a separate immutable journal and synced history HEAD | Stable mutation IDs recover lost acknowledgements. Per-session client event IDs deduplicate exact content and reject changed content. Appending a transcript does not consume a planning revision |
+| Planning, boards, threads, requests, teams, subscriptions, runs, attempts, reservations, evidence, review, templates, budgets | The serial dispatcher prepares an immutable transaction. The persistence worker syncs a journal frame containing the changes, inline resource bytes and receipts before publishing state. External uploads must already be durable. | Actor-scoped mutation IDs return the original committed receipt; changed content conflicts. Standalone empty claim-next is a nondurable observation with no receipt and may reevaluate. Explicit atomic batches either publish all effects or none |
+| Session create/archive/append | A separate journal records events, inline content and receipts. Durable operations return after the journal sync. By default the daemon accepts transcript appends in memory and makes them visible when their group is published. Start it with `--history-durability durable` to wait for publication on every append. | Stable mutation IDs recover committed receipts. Per-session client event IDs deduplicate exact content and reject changed content. An accepted buffered append can be lost in a crash. Appending a transcript does not consume a planning revision. |
 | Historical reads and lexical search | A bounded history worker reads an immutable capture while the workspace root is pinned | Exact payload bytes and complete supplied searchable text remain separate. A private disk index can be rebuilt. Explicit heads and event references recover an earlier context |
 | Changes read/wait | Durable audit metadata only; a parked connection waits outside the transaction dispatcher | Cursors bind workspace, source, filters, a captured upper bound, and history lineage. Changed or unavailable history requires an explicit rescan. Bodies are retrieved separately |
 | Coordinator overview | A pure view of committed state plus explicitly advisory heartbeat observations | Pagination binds revision, authoritative HEAD, filters, captured time, and heartbeat observations. Budget limits preserve whole rows; an oversized row stays at the same cursor |

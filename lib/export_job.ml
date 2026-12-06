@@ -20,7 +20,7 @@ module Capture = struct
   let validate t =
     if
       t.revision < 0
-      || t.revision > 100_000
+      || t.revision > Admission.Limit.ceiling Planning_commits
       || not (Bool.equal (t.revision = 0) (Option.is_none t.head))
     then Json.fail Corrupt_store "captured revision and head disagree";
     List.iter

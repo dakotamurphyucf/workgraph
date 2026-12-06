@@ -1,6 +1,9 @@
 # Grouped planning publication under load
 
-Grouped publication remains opt-in. The reviewed build shortened both
+These measurements used the earlier file-per-transaction planning store. For the
+current one-sync format and its measurements, see the [planning journal qualification](planning-journal.md).
+
+Grouped publication was opt-in in the measured build. The current daemon groups queued planning writes by default. The reviewed build shortened both
 1,000-agent synchronized workflows on each host. macOS elapsed fell from
 22.01 and 10.32 seconds to 6.45 and 6.34 seconds. Linux elapsed fell from
 39.69 and 42.49 seconds to 9.04 and 8.57 seconds. Grouped macOS trials used
@@ -22,9 +25,9 @@ trials recorded zero pre-send retries, so those elapsed differences reflect
 work after connection as well as the scheduled launches.
 
 Use `workgraph serve "$REGISTRY" "$SOCKET" --group-planning-writes` with
-absolute paths to enable grouped publication. The daemon can publish up to
+absolute paths to enable grouped publication. The build measured below published up to
 16 consecutive eligible writes already queued for a workspace using one HEAD
-replacement. The group retains a 4 MiB bound on encoded transaction bytes.
+replacement. The format-8 journal raises the limit to 64. The group retains a 4 MiB bound on encoded transaction bytes.
 Each committed request keeps its own revision, result, receipt and mutation
 identity. The default publishes writes one at a time.
 [Eligible methods](../../skills/workgraph/references/administration.md#group-queued-planning-writes)

@@ -56,8 +56,11 @@ let () =
            ~prepared:(prepare state)
            ~key:"other:wrong"
            ~request_hash:(String.make 64 '0'));
-      if not (List.is_empty (Eio.Path.read_dir Eio.Path.(fs / root / "transactions")))
-      then failwith "failed validation wrote transactions";
+      (match
+         Eio.Path.kind ~follow:false Eio.Path.(fs / root / Planning_journal.segment_name)
+       with
+       | `Not_found -> ()
+       | _ -> failwith "failed validation created a planning journal");
       ignore
         (Store.commit
            store
