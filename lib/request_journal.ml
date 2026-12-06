@@ -57,7 +57,7 @@ module Mutation = struct
     let params = Protocol.Request.params request in
     let administrative =
       List.exists
-        Administration_api.methods
+        (Administration_api.methods @ Retention_api.methods)
         ~f:(fun (Api_method.Packed.Pack method_definition) ->
           String.equal method_ (Api_method.name method_definition))
     in

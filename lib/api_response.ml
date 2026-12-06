@@ -204,3 +204,19 @@ let sized_planning_read ~workspace_revision ~data ~budget =
   let budget = Json.obj (("returned_bytes", Json.int bytes) :: fields) in
   result budget, bytes
 ;;
+
+let size_complete_planning_read ~workspace_revision ~data ~max_bytes =
+  sized_planning_read
+    ~workspace_revision
+    ~data
+    ~budget:
+      (Json.obj
+         [ "max_bytes", Json.int max_bytes
+         ; "returned_bytes", Json.int 0
+         ; "truncated", `False
+         ; "omitted_fields", Json.int 0
+         ; "omitted_items", Json.int 0
+         ; "details", `Array []
+         ; "details_complete", `True
+         ])
+;;

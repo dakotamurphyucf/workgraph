@@ -41,7 +41,7 @@ let inspect_all ~fs ~source ~roots =
     let manifest =
       Disk.read Eio.Path.(directory / "manifest.json") |> Json.parse |> Disk.unwrap
     in
-    Current_format.validate Registry_export manifest |> Disk.unwrap;
+    let format = Snapshot.Format.workspace_set manifest |> Disk.unwrap in
     check_directory directory (String.Set.of_list [ "manifest.json"; "workspaces" ]);
     Json.fields
       manifest
@@ -76,6 +76,8 @@ let inspect_all ~fs ~source ~roots =
       let id = Id.Workspace.to_string capture.workspace in
       let source = source ^ "/workspaces/" ^ id in
       let verified = Snapshot.verify ~fs ~directory:source |> Disk.unwrap in
+      if not (Snapshot.Format.equal format (Snapshot.Verified.format verified))
+      then Json.fail Corrupt_store "workspace-set export contains mixed formats";
       let actual_hash, _ =
         File_content.inspect
           Eio.Path.(fs / source / "manifest.json")

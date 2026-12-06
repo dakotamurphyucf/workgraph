@@ -8,6 +8,11 @@ type t
     abandoned .part files are discarded while holding the workspace writer lock. *)
 val create : directory:Eio.Fs.dir_ty Eio.Path.t -> t
 
+val create_with_capacity
+  :  capacity:Admission.Profile.t
+  -> directory:Eio.Fs.dir_ty Eio.Path.t
+  -> t
+
 val begin_upload
   :  t
   -> id:Id.Upload.t

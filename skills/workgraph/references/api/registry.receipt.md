@@ -150,7 +150,7 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
       ],
       "description": "Path is a JSON pointer into the public result; omitted is positive."
     },
-    "history_capture_c755d1142bca958e9d73c7ba7baf72c87860c96ec4800e8593b983373fde8db9": {
+    "history_capture_0d0725d2928fffbe493bfbff7abf051b67311482b1209cd2ab817f9610c2aeb4": {
       "additionalProperties": false,
       "properties": {
         "head": {
@@ -174,13 +174,13 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "1000000"
+              "x-maximumDecimal": "10000000"
             }
           ],
           "description": "History journal commit sequence, independent of planning."
         },
         "sessions": {
-          "$ref": "#/$defs/sessions_8b4cb95d903fadbd84b98887273e1df06000c9b52e235f82d315493b413a36f7"
+          "$ref": "#/$defs/sessions_232fcea69abffb305e7e63d7961d06022bb5ca0a95a035ce5026019051d94a93"
         },
         "workspace_id": {
           "allOf": [
@@ -199,23 +199,15 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
       ],
       "type": "object"
     },
-    "history_capture_e1679c7e275d9335f255c9a76c9b72a067036bd2cef4e6c4ad939493562c9d07": {
+    "history_capture_461b631788a96734736b0839e97e6c281ba33613bc5c6a10817fd01d916ceade": {
       "allOf": [
         {
-          "$ref": "#/$defs/history_capture_c755d1142bca958e9d73c7ba7baf72c87860c96ec4800e8593b983373fde8db9"
+          "$ref": "#/$defs/history_capture_0d0725d2928fffbe493bfbff7abf051b67311482b1209cd2ab817f9610c2aeb4"
         }
       ],
       "description": "Immutable history journal capture. Zero sequence iff head is null; an empty capture has no sessions. Omitted sessions means watermarks are not included, not that the workspace has no sessions. Session IDs are unique; through counts session events, not journal commits."
     },
-    "metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017"
-        }
-      ],
-      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
-    },
-    "metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017": {
+    "metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd": {
       "additionalProperties": false,
       "properties": {
         "budget": {
@@ -225,14 +217,14 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
           "type": "boolean"
         },
         "history_capture": {
-          "$ref": "#/$defs/history_capture_e1679c7e275d9335f255c9a76c9b72a067036bd2cef4e6c4ad939493562c9d07"
+          "$ref": "#/$defs/history_capture_461b631788a96734736b0839e97e6c281ba33613bc5c6a10817fd01d916ceade"
         },
         "history_sequence": {
           "allOf": [
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "1000000"
+              "x-maximumDecimal": "10000000"
             }
           ],
           "description": "History journal commit sequence, independent of planning."
@@ -281,6 +273,14 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
       },
       "required": [],
       "type": "object"
+    },
+    "metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd"
+        }
+      ],
+      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
     },
     "next_request_001f8c3a3c0ec01762b6a78983f1a5d31310b42f6421426d6a09744548c2e178": {
       "anyOf": [
@@ -523,7 +523,7 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
       ],
       "description": "Validated bounded client-added continuation metadata; daemon payload budget remains separate."
     },
-    "sessions_8b4cb95d903fadbd84b98887273e1df06000c9b52e235f82d315493b413a36f7": {
+    "sessions_232fcea69abffb305e7e63d7961d06022bb5ca0a95a035ce5026019051d94a93": {
       "items": {
         "additionalProperties": false,
         "properties": {
@@ -541,7 +541,7 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
               {
                 "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                 "type": "string",
-                "x-maximumDecimal": "1000000"
+                "x-maximumDecimal": "10000000"
               }
             ],
             "description": "Event sequence within one history session."
@@ -553,7 +553,7 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
         ],
         "type": "object"
       },
-      "maxItems": 1000000,
+      "maxItems": 10000000,
       "type": "array"
     }
   },
@@ -609,7 +609,7 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
                       "x-maxDepth": 64
                     },
                     "meta": {
-                      "$ref": "#/$defs/metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e"
+                      "$ref": "#/$defs/metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e"
                     }
                   },
                   "required": [
@@ -636,7 +636,7 @@ For preconditions and a small example, run `workgraph help registry.receipt`. Us
       ]
     },
     "meta": {
-      "$ref": "#/$defs/metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e"
+      "$ref": "#/$defs/metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e"
     }
   },
   "required": [

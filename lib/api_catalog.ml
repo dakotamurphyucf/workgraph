@@ -130,6 +130,7 @@ let discovery (Api_method.Packed.Pack method_) =
 let methods =
   Daemon_methods.methods
   @ Administration_api.methods
+  @ List.map Retention_api.methods ~f:scoped
   @ List.map (Attention_api.overview_method :: Attention_api.methods) ~f:scoped
   @ Change_feed_api.methods
   @ List.map Coordinator_api.methods ~f:scoped
@@ -208,12 +209,20 @@ let validate_request ~method_ ~params =
       ~f:(fun _ -> ()))
 ;;
 
-let validate_response ~method_ response =
-  Option.map (find method_) ~f:(fun (Api_method.Packed.Pack descriptor) ->
+(* Compose these immutable codecs once. Constructing an envelope codec builds
+   its JSON schema as well as its decoder. Only decoding is per response. *)
+let response_validators =
+  Map.map by_name ~f:(fun (Api_method.Packed.Pack descriptor) ->
     let codec = Api_response.codec (Api_method.response_codec descriptor) in
-    match Api_codec.decode codec (Api_response.to_json response) with
-    | Ok _ -> ()
-    | Error problem -> raise (Api_method.Invalid_response (method_, problem)))
+    fun response ->
+      match Api_codec.decode codec (Api_response.to_json response) with
+      | Ok _ -> ()
+      | Error problem ->
+        raise (Api_method.Invalid_response (Api_method.name descriptor, problem)))
+;;
+
+let validate_response ~method_ response =
+  Option.map (Map.find response_validators method_) ~f:(fun validate -> validate response)
 ;;
 
 let describe () =

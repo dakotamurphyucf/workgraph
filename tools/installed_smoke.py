@@ -99,7 +99,7 @@ def mutate(method, **params):
 
 def start(registry):
     global process
-    process = subprocess.Popen([str(exe), "serve", str(root / registry), address],
+    process = subprocess.Popen([str(exe), "serve", str(root / registry), address, "--history-durability", "durable"],
                                env=environment, stdout=daemon_log, stderr=daemon_log)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:

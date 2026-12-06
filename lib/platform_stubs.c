@@ -4,15 +4,19 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/un.h>
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
 #include <caml/mlvalues.h>
+#include <caml/alloc.h>
 #include <caml/memory.h>
 #include <caml/fail.h>
 #include <caml/threads.h>
@@ -22,6 +26,33 @@ CAMLprim value workgraph_socket_path_max_bytes(value v_unit)
 {
   (void)v_unit;
   return Val_long(sizeof(((struct sockaddr_un *)0)->sun_path) - 1);
+}
+
+CAMLprim value workgraph_filesystem_space(value v_fd)
+{
+  CAMLparam1(v_fd);
+  CAMLlocal3(v_available, v_device, v_pair);
+  struct statvfs filesystem;
+  struct stat directory;
+  int fd = Int_val(v_fd);
+  caml_enter_blocking_section();
+  int result = fstatvfs(fd, &filesystem);
+  if (result == 0) result = fstat(fd, &directory);
+  int saved_errno = errno;
+  caml_leave_blocking_section();
+  if (result == -1) caml_unix_error(saved_errno, "filesystem_space", Nothing);
+  if (!S_ISDIR(directory.st_mode)) caml_unix_error(ENOTDIR, "filesystem_space", Nothing);
+  uint64_t blocks = filesystem.f_bavail;
+  uint64_t unit = filesystem.f_frsize == 0 ? filesystem.f_bsize : filesystem.f_frsize;
+  uint64_t available = unit != 0 && blocks > INT64_MAX / unit
+    ? INT64_MAX
+    : blocks * unit;
+  v_available = caml_copy_int64((int64_t)available);
+  v_device = caml_copy_int64((int64_t)directory.st_dev);
+  v_pair = caml_alloc_tuple(2);
+  Store_field(v_pair, 0, v_available);
+  Store_field(v_pair, 1, v_device);
+  CAMLreturn(v_pair);
 }
 
 CAMLprim value workgraph_rename_exclusive(value v_src, value v_dst)

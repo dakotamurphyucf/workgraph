@@ -44,6 +44,7 @@ let read t request =
               | Policy_unchanged _
               | Allocation_empty _
               | Ticket_recovered _
+              | Ticket_cold _
               | Signal_receipt _
               | Settings_changed _
               | Workspace_updated _

@@ -313,6 +313,12 @@ function Search({ context, selection, controller }: HistoryAnalyticsFeatureProps
               payloads remain available in History.
             </p>
           )}
+          {page.data.cold_coverage?.included === false && (
+            <p>
+              This search omitted {page.data.cold_coverage.omitted_sessions} sessions and{" "}
+              {page.data.cold_coverage.omitted_events} events in cold storage.
+            </p>
+          )}
           {page.data.omitted_for_budget !== "0" && (
             <p>
               {page.data.omitted_for_budget} matching record omitted at this byte boundary; native

@@ -9,15 +9,17 @@ let of_params params =
   value
 ;;
 
-let prefix text ~max_bytes =
+let prefix_length text ~max_bytes =
   if max_bytes < 0 then Json.fail Invalid_argument "prefix byte count is negative";
   let rec boundary n =
     if n > 0 && n < String.length text && Char.to_int text.[n] land 0xc0 = 0x80
     then boundary (n - 1)
     else n
   in
-  String.prefix text (boundary (Int.min (String.length text) max_bytes))
+  boundary (Int.min (String.length text) max_bytes)
 ;;
+
+let prefix text ~max_bytes = String.prefix text (prefix_length text ~max_bytes)
 
 let text_field = function
   | "title"

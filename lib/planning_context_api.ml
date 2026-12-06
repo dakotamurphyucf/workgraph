@@ -109,6 +109,24 @@ module Query = struct
     ;;
   end
 
+  module Search_freshness = struct
+    type t =
+      | Indexed
+      | Published
+    [@@deriving equal]
+
+    let codec =
+      Api_codec.enum [ "indexed", Indexed; "published", Published ] ~equal
+      |> Api_codec.map
+           ~decode:Result.return
+           ~encode:Fn.id
+           ~description:
+             "Defaults to indexed, which may use an earlier durable revision. Published \
+              waits for the index to cover the durable revision observed at admission. \
+              Both modes report the actual searched revision."
+    ;;
+  end
+
   type t =
     | Activity_since of
         { after : int
@@ -120,6 +138,8 @@ module Query = struct
         ; project_id : Id.Project.t option
         ; target : Entity_ref.t option
         ; kinds : Search_kind.t list option
+        ; count_mode : Search.Count_mode.t
+        ; freshness : Search_freshness.t
         }
     | Workspace_overview of
         { actor_id : Id.Actor.t option
@@ -165,6 +185,18 @@ module Query = struct
   let wrong () = Json.fail Invalid_argument "wrong rich planning query constructor"
   let ticket_field = Fields.required "ticket_id" ticket
 
+  let search_count_mode =
+    Api_codec.enum
+      [ "exact", Search.Count_mode.Exact; "bounded", Bounded ]
+      ~equal:Search.Count_mode.equal
+    |> Api_codec.map
+         ~decode:Result.return
+         ~encode:Fn.id
+         ~description:
+           "Defaults to exact. Bounded mode verifies one match past the record limit to \
+            determine continuation without requiring an exact count."
+  ;;
+
   let entries =
     [ ( "activity.since"
       , make
@@ -195,12 +227,21 @@ module Query = struct
           (Fields.required "text" (Coordination_wire.nonblank ~max_bytes:256)
            ++ Fields.optional "project_id" project
            ++ Fields.optional "target" Evidence_wire.entity_ref
-           ++ Fields.optional "kinds" Search_kind.list)
-          (fun (((text, project_id), target), kinds) ->
-             Search { text; project_id; target; kinds })
+           ++ Fields.optional "kinds" Search_kind.list
+           ++ Fields.optional "count_mode" search_count_mode
+           ++ Fields.optional "freshness" Search_freshness.codec)
+          (fun (((((text, project_id), target), kinds), count_mode), freshness) ->
+             Search
+               { text
+               ; project_id
+               ; target
+               ; kinds
+               ; count_mode = Option.value count_mode ~default:Exact
+               ; freshness = Option.value freshness ~default:Indexed
+               })
           (function
-            | Search { text; project_id; target; kinds } ->
-              ((text, project_id), target), kinds
+            | Search { text; project_id; target; kinds; count_mode; freshness } ->
+              ((((text, project_id), target), kinds), Some count_mode), Some freshness
             | _ -> wrong ())
       , Api_codec.as_json Planning_context_wire.Search.codec )
     ; ( "workspace.overview"

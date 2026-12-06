@@ -127,12 +127,16 @@ let%expect_test "batch payloads retain every ordered reference and explicit cont
 let%expect_test "search coverage remains distinct from terminal and limited pages" =
   History_test.with_store (fun _env fs root store ->
     ignore (History_test.create store : Jsonaf.t);
+    let second_text = Loose_blob_fixture.content ~fs ~root "needle two" in
     ignore
       (History_test.append
          store
          ~key:"search-pages"
          [ History_test.input ~text:"needle" "one" "one"
-         ; History_test.input ~text:"needle" "two" "two"
+         ; Loose_blob_fixture.input
+             ~searchable_text:second_text
+             ~payload:(Inline "two")
+             "two"
          ]
        |> unwrap
        : Jsonaf.t);
@@ -155,18 +159,14 @@ let%expect_test "search coverage remains distinct from terminal and limited page
         (Json.field result "items" |> Json.list |> List.length)
     in
     show "unindexed" (search ~limit:100 ());
-    (* A later unsafe destination interrupts rebuild after the first event was indexed. *)
+    (* A damaged source interrupts rebuild after the first event was indexed. *)
     let second = Session_store.Capture.event capture (ref_ 2) |> unwrap in
-    let destination =
-      Eio.Path.(
-        fs / root / ".local/history-index" / (Session_event.identity_hash second ^ ".text"))
-    in
-    Disk.ensure_directory Eio.Path.(fs / root / ".local");
-    Disk.ensure_directory Eio.Path.(fs / root / ".local/history-index");
-    Eio.Path.mkdir ~perm:0o700 destination;
+    let blob = Session_event.searchable_text second |> Option.value_exn in
+    let source = Eio.Path.(fs / root / "blobs" / blob.digest) in
+    Disk.replace source "needle corrupt";
     History_test.show (History_index.rebuild index capture);
     show "interrupted" (search ~limit:100 ());
-    Eio.Path.rmdir destination;
+    Disk.replace source "needle two";
     History_index.rebuild index capture |> unwrap;
     show "limited" (search ~limit:1 ());
     show "last" (search ~after:(ref_ 1) ~limit:1 ());
@@ -222,23 +222,26 @@ let%expect_test "public search decoder rejects contradictory coverage and EOF cu
     |}]
 ;;
 
-let%expect_test "warm index checks its parent and truncated payloads report corruption" =
+let%expect_test
+    "search leaves legacy index paths alone and truncated payloads report corruption"
+  =
   History_test.with_store (fun _env fs root store ->
     ignore (History_test.create store : Jsonaf.t);
+    let payload = Loose_blob_fixture.content ~fs ~root "contents" in
     ignore
       (History_test.append
          store
          ~key:"integrity"
-         [ History_test.input ~text:"find" "id" "contents" ]
+         [ Loose_blob_fixture.input ~searchable_text:(Inline "find") ~payload "id" ]
        |> unwrap
        : Jsonaf.t);
     let capture = History_test.current store in
-    let index = History_index.create ~fs ~root in
-    History_index.rebuild index capture |> unwrap;
     let dir = Eio.Path.(fs / root / ".local/history-index") in
-    Eio.Path.rename dir Eio.Path.(fs / root / ".local/old-index");
-    Eio.Path.symlink ~link_to:"old-index" dir;
+    Disk.ensure_directory Eio.Path.(fs / root / ".local");
+    Eio.Path.symlink ~link_to:"untouched-dangling-target" dir;
+    let index = History_index.create ~fs ~root in
     History_test.show (History_index.rebuild index capture);
+    assert (String.equal (Eio.Path.read_link dir) "untouched-dangling-target");
     let event = Session_store.Capture.event capture (ref_ 1) |> unwrap in
     let blob = Session_event.payload event in
     Disk.replace Eio.Path.(fs / root / "blobs" / blob.digest) "cut";
@@ -246,7 +249,7 @@ let%expect_test "warm index checks its parent and truncated payloads report corr
       (Session_store.read_capture_blob capture ~fs ~root blob ~offset:5 ~length:1));
   [%expect
     {|
-    Invalid_argument
+    ok
     Corrupt_store
   |}]
 ;;

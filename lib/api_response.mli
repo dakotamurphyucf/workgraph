@@ -57,3 +57,11 @@ val sized_planning_read
   -> data:Jsonaf.t
   -> budget:Jsonaf.t
   -> Jsonaf.t * int
+
+(** Measure a complete validated planning response before trying any omission
+    profiles. The budget reports zero omissions and its exact projected size. *)
+val size_complete_planning_read
+  :  workspace_revision:int
+  -> data:Jsonaf.t
+  -> max_bytes:int
+  -> Jsonaf.t * int

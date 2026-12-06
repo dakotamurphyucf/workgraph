@@ -8,8 +8,10 @@ module Event_ref = struct
   [@@deriving sexp, equal, compare]
 
   let create ~session ~sequence =
-    if sequence <= 0 || sequence > 1_000_000
-    then Error (Problem.create Invalid_argument "event sequence requires 1..1000000")
+    if sequence <= 0 || sequence > Admission.Limit.ceiling Session_sequence
+    then
+      Error
+        (Problem.create Invalid_argument "event sequence is outside the supported range")
     else Ok { session; sequence }
   ;;
 

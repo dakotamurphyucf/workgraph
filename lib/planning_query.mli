@@ -17,3 +17,11 @@ val query_with_texts
   -> method_:string
   -> params:Jsonaf.t
   -> (Jsonaf.t, Problem.t) Result.t
+
+val query_with_text_capture
+  :  ?now_unix_ms:int64
+  -> Planning_state.t
+  -> resource_texts:Search.Text.Capture.t
+  -> method_:string
+  -> params:Jsonaf.t
+  -> (Jsonaf.t, Problem.t) Result.t

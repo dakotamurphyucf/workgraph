@@ -42,11 +42,11 @@ module Query_revision = Make (struct
   end)
 
 module History_sequence = Make (struct
-    let max = 1_000_000
+    let max = Admission.Limit.ceiling History_commits
     let description = "History journal commit sequence, independent of planning."
   end)
 
 module Session_sequence = Make (struct
-    let max = 1_000_000
+    let max = Admission.Limit.ceiling Session_sequence
     let description = "Event sequence within one history session."
   end)

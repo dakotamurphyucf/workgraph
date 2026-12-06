@@ -75,15 +75,7 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
 ```json
 {
   "$defs": {
-    "metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017"
-        }
-      ],
-      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
-    },
-    "metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017": {
+    "metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd": {
       "additionalProperties": false,
       "properties": {
         "budget": {
@@ -197,7 +189,7 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
                     {
                       "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                       "type": "string",
-                      "x-maximumDecimal": "1000000"
+                      "x-maximumDecimal": "10000000"
                     }
                   ],
                   "description": "History journal commit sequence, independent of planning."
@@ -220,7 +212,7 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
                           {
                             "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                             "type": "string",
-                            "x-maximumDecimal": "1000000"
+                            "x-maximumDecimal": "10000000"
                           }
                         ],
                         "description": "Event sequence within one history session."
@@ -232,7 +224,7 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
                     ],
                     "type": "object"
                   },
-                  "maxItems": 1000000,
+                  "maxItems": 10000000,
                   "type": "array"
                 },
                 "workspace_id": {
@@ -260,7 +252,7 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "1000000"
+              "x-maximumDecimal": "10000000"
             }
           ],
           "description": "History journal commit sequence, independent of planning."
@@ -469,6 +461,14 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
       "required": [],
       "type": "object"
     },
+    "metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd"
+        }
+      ],
+      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
+    },
     "next_request_001f8c3a3c0ec01762b6a78983f1a5d31310b42f6421426d6a09744548c2e178": {
       "anyOf": [
         {
@@ -527,12 +527,21 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
       ],
       "type": "object"
     },
-    "planning_admission_06cfab43471610201c591e116c26ad30f708ab12512a2d2489e5b1c77139e052": {
+    "planning_admission_ddb19f825125365dd704c13760f497a535418c0fb8b020ee05f37b615f4579a4": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/planning_admission_e005e662d0def24672bbead420717b56d064fd3a4364175c04f22eb52d1f5295"
+        }
+      ],
+      "description": "Exact admission accounting using the same limits as the owning guards."
+    },
+    "planning_admission_e005e662d0def24672bbead420717b56d064fd3a4364175c04f22eb52d1f5295": {
       "additionalProperties": false,
       "properties": {
         "lifetime": {
           "enum": [
             "cumulative",
+            "reclaimable",
             "temporary"
           ],
           "type": "string"
@@ -549,6 +558,7 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
             "planning_payload_bytes",
             "history_commits",
             "history_batch_bytes",
+            "session_sequence",
             "tickets",
             "projects",
             "milestones",
@@ -607,14 +617,6 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
         "lifetime"
       ],
       "type": "object"
-    },
-    "planning_admission_7738028ea4ebcb439772053d70570eaa46ae59935e128cc9895ec4533a9f2f65": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/planning_admission_06cfab43471610201c591e116c26ad30f708ab12512a2d2489e5b1c77139e052"
-        }
-      ],
-      "description": "Exact admission accounting using the same limits as the owning guards."
     }
   },
   "additionalProperties": false,
@@ -657,7 +659,7 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
             },
             "planning_admission": {
               "items": {
-                "$ref": "#/$defs/planning_admission_7738028ea4ebcb439772053d70570eaa46ae59935e128cc9895ec4533a9f2f65"
+                "$ref": "#/$defs/planning_admission_ddb19f825125365dd704c13760f497a535418c0fb8b020ee05f37b615f4579a4"
               },
               "maxItems": 8,
               "type": "array"
@@ -831,9 +833,9 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
             },
             "storage_admission": {
               "items": {
-                "$ref": "#/$defs/planning_admission_7738028ea4ebcb439772053d70570eaa46ae59935e128cc9895ec4533a9f2f65"
+                "$ref": "#/$defs/planning_admission_ddb19f825125365dd704c13760f497a535418c0fb8b020ee05f37b615f4579a4"
               },
-              "maxItems": 6,
+              "maxItems": 7,
               "type": "array"
             },
             "stored_accepted_submissions": {
@@ -874,7 +876,7 @@ For preconditions and a small example, run `workgraph help workspace.metrics`. U
       "description": "Validated metrics observation."
     },
     "meta": {
-      "$ref": "#/$defs/metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e"
+      "$ref": "#/$defs/metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e"
     }
   },
   "required": [

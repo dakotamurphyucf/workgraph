@@ -510,7 +510,7 @@ let%expect_test "real history journal replies commit without invented capture me
     execute
       "session.append"
       "append"
-      (History_command.Append { session; inputs = [ event ] })
+      (History_command.Append { session; inputs = [ event ]; durability = Durable })
       [ "session_id", Session_id.jsonaf_of_t session
       ; "events", `Array [ Api_codec.encode History_wire.input event |> Disk.unwrap ]
       ];

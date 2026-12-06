@@ -8,6 +8,8 @@ type flight =
 
 type t =
   { sw : Eio.Switch.t
+  ; pause_confirmation : unit -> unit
+  ; confirmation_timeout : Eio.Time.Timeout.t
   ; client : Connection_profile.t -> (Client.t, Problem.t) Result.t
   ; materialize : Operation.Preparation.t -> (Protocol.Request.t, Problem.t) Result.t
   ; store : Operation_store.t
@@ -40,7 +42,15 @@ let create ~sw ~net ~clock ~random ~store ~scheduler =
       in
       Cli_mutation_identity.ensure request ~random ~allow_generate:true |> Disk.unwrap)
   in
-  { sw; client; materialize; store; scheduler; flights = Operation.Id.Map.empty }
+  { sw
+  ; pause_confirmation = (fun () -> Eio.Time.Mono.sleep clock 0.05)
+  ; confirmation_timeout = Eio.Time.Timeout.seconds clock 5.
+  ; client
+  ; materialize
+  ; store
+  ; scheduler
+  ; flights = Operation.Id.Map.empty
+  }
 ;;
 
 let read t ~connection ~lane request =
@@ -90,27 +100,67 @@ let prepare t preparation =
 
 let unknown error = Operation.Outcome_unknown error
 
-let outcome client operation =
+let valid_pending_append request value =
+  if not (String.equal (Protocol.Request.method_ request) "session.append")
+  then false
+  else
+    Result.is_ok
+      (Json.decode (fun () ->
+         let response = Api_response.of_json value |> Disk.unwrap in
+         let meta = Api_response.meta response in
+         Json.fields meta ~allowed:[ "durable" ];
+         (match Json.field meta "durable" with
+          | `False -> ()
+          | _ -> Json.fail Invalid_argument "expected buffered acknowledgement");
+         History_api.validate_append_acknowledgement
+           ~params:(Protocol.Request.params request)
+           response
+         |> Disk.unwrap))
+;;
+
+let outcome t client operation =
   let request = Operation.request operation in
+  let uncertain message = unknown (Problem.create Outcome_unknown message) in
+  let classify ~already_accepted (response : (Protocol.response, Problem.t) Result.t) =
+    match response with
+    | Error error -> uncertain error.Problem.message
+    | Ok (Failure error) ->
+      if Problem.equal_kind error.kind Outcome_unknown
+      then unknown error
+      else if already_accepted
+      then
+        uncertain
+          ("buffered append was accepted before confirmation failed: " ^ error.message)
+      else Rejected error
+    | Ok (Success value) ->
+      let acknowledgement =
+        Result.bind (Api_response.of_json value) ~f:(fun response ->
+          Acknowledgement.validate request ~response)
+      in
+      (match acknowledgement with
+       | Ok (Committed response) -> Operation.Committed response
+       | Ok (Observed response) -> Observed response
+       | Error error ->
+         uncertain ("write acknowledgement could not be verified: " ^ error.message))
+  in
+  let confirmation_exhausted () =
+    uncertain "buffered append was accepted and durable confirmation is still pending"
+  in
+  let rec confirm remaining =
+    if remaining = 0
+    then confirmation_exhausted ()
+    else (
+      t.pause_confirmation ();
+      match Client.execute client request with
+      | Ok (Success value) when valid_pending_append request value ->
+        confirm (remaining - 1)
+      | response -> classify ~already_accepted:true response)
+  in
   match Client.execute client request with
-  | Error error -> unknown (Problem.create Outcome_unknown error.message)
-  | Ok (Failure error) ->
-    if Problem.equal_kind error.kind Outcome_unknown
-    then unknown error
-    else Rejected error
-  | Ok (Success value) ->
-    let acknowledgement =
-      Result.bind (Api_response.of_json value) ~f:(fun response ->
-        Acknowledgement.validate request ~response)
-    in
-    (match acknowledgement with
-     | Ok (Committed response) -> Committed response
-     | Ok (Observed response) -> Observed response
-     | Error error ->
-       unknown
-         (Problem.create
-            Outcome_unknown
-            ("write acknowledgement could not be verified: " ^ error.message)))
+  | Ok (Success value) when valid_pending_append request value ->
+    (try Eio.Time.Timeout.run_exn t.confirmation_timeout (fun () -> confirm 40) with
+     | Eio.Time.Timeout -> confirmation_exhausted ())
+  | response -> classify ~already_accepted:false response
 ;;
 
 let rec execute t ~id ~retry =
@@ -198,7 +248,7 @@ let rec execute t ~id ~retry =
             match client, admitted with
             | Error _, _ | _, Error _ -> ()
             | Ok client, Ok operation ->
-              let state = outcome client operation in
+              let state = outcome t client operation in
               ignore
                 (Operation_store.record t.store (Operation.with_state operation state)
                  : Operation.t)));

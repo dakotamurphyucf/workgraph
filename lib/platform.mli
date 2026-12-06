@@ -84,6 +84,17 @@ val realpath : string -> string
 
 val effective_user_id : unit -> int
 
+module Filesystem_space : sig
+  (** Caller-available bytes and device identity, observed on one existing real
+      directory descriptor. The observation does not reserve any space. *)
+  type t = private
+    { available_bytes : int64
+    ; device : int64
+    }
+
+  val inspect : fs:_ Eio.Path.t -> path:string -> (t, Problem.t) Result.t
+end
+
 (** Atomic no-replacement publication primitive missing from Eio.Path. Both paths
     must be on one local filesystem. Does not sync or remove the source. *)
 val link_exclusive : src:_ Eio.Path.t -> dst:_ Eio.Path.t -> unit

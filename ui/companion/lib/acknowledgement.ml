@@ -34,12 +34,18 @@ let validate request ~response =
          | Mutation ->
            let registry =
              List.exists
-               Administration_api.methods
+               (Administration_api.methods @ Retention_api.methods)
                ~f:(fun (Api_method.Packed.Pack descriptor) ->
                  String.equal method_ (Api_method.name descriptor))
            in
            if registry || history request
            then (
+             if String.equal method_ "session.append"
+             then
+               History_api.validate_append_acknowledgement
+                 ~params:(Protocol.Request.params request)
+                 response
+               |> Disk.unwrap;
              Api_response.require_durable response |> Disk.unwrap;
              if registry
              then Json.fields (Api_response.meta response) ~allowed:[ "durable" ];

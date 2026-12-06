@@ -36,12 +36,11 @@ History reads use two independent bounded lanes:
 - Searches and cold historical reconstruction.
 
 Each lane admits at most 16 outstanding operations, including running, queued and
-completed operations awaiting dispatcher cleanup. All searches execute on one lane
+completed operations awaiting listener cleanup. All searches execute on one lane
 with a worker-owned index. Each worker retains indexes for at most eight roots;
-index eviction does not alter committed history. Each job pins its workspace against close or restore
-until completion. Writes use the serialized persistence path rather than those
-read slots. This isolates search/reconstruction backlogs from ordinary captured
-reads and planning/history writes; it does not promise equal service per client.
+index eviction leaves committed history intact. Each job pins its workspace against
+close or restore until completion. The listener can reply after a read finishes
+even while the persistence owner is publishing. Writes use separate admission.
 
 When a lane is full, the read fails with a retryable `Conflict`. Clients should
 bound concurrency and retry reads with backoff, not spin or launch more readers.
@@ -59,6 +58,51 @@ A payload read still verifies its complete referenced blob before returning a
 range. Small requested ranges can therefore involve more disk I/O than their
 returned byte count. Hash verification remains part of the integrity contract.
 
+## Buffered appends
+
+`session.append` defaults to buffered acknowledgement. With this default, the persistence owner validates the batch against its
+pending prefix and can acknowledge acceptance before writing files. Pending requests
+have no public event references or watermark. Reads and exports capture committed
+history. An exact retry returns the pending acceptance or the original durable
+receipt, depending on whether the group has published. The mutation identity
+binds the original parameters, independently of the daemon setting.
+
+The daemon retains at most 32MiB of pending batch metadata and distinct content
+bytes per workspace, 64MiB across workspaces, and 128 pending requests per
+workspace. Capacity returns `Blocked` without accepting the request. The background
+dispatcher coalesces pending work briefly and sends one workspace group at a time
+to a separate persistence worker. Groups preserve append order across sessions.
+The worker writes one checksummed frame containing the group's logical batches and
+new inline content, then syncs the segment once. Creating or rotating a segment
+and adopting a loose blob can require additional syncs. When history first
+references bytes in the planning journal, it verifies and embeds them when
+there is space in the frame. Excess content is copied to verified loose files
+and made durable before the history frame. Planning reads and new
+buffered appends can continue during history I/O. Between foreground requests
+or planning write groups, the dispatcher checks for a finished flush and publishes
+it before serving more queued requests. This releases the group's byte and request
+capacity. During journal I/O for a planning write to the same workspace, the
+daemon can accept inline events and return pending retry receipts in memory.
+An append with a blob reference, an attachment, a planning resource version or a
+previously durable receipt goes through the storage owner. Later appends to the
+same workspace queue behind it. Session creation, archival and workspace lifecycle
+operations also preserve ordering. A planning sync failure can fence the workspace
+after a buffered acceptance. In that case, close and reopen the workspace, then
+retry the original mutation identity to determine whether the event survived.
+Publication of a finished history group can still wait for the planning write to return. Until publication, readers see the
+preceding committed history. On reopen, recovery verifies the frame checksums, batch chain and receipts.
+Recovery can discard a short final frame in the active segment. A complete
+corrupt frame, a missing sealed file or a mismatched seal fails validation.
+Exports materialize the logical batch and blob files from the captured prefix.
+
+Strict history mutations flush that workspace's accepted prefix. Workspace close
+and unregister flush before recording the last head, and graceful daemon shutdown
+drains accepted groups before releasing storage. A failed flush fences the history
+owner and discards later buffered appends staged against that group. Close and
+reopen the workspace, then retry each exact saved request to recover its durable
+receipt or resubmit the missing append. An abrupt termination can lose pending
+acceptances.
+
 ## Transcript pages and content
 
 `history.read` returns bounded event metadata. Pass its event references to
@@ -75,6 +119,24 @@ fit, the request fails explicitly. Missing event references fail the whole batch
 Attachments and searchable-text ranges remain available through `history.payload`.
 
 ## Search coverage versus pagination
+
+`history.search` defaults to `freshness: "current"`. An unpinned search with
+`freshness: "published"` can use the previous verified durable capture while an
+append in that workspace is publishing. Each publication supplies its own capture
+after the storage owner checks it. An explicit `head` keeps its exact meaning, and
+workspace lifecycle changes retain their serialized ordering. The result reports
+the actual `meta.history_capture.head` and per-session coverage. Current, published,
+and explicit-head searches finish indexing at the selected head. Continue a complete
+page at the returned head to keep the same snapshot.
+
+An unpinned search with `freshness: "indexed"` can also return the indexed prefix
+of that capture. Its worker advances in batches and can continue indexing the
+captured target after replying, with a bounded number of active targets. Later
+requests for the same scope can advance the target to a newer durable capture.
+Catch-up holds the workspace open and can make `workspace.close` return `Conflict`
+until it finishes. Daemon shutdown discards outstanding background targets between
+batches. Search still scans the indexed prefix for exact matches and may read
+authoritative blobs that exceed the in-memory cache.
 
 `history.search` reports `index_complete` for index coverage and `has_more` for
 continued traversal. These are independent questions. An incomplete index is not

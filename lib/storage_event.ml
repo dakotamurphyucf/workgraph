@@ -445,6 +445,7 @@ module Event = struct
     | Project_put of Project.t
     | Milestone_put of Milestone.t
     | Ticket_put of Ticket.t
+    | Ticket_cold of Ticket_retention.Entry.t
     | Ticket_recovered of Ticket_recovery.t
     | Signal_receipt of External_condition.Repeat.t
     | Comment_changed of Discussion.Change.t
@@ -472,7 +473,7 @@ let of_json json =
       json
       ~allowed:[ "version"; "revision"; "actor"; "run_id"; "timestamp"; "changes" ];
     let revision = Json.integer (Json.field json "revision") in
-    if revision < 1 || revision > 100_000
+    if revision < 1 || revision > Admission.Limit.ceiling Planning_commits
     then Json.fail Corrupt_store "event revision outside bounds";
     let actor = Id.Actor.t_of_jsonaf (Json.field json "actor") in
     let run = Option.map (Json.optional json "run_id") ~f:Id.Run.t_of_jsonaf in
@@ -480,6 +481,27 @@ let of_json json =
     let changes = Json.list (Json.field json "changes") in
     if List.is_empty changes || List.length changes > 10_064
     then Json.fail Corrupt_store "invalid event count";
+    let retention =
+      List.filter_map changes ~f:(function
+        | `Array [ `String "Ticket_cold"; payload ] ->
+          Some (Ticket_retention.Entry.t_of_jsonaf payload)
+        | _ -> None)
+    in
+    if not (List.is_empty retention)
+    then (
+      if
+        List.length retention <> List.length changes
+        || List.length retention > Ticket_retention.max_cohort
+        || Option.is_some run
+        || List.contains_dup retention ~compare:(fun left right ->
+          Id.Ticket.compare left.ticket right.ticket)
+      then Json.fail Corrupt_store "invalid ticket retention cohort";
+      match Ticket_retention.timestamp_ms timestamp with
+      | Some observed
+        when List.for_all retention ~f:(fun entry ->
+               Int64.(entry.cutoff_unix_ms <= observed)) -> ()
+      | Some _ | None ->
+        Json.fail Corrupt_store "ticket retention cutoff exceeds recorded observation");
     let attribution ~sequence ~event_actor ~event_run ~event_timestamp =
       if
         sequence <> revision

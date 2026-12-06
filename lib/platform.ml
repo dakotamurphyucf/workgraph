@@ -57,6 +57,38 @@ let restrict_socket path =
 let realpath path = Eio_unix.run_in_systhread (fun () -> Unix.realpath path)
 let effective_user_id () = Unix.geteuid ()
 
+module Filesystem_space = struct
+  type t =
+    { available_bytes : int64
+    ; device : int64
+    }
+
+  external inspect_descriptor
+    :  Unix.file_descr
+    -> int64 * int64
+    = "workgraph_filesystem_space"
+
+  let inspect ~fs ~path =
+    try
+      Json.decode (fun () ->
+        if (not (Filename.is_absolute path)) || String.mem path '\000'
+        then Json.fail Invalid_argument "filesystem observation requires an absolute path";
+        let directory = Eio.Path.(fs / path) in
+        (match Eio.Path.kind ~follow:false directory with
+         | `Directory -> ()
+         | `Not_found ->
+           Json.fail Storage_unavailable "filesystem directory is unavailable"
+         | _ ->
+           Json.fail Invalid_argument "filesystem observation requires a real directory");
+        Eio.Path.with_open_in directory (fun file ->
+          let available_bytes, device = with_fd file inspect_descriptor in
+          { available_bytes; device }))
+    with
+    | (Eio.Io _ | Unix.Unix_error _) as exn ->
+      Error (Problem.create Storage_unavailable (Exn.to_string exn))
+  ;;
+end
+
 let listen_unix_with_identity ~sw ~path ~backlog ~on_cleanup_error ~on_bound =
   (match validate_socket_path path with
    | Ok () -> ()

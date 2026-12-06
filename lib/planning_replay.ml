@@ -7,13 +7,16 @@ module Claim_path_transition = struct
     | Released of Reservation.Claim.t
 end
 
-let apply_event t = function
+let apply_event_with_replay ~replay t = function
+  | Event.Ticket_cold entry -> mark_ticket_cold t entry
   | Event.Facts_changed change ->
     require
       (Int.equal (Facts.Change.sequence change) (t.revision + 1))
       Corrupt_store
       "fact sequence differs from transaction";
-    { t with facts = unwrap_domain (Facts.apply t.facts change) }
+    { t with
+      facts = unwrap_domain (Facts.apply ~profile:t.capacity ~replay t.facts change)
+    }
   | Event.Hierarchy_policy_put definition ->
     let ticket = Hierarchy_policy.Definition.ticket definition in
     ignore (find_ticket t ticket : Ticket.t);
@@ -353,9 +356,8 @@ let apply_event t = function
           agent_runs))
     in
     let ticket = recovered_ticket in
-    { t with
+    { (put_ticket t ticket) with
       agent_runs
-    ; tickets = Map.set t.tickets ~key:ticket.id ~data:ticket
     ; ticket_recoveries =
         Map.set t.ticket_recoveries ~key:request.recovery_id ~data:recovery
     }
@@ -588,9 +590,8 @@ let apply_event t = function
                 "Claim exit lacks explicit automatic path cleanup";
               t.agent_runs)))
     in
-    { t with
+    { (put_ticket t ticket) with
       agent_runs
-    ; tickets = Map.set t.tickets ~key:ticket.id ~data:ticket
     ; ticket_keys = Map.set t.ticket_keys ~key:display_key ~data:ticket.id
     }
   | Comment_changed change ->
@@ -629,8 +630,10 @@ let apply_event t = function
       | Resource.Change.Published { id; _ } | Metadata_changed { id; _ } -> id
     in
     let resource = Resource.apply (Map.find t.resources id) change in
-    { t with resources = Map.set t.resources ~key:id ~data:resource }
+    put_resource t resource
 ;;
+
+let apply_event = apply_event_with_replay ~replay:false
 
 let audit_targets previous current captures =
   let direct =
@@ -687,6 +690,7 @@ let audit_targets previous current captures =
       | Event.Project_put p -> [ Entity_ref.Project p.id ]
       | Milestone_put m -> [ Milestone m.id; Project m.project ]
       | Ticket_recovered r -> [ Entity_ref.Ticket r.request.ticket_id ]
+      | Ticket_cold entry -> [ Entity_ref.Ticket entry.ticket ]
       | Signal_receipt receipt ->
         let d =
           External_condition.get
@@ -729,7 +733,7 @@ let audit_targets previous current captures =
   |> List.dedup_and_sort ~compare:Entity_ref.compare
 ;;
 
-let replay_validated t wire =
+let replay_with_mode ?(defer_search_index = false) ~admit t wire =
   Json.decode (fun () ->
     let payload = Storage_event.to_json wire in
     expected (Storage_event.revision wire) (t.revision + 1);
@@ -1125,14 +1129,14 @@ let replay_validated t wire =
             Corrupt_store
             "publication lacks its exact atomic input change");
         apply_resolved
-          (apply_event state event)
+          (apply_event_with_replay ~replay:(not admit) state event)
           pending_completion
           pending_paths
           ((state, event) :: captures)
           remaining
     in
     let state, captures = apply_resolved t None None [] events in
-    validate_successor ~previous:t state;
+    validate_successor ~replay:(not admit) ~previous:t state;
     List.iter events ~f:(function
       | Event.Project_put project when Domain_command.Status.equal project.status Done ->
         let current = find_project state project.id in
@@ -1141,6 +1145,7 @@ let replay_validated t wire =
       | Project_put _
       | Milestone_put _
       | Ticket_put _
+      | Ticket_cold _
       | Facts_changed _
       | Communication_changed _
       | Agent_run_changed _
@@ -1197,19 +1202,21 @@ let replay_validated t wire =
       String.length ",\"targets\":" + String.length (Json.canonical target_array)
     in
     let retained_bytes = t.retained_bytes + audit_size - extra_bytes in
-    if retained_bytes > Admission.Limit.maximum Planning_payload_bytes
-    then
-      raise
-        (Json.Decode_error
-           (Admission.refusal
-              Planning_payload_bytes
-              ~used:t.retained_bytes
-              ~attempted:retained_bytes
-              ~kind:Invalid_argument));
+    Admission.check
+      ~replay:(not admit)
+      t.capacity
+      Planning_payload_bytes
+      ~used:t.retained_bytes
+      ~attempted:retained_bytes
+      ~kind:Invalid_argument
+    |> unwrap_domain;
     let activity_by_target =
       List.fold targets ~init:t.activity_by_target ~f:(fun index target ->
         Map.update index target ~f:(fun previous ->
           audit :: Option.value previous ~default:[]))
+    in
+    let state =
+      if defer_search_index then state else update_search_index state ~previous:t ~events
     in
     { state with
       revision = t.revision + 1
@@ -1220,4 +1227,12 @@ let replay_validated t wire =
     })
 ;;
 
-let replay t payload = Result.bind (Storage_event.of_json payload) ~f:(replay_validated t)
+let replay_validated ?defer_search_index t wire =
+  replay_with_mode ?defer_search_index ~admit:false t wire
+;;
+
+let replay ?defer_search_index ?(admit = false) t payload =
+  Result.bind
+    (Storage_event.of_json payload)
+    ~f:(replay_with_mode ?defer_search_index ~admit t)
+;;

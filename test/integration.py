@@ -222,7 +222,7 @@ class Integration(unittest.TestCase):
         published = self.mutation("resource.put_text", {
             "resource_id": "body", "expected_revision": "0", "title": "Body", "text": "blocked"})
         self.assertIn("result", published, published)
-        self.assertEqual(b"blocked", (workspace / "blobs" / digest).read_bytes())
+        self.assertEqual(b"blocked", self.read_resource_bytes("body"))
         # Ancestor aliases remain useful when the actual new root is disjoint.
         parent_alias = self.root / "parent-alias"
         parent_alias.symlink_to(self.root, target_is_directory=True)
@@ -618,6 +618,15 @@ class Integration(unittest.TestCase):
         roots = {workspace: str(self.root / (workspace + "-restored")) for workspace in ["demo", "other"]}
         params = {"directory": str(destination), "roots": roots, "actor_id": "operator", "mutation_id": "restore-all"}
         self.assertEqual("Invalid_argument", self.kind(self.call("daemon.restore_all", {**params, "roots": {"demo": roots["demo"]}})))
+        manifest_path = destination / "manifest.json"
+        current_manifest = manifest_path.read_bytes()
+        mixed = json.loads(current_manifest)
+        mixed["version"] = "6"
+        manifest_path.write_text(json.dumps(mixed))
+        rejected = self.call("daemon.restore_all", {**params, "mutation_id": "mixed-set"})
+        self.assertEqual("Corrupt_store", self.kind(rejected))
+        self.assertFalse(any(Path(root).exists() for root in roots.values()))
+        manifest_path.write_bytes(current_manifest)
         result = self.data("daemon.restore_all", params)
         self.assertEqual(2, len(result["workspaces"]))
         self.data("workspace.open", {"workspace_id": "demo"})
@@ -957,21 +966,22 @@ class Integration(unittest.TestCase):
             seen.extend(item["ticket_id"] for item in result["data"]["items"])
             offset = result["data"]["next_offset"]
         self.assertEqual(["t" + str(i) for i in range(6)], seen)
-        search = self.ok("search.query", {"workspace_id": "demo", "project_id": "p", "text": "NEEDLE"})
+        query = {"workspace_id": "demo", "project_id": "p", "text": "NEEDLE", "freshness": "published"}
+        search = self.ok("search.query", query)
         self.assertEqual({"project", "comment", "handoff", "resource_text"}, {item["source"]["kind"] for item in search["data"]["items"]})
         self.assertEqual(search["meta"]["workspace_revision"], search["data"]["index_revision"])
         self.assertEqual("1", search["data"]["coverage"]["indexed_text_resources"])
         paged = []
         cursor = "0"
         while cursor is not None:
-            page = self.ok("search.query", {"workspace_id": "demo", "project_id": "p", "text": "NEEDLE", "limit": "1", "offset": cursor, "at_revision": search["meta"]["workspace_revision"]})["data"]
+            page = self.ok("search.query", {**query, "limit": "1", "offset": cursor, "at_revision": search["meta"]["workspace_revision"]})["data"]
             paged.extend(page["items"])
             cursor = page["next_offset"]
         self.assertEqual(search["data"]["items"], paged)
         self.assertIn("result", self.mutation("comment.edit", {"comment_id": "note", "expected_revision": "1", "body": "Replaced discussion"}))
-        stale = self.call("search.query", {"workspace_id": "demo", "text": "needle", "offset": "1", "at_revision": search["meta"]["workspace_revision"]})
+        stale = self.call("search.query", {**query, "offset": "1", "at_revision": search["meta"]["workspace_revision"]})
         self.assertEqual("Conflict", self.kind(stale))
-        current = self.ok("search.query", {"workspace_id": "demo", "text": "needle", "kinds": ["comment"]})
+        current = self.ok("search.query", {**query, "kinds": ["comment"]})
         self.assertEqual([], current["data"]["items"])
         self.assertIn("result", self.mutation("ticket.claim", {"ticket_id": "t0", "expected_revision": "1"}))
         self.assertIn("result", self.mutation("ticket.hold", {"ticket_id": "t0", "expected_revision": "2", "reason": "Review"}))
@@ -985,6 +995,118 @@ class Integration(unittest.TestCase):
         self.assertTrue(context["data"]["activity_since_handoff"]["items"])
         self.assertLessEqual(len(json.dumps(context, separators=(",", ":"), ensure_ascii=False).encode()), 16384)
 
+    def test_search_bounded_count_preserves_byte_fitted_continuations(self):
+        for i in range(12):
+            self.ticket(f"hit-{i:02}", title="Needle in title",
+                        description="needle " + "x" * 600)
+        query = {"workspace_id": "demo", "text": "needle", "kinds": ["ticket"], "limit": "8"}
+        exact = self.ok("search.query", {**query, "freshness": "published"})
+        self.assertNotIn("has_more", exact["data"])
+        self.assertEqual("4", exact["data"]["remaining"])
+        revision = exact["meta"]["workspace_revision"]
+        self.assertEqual(revision, exact["data"]["index_revision"])
+        self.assertEqual(exact, self.ok("search.query", {**query, "freshness": "indexed"}))
+        self.assertEqual(exact, self.ok("search.query", query))
+        expected = self.data("search.query", {**query, "limit": "100"})["items"]
+        bounded = {**query, "count_mode": "bounded", "max_bytes": "4096"}
+        seen = []
+        offset = "0"
+        while offset is not None:
+            page = self.ok("search.query", {**bounded, "offset": offset, "at_revision": revision})
+            data = page["data"]
+            self.assertTrue(data["items"])
+            self.assertEqual(exact["data"]["coverage"], data["coverage"])
+            seen.extend(data["items"])
+            offset = data["next_offset"]
+            self.assertEqual(offset is not None, data["has_more"])
+            if offset is None:
+                self.assertEqual("0", data["remaining"])
+            else:
+                self.assertEqual(str(len(seen)), offset)
+                if len(seen) == len(data["items"]):
+                    self.assertIsNone(data["remaining"])
+                    self.assertTrue(page["meta"]["budget"]["truncated"])
+            self.assertLessEqual(int(page["meta"]["budget"]["returned_bytes"]), 4096)
+        self.assertEqual(expected, seen)
+        exhausted = self.data("search.query", {**bounded, "limit": "100"})
+        self.assertTrue(exhausted["has_more"])
+        self.assertEqual(str(len(expected) - len(exhausted["items"])), exhausted["remaining"])
+        empty = self.data("search.query", {**bounded, "text": "absent"})
+        self.assertEqual([], empty["items"])
+        self.assertEqual("0", empty["remaining"])
+        self.assertFalse(empty["has_more"])
+        self.assertIsNone(empty["next_offset"])
+        for invalid in ("quick", True, None):
+            self.assertEqual("Invalid_argument", self.kind(self.call("search.query", {**query, "count_mode": invalid})))
+        for invalid in ("current", True, None):
+            self.assertEqual("Invalid_argument", self.kind(self.call("search.query", {**query, "freshness": invalid})))
+
+        cli = self.cli("request", self.daemon.address, "search.query", "--workspace-id", "demo",
+                       "--text", "needle", "--json-field", "kinds", '["ticket"]',
+                       "--count-mode", "bounded", "--freshness", "published", "--limit", "2")
+        self.assertEqual(0, cli.returncode, cli.stderr)
+        continuation = json.loads(cli.stdout)["result"]["meta"]["pagination"]["next_request"]
+        self.assertEqual("bounded", continuation["params"]["count_mode"])
+        self.assertEqual("published", continuation["params"]["freshness"])
+        self.assertEqual("2", continuation["params"]["offset"])
+        self.assertEqual(revision, continuation["params"]["at_revision"])
+        collected = self.cli("request", self.daemon.address, "search.query", "--workspace-id", "demo",
+                             "--text", "needle", "--json-field", "kinds", '["ticket"]',
+                             "--count-mode", "bounded", "--freshness", "published", "--limit", "2", "--paginate")
+        self.assertEqual(0, collected.returncode, collected.stderr)
+        collection = json.loads(collected.stdout)["result"]["data"]
+        self.assertTrue(collection["pagination"]["complete"])
+        self.assertEqual(expected, [item for page in collection["pages"] for item in page["data"]["items"]])
+        self.ticket("new", title="Needle after capture")
+        self.assertEqual("Conflict", self.kind(self.call(continuation["method"], continuation["params"])))
+
+    def test_search_late_resource_match_preserves_utf8_snippet_boundaries(self):
+        text = "😀" * 10000 + "aÉTÉ" + "🚀" * 150
+        self.assertIn("result", self.mutation("resource.put_text", {
+            "resource_id": "late", "expected_revision": "0", "title": "Long resource", "text": text,
+        }))
+        result = self.data("search.query", {
+            "workspace_id": "demo", "text": "ÉtÉ", "kinds": ["resource_text"], "freshness": "published",
+        })
+        self.assertEqual(1, len(result["items"]))
+        self.assertEqual([{
+            "field": "text", "match_offset": "40001", "match_bytes": "5",
+            "snippet_offset": "39920", "snippet": "😀" * 20 + "aÉTÉ" + "🚀" * 106,
+        }], result["items"][0]["matches"])
+
+    def test_search_metadata_pages_do_not_read_excluded_blobs(self):
+        self.ticket("a", title="Needle first")
+        self.ticket("b", title="Needle second")
+        text = "needle only inside blob"
+        self.upload_all("search", text.encode())
+        self.assertIn("result", self.mutation("resource.finish_upload", {
+            "upload_id": "search", "resource_id": "text", "expected_revision": "0",
+            "title": "Resource", "filename": "text.md", "mime_type": "text/markdown",
+        }))
+        query = {"workspace_id": "demo", "text": "needle", "kinds": ["ticket"], "limit": "1", "freshness": "published"}
+        first = self.ok("search.query", query)
+        revision = first["meta"]["workspace_revision"]
+        self.assertEqual("1", first["data"]["next_offset"])
+        self.assertEqual("not_requested", first["data"]["unindexed_resources"]["items"][0]["reason"])
+
+        # Removing the fixture blob exposes an unexpected storage read while
+        # keeping the live metadata capture and its page revision intact.
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        (self.root / "workspace" / "blobs" / digest).unlink()
+        second = self.ok("search.query", {**query, "offset": "1", "at_revision": revision})
+        self.assertEqual(revision, second["data"]["index_revision"])
+        self.assertEqual("b", second["data"]["items"][0]["source"]["ticket_id"])
+        self.assertIsNone(second["data"]["next_offset"])
+        scoped = self.ok("search.query", {
+            "workspace_id": "demo", "text": "needle", "target": {"kind": "ticket", "ticket_id": "a"},
+            "freshness": "published",
+        })
+        self.assertEqual("0", scoped["data"]["coverage"]["eligible_text_resources"])
+        self.assertEqual("a", scoped["data"]["items"][0]["source"]["ticket_id"])
+        self.assertEqual("Corrupt_store", self.kind(self.call("search.query", {
+            **query, "kinds": ["resource_text"],
+        })))
+
     def test_search_discloses_binary_invalid_and_truncated_text(self):
         payload = b"needle" + b"a" * 70000
         self.upload_all("long", payload)
@@ -993,7 +1115,8 @@ class Integration(unittest.TestCase):
         self.assertIn("result", self.mutation("resource.finish_upload", {"upload_id": "invalid", "resource_id": "invalid", "expected_revision": "0", "title": "Invalid", "filename": "invalid.txt", "mime_type": "text/plain"}))
         self.upload_all("binary", b"needle")
         self.assertIn("result", self.finish_upload("binary"))
-        search = self.ok("search.query", {"workspace_id": "demo", "text": "needle"})
+        query = {"workspace_id": "demo", "text": "needle", "freshness": "published"}
+        search = self.ok("search.query", query)
         matches = search["data"]["items"]
         self.assertEqual(["long"], [item["source"]["resource_id"] for item in matches])
         omitted = {item["source"]["resource_id"]: item["reason"] for item in search["data"]["unindexed_resources"]["items"]}
@@ -1001,21 +1124,100 @@ class Integration(unittest.TestCase):
         self.assertEqual("1", search["data"]["coverage"]["truncated_text_resources"])
         self.daemon.stop(kill=True)
         self.daemon.start()
-        self.assertEqual(search, self.ok("search.query", {"workspace_id": "demo", "text": "needle"}))
+        self.assertEqual(search, self.ok("search.query", query))
 
     def test_search_enforces_aggregate_text_scan_budget(self):
         text = "needle" + "x" * (65536 - 6)
         operations = [{"method": "resource.put_text", "params": {"resource_id": "r%02d" % i, "expected_revision": "0", "title": "R", "text": text}} for i in range(17)]
         self.assertIn("result", self.mutation("transaction.apply", {"operations": operations}))
-        result = self.ok("search.query", {"workspace_id": "demo", "text": "needle", "kinds": ["resource_text"]})["data"]
+        query = {"workspace_id": "demo", "text": "needle", "kinds": ["resource_text"], "freshness": "published"}
+        result = self.ok("search.query", query)["data"]
         self.assertEqual("17", result["coverage"]["eligible_text_resources"])
         self.assertEqual("16", result["coverage"]["indexed_text_resources"])
         self.assertEqual("1", result["coverage"]["unindexed_text_resources"])
         self.assertEqual("r16", result["unindexed_resources"]["items"][0]["source"]["resource_id"])
         self.assertEqual("query_text_budget", result["unindexed_resources"]["items"][0]["reason"])
-        narrow = self.ok("search.query", {"workspace_id": "demo", "text": "needle", "target": {"kind": "resource", "resource_id": "r16"}})["data"]
+        narrow = self.ok("search.query", {**query, "target": {"kind": "resource", "resource_id": "r16"}})["data"]
         self.assertEqual("r16", narrow["items"][0]["source"]["resource_id"])
         self.assertEqual([], narrow["unindexed_resources"]["items"])
+
+    def test_search_prefix_reuse_preserves_budget_and_current_version(self):
+        large = "x" * 65536
+        operations = [{"method": "resource.put_text", "params": {
+            "resource_id": f"r{i:02}", "expected_revision": "0",
+            "title": "R", "text": large if i < 15 else large[:-1],
+        }} for i in range(16)]
+        operations.append({"method": "resource.put_text", "params": {
+            "resource_id": "tail", "expected_revision": "0",
+            "title": "Tail", "text": "éneedle",
+        }})
+        self.assertIn("result", self.mutation("transaction.apply", {"operations": operations}))
+        query = {"workspace_id": "demo", "text": "needle", "kinds": ["resource_text"], "freshness": "published"}
+        broad = self.data("search.query", query)
+        self.assertEqual([], broad["items"])
+        self.assertEqual("17", broad["coverage"]["indexed_text_resources"])
+        omitted = {item["source"]["resource_id"]: item
+                   for item in broad["unindexed_resources"]["items"]}
+        self.assertEqual("prefix_only", omitted["tail"]["reason"])
+        self.assertEqual("0", omitted["tail"]["indexed_bytes"])
+        self.assertEqual("8", omitted["tail"]["omitted_bytes"])
+
+        scoped_query = {**query, "target": {"kind": "resource", "resource_id": "tail"}}
+        narrow = self.data("search.query", scoped_query)
+        self.assertEqual(["tail"], [item["source"]["resource_id"] for item in narrow["items"]])
+        self.assertEqual([], narrow["unindexed_resources"]["items"])
+        self.assertEqual(broad, self.data("search.query", query))
+        self.assertEqual(narrow, self.data("search.query", scoped_query))
+
+        self.assertIn("result", self.mutation("resource.put_text", {
+            "resource_id": "tail", "expected_revision": "1", "title": "Tail", "text": "fresh",
+        }))
+        self.assertEqual([], self.data("search.query", scoped_query)["items"])
+        current = self.data("search.query", {**scoped_query, "text": "fresh"})
+        self.assertEqual(["tail"], [item["source"]["resource_id"] for item in current["items"]])
+
+    def test_warm_search_rechecks_modified_packed_resource(self):
+        body = "needle cache validation, unique packed content" + "x" * 8192
+        self.assertIn("result", self.mutation("resource.put_text", {
+            "resource_id": "text", "expected_revision": "0", "title": "Text", "text": body,
+        }))
+        query = {"workspace_id": "demo", "text": "needle", "kinds": ["resource_text"], "freshness": "published"}
+        first = self.data("search.query", query)
+        self.assertEqual(["text"], [item["source"]["resource_id"] for item in first["items"]])
+        self.assertEqual(first, self.data("search.query", query))
+
+        self.ticket("unrelated-append")
+        after_append = self.data("search.query", query)
+        self.assertEqual(first["items"], after_append["items"])
+        self.assertEqual(after_append, self.data("search.query", query))
+
+        segment = self.root / "workspace" / "planning.journal.v1.wgs"
+        offset = segment.read_bytes().index(body.encode())
+        old = segment.stat()
+        with segment.open("r+b") as file:
+            file.seek(offset + len(body) - 1)
+            file.write(b"y")
+        os.utime(segment, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual("Corrupt_store", self.kind(self.call("search.query", query)))
+
+    def test_warm_search_rejects_replaced_loose_resource_path(self):
+        body = b"needle loose resource"
+        self.upload_all("loose", body)
+        self.assertIn("result", self.mutation("resource.finish_upload", {
+            "upload_id": "loose", "resource_id": "loose", "expected_revision": "0",
+            "title": "Loose", "filename": "loose.txt", "mime_type": "text/plain",
+        }))
+        query = {"workspace_id": "demo", "text": "needle", "kinds": ["resource_text"], "freshness": "published"}
+        first = self.data("search.query", query)
+        self.assertEqual(first, self.data("search.query", query))
+        blob = self.root / "workspace" / "blobs" / hashlib.sha256(body).hexdigest()
+        replacement = blob.with_name("moved")
+        blob.rename(replacement)
+        blob.symlink_to(replacement.name)
+        self.assertEqual("Corrupt_store", self.kind(self.call("search.query", query)))
+        blob.unlink()
+        replacement.rename(blob)
+        self.assertEqual(first, self.data("search.query", query))
 
     def test_exclusive_directory_publication_preserves_existing_empty_destination(self):
         root = self.root / "platform-test"
@@ -1152,7 +1354,7 @@ class Integration(unittest.TestCase):
         self.ticket()
         root = self.root / "verified-export"
         manifest = self.export({"workspace_id": "demo", "destination": str(root)})
-        self.assertEqual("6", manifest["version"])
+        self.assertEqual("8", manifest["version"])
         self.assertEqual(json.loads((root / "portable/HEAD.json").read_text())["digest"], manifest["head"])
         verified = self.data("export.verify", {"directory": str(root)})
         self.assertTrue(verified["verified"])
@@ -1179,7 +1381,7 @@ class Integration(unittest.TestCase):
             self.assertEqual("Corrupt_store", self.kind(result), (change, result))
         self.assertFalse((self.root / "escape").exists())
 
-        for change in ["unknown-field", "missing-field", "unsupported-version", "legacy-schema"]:
+        for change in ["unknown-field", "missing-field", "unsupported-version", "mixed-format", "legacy-schema"]:
             copy = self.root / ("bad-manifest-schema-" + change)
             shutil.copytree(root, copy)
             changed = json.loads((copy / "manifest.json").read_text())
@@ -1191,6 +1393,9 @@ class Integration(unittest.TestCase):
                 expected_kind = "Invalid_argument"
             elif change == "unsupported-version":
                 changed["version"] = "7"
+                expected_kind = "Unsupported_version"
+            elif change == "mixed-format":
+                changed["version"] = "6"
                 expected_kind = "Unsupported_version"
             else:
                 changed.pop("head")
@@ -1659,11 +1864,34 @@ class Integration(unittest.TestCase):
         self.assertEqual("0", json.loads((self.root / "cut/HEAD.json").read_text())["sequence"])
         self.assertFalse(stage.exists())
 
+    def capture_planning_transactions(self):
+        destination = self.root / "capture-planning"
+        self.export({"workspace_id": "demo", "destination": str(destination)})
+        directory = destination / "portable" / "transactions"
+        return [json.loads(path.read_bytes()) for path in sorted(directory.glob("*.json"))]
+
+    @staticmethod
+    def transaction_bytes(transaction):
+        return json.dumps(transaction, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+    def write_planning_fixture(self, transactions):
+        # Only for stopped, ticket-only test workspaces. Give each transaction a
+        # valid singleton frame so logical replay is tested past checksum validation.
+        path = self.root / "workspace" / "planning.journal.v1.wgs"
+        with path.open("wb") as journal:
+            for tx in transactions:
+                raw = self.transaction_bytes(tx)
+                body = struct.pack(">IB32sI", 1, 1, hashlib.sha256(raw).digest(), len(raw)) + raw
+                journal.write(struct.pack(">8sII32s", b"WGSEG001", len(body),
+                                          len(body) ^ 0xffffffff, hashlib.sha256(body).digest()))
+                journal.write(body)
+                journal.write(b"WGEND001")
+
     def test_corruption_is_quarantined(self):
         self.ticket()
         self.daemon.stop(kill=True)
-        transaction = next((self.root / "workspace/transactions").glob("*.json"))
-        transaction.write_text("corrupt")
+        journal = self.root / "workspace/planning.journal.v1.wgs"
+        journal.write_bytes(journal.read_bytes()[:-1] + b"!")
         self.daemon.start()
         health = self.data("daemon.health", {})
         self.assertFalse(health["workspaces"][0]["open"])
@@ -1690,28 +1918,17 @@ class Integration(unittest.TestCase):
         self.assertEqual(intermediate, self.mutation("ticket.update", update_params, mutation="middle"))
         self.assertIn("result", self.mutation("ticket.update", {
             **update_params, "expected_revision": "2", "title": "Final"}))
+        transactions = self.capture_planning_transactions()
         self.daemon.stop()
-
-        workspace = self.root / "workspace"
-        head = workspace / "HEAD.json"
-        original_head = head.read_bytes()
-        directory = workspace / "transactions"
-        middle, final = [json.loads(next(directory.glob(f"{sequence:012}-*.json")).read_bytes())
-                         for sequence in (4, 5)]
+        middle, final = transactions[3:5]
         changes = middle["events"]["changes"]
         self.assertEqual(["Ticket_put"], [name for name, _ in changes])
         changes[0][1]["archived"] = True
 
-        def write_rehashed(transaction):
-            raw = json.dumps(transaction, sort_keys=True, separators=(",", ":")).encode()
-            digest = hashlib.sha256(raw).hexdigest()
-            (directory / f"{int(transaction['sequence']):012}-{digest}.json").write_bytes(raw)
-            return digest
-
-        final["previous"] = write_rehashed(middle)
-        # The final ticket version restores the original archive state. Even a
-        # fully rehashed chain must reject the broken earlier dependency.
-        head.write_text(json.dumps({**json.loads(original_head), "digest": write_rehashed(final)}))
+        # Rebuild both the transaction hash chain and the journal checksums.
+        # The later ticket repairs the damage, so replay must check every revision.
+        final["previous"] = hashlib.sha256(self.transaction_bytes(middle)).hexdigest()
+        self.write_planning_fixture(transactions)
         self.daemon.start()
         health = self.data("daemon.health", {})["workspaces"][0]
         self.assertFalse(health["open"])
@@ -1721,12 +1938,8 @@ class Integration(unittest.TestCase):
     def test_recovery_rejects_rehashed_receipts_and_future_event_shapes(self):
         self.ticket()
         before = self.context()
+        [transaction] = self.capture_planning_transactions()
         self.daemon.stop()
-        directory = self.root / "workspace/transactions"
-        original = next(directory.glob("*.json"))
-        transaction = json.loads(original.read_bytes())
-        head_file = self.root / "workspace/HEAD.json"
-        original_head = head_file.read_bytes()
         variants = [
             {**transaction, "key": "other:create"},
             {**transaction, "response": {**transaction["response"], "workspace_revision": "2"}},
@@ -1735,18 +1948,13 @@ class Integration(unittest.TestCase):
         ]
         for variant in variants:
             with self.subTest(variant=variant):
-                raw = json.dumps(variant, sort_keys=True, separators=(",", ":")).encode()
-                digest = hashlib.sha256(raw).hexdigest()
-                forged = directory / ("000000000001-" + digest + ".json")
-                forged.write_bytes(raw)
-                head_file.write_text(json.dumps({"version": "1", "sequence": "1", "digest": digest}))
+                self.write_planning_fixture([variant])
                 self.daemon.start()
                 health = self.data("daemon.health", {})["workspaces"][0]
                 self.assertFalse(health["open"])
                 self.assertEqual("Corrupt_store", health["error"]["kind"])
                 self.daemon.stop()
-                forged.unlink()
-        head_file.write_bytes(original_head)
+        self.write_planning_fixture([transaction])
         self.daemon.start()
         self.assertEqual(before, self.context())
 
@@ -1937,27 +2145,22 @@ class Integration(unittest.TestCase):
         self.assertEqual("1", self.context()["meta"]["workspace_revision"])
 
     @unittest.skipIf(os.geteuid() == 0, "workspace permission failure requires an unprivileged writer")
-    def test_failed_head_publication_fences_until_restart(self):
+    def test_failed_journal_append_fences_until_restart(self):
         self.ticket()
-        root = self.root / "workspace"
-        head = root / "HEAD.json"
-        original_head = head.read_bytes()
-        original_transactions = set((root / "transactions").iterdir())
-        original_mode = stat.S_IMODE(root.stat().st_mode)
-        params = {"workspace_id": "demo", "actor_id": "agent", "mutation_id": "head-blocked",
-                  "target": {"kind": "ticket", "id": "a"}, "body": "Recover after the head write failed"}
+        journal = self.root / "workspace" / "planning.journal.v1.wgs"
+        original = journal.read_bytes()
+        original_mode = stat.S_IMODE(journal.stat().st_mode)
+        params = {"workspace_id": "demo", "actor_id": "agent", "mutation_id": "append-blocked",
+                  "target": {"kind": "ticket", "id": "a"}, "body": "Retry after a failed append"}
         lookup = {key: params[key] for key in ("workspace_id", "actor_id", "mutation_id")}
 
-        # The workspace root disallows HEAD replacement while its transactions
-        # directory remains writable. A prepared transaction can reach disk.
-        root.chmod(original_mode & ~0o222)
+        journal.chmod(original_mode & ~0o222)
         try:
             rejected = self.call("comment.add", params)
             self.assertEqual("Outcome_unknown", self.kind(rejected), rejected)
         finally:
-            root.chmod(original_mode)
-        self.assertEqual(original_head, head.read_bytes())
-        self.assertEqual(1, len(set((root / "transactions").iterdir()) - original_transactions))
+            journal.chmod(original_mode)
+        self.assertEqual(original, journal.read_bytes())
         self.assertEqual("1", self.context()["meta"]["workspace_revision"])
         self.assertEqual("Outcome_unknown", self.kind(self.call("workspace.receipt", lookup)))
         self.assertEqual("Outcome_unknown", self.kind(self.call("comment.add", {
@@ -1990,7 +2193,7 @@ class Integration(unittest.TestCase):
 
     def test_closed_head_divergence_is_rejected(self):
         self.ticket()
-        head = self.root / "workspace/HEAD.json"
+        head = self.root / "workspace/planning.journal.v1.wgs"
         earlier = head.read_bytes()
         self.mutation("comment.add", {"target": {"kind": "ticket", "id": "a"}, "body": "new committed head"})
         self.data("workspace.close", {"workspace_id": "demo"})

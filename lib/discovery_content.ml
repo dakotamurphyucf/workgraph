@@ -2196,7 +2196,8 @@ let methods : Method.t list =
     }
   ; { name = "session.append"
     ; summary =
-        "Append a validated batch of explicit conversation or tool events to a session."
+        "Append session events under the daemon history policy. Buffered acceptance \
+         precedes durable publication."
     ; use_when = "The harness has visible events to import into durable history."
     ; search_terms = [ "import transcript"; "append tool event" ]
     ; related = [ "session.list"; "session.create" ]
@@ -2916,6 +2917,37 @@ let methods : Method.t list =
          establish its original result."
     ; search_terms = [ "planning receipt"; "uncertain mutation" ]
     ; related = [ "registry.receipt"; "retry"; "journal.inspect" ]
+    }
+  ; { name = "workspace.retention_configure"
+    ; summary = "Set the archive destination, watermarks, age and retained items."
+    ; use_when = "Choose a retention policy for this workspace on this daemon."
+    ; search_terms = [ "retention"; "archive"; "capacity" ]
+    ; related = [ "workspace.metrics" ]
+    }
+  ; { name = "workspace.retention_preview"
+    ; summary = "Inspect eligible history and tickets, capacity and exclusions."
+    ; use_when = "Check what maintenance could archive before submitting a job."
+    ; search_terms = [ "retention"; "archive"; "capacity" ]
+    ; related = [ "workspace.metrics" ]
+    }
+  ; { name = "workspace.retention_run"
+    ; summary = "Queue one bounded retention job and return its durable identity."
+    ; use_when = "Archive eligible old work and inspect the outcome in retention status."
+    ; search_terms = [ "retention"; "archive"; "capacity" ]
+    ; related = [ "workspace.metrics" ]
+    }
+  ; { name = "workspace.retention_status"
+    ; summary = "Read the local retention policy and most recent job outcome."
+    ; use_when =
+        "Check whether automatic maintenance is enabled or a job needs attention."
+    ; search_terms = [ "retention"; "archive"; "capacity" ]
+    ; related = [ "workspace.metrics" ]
+    }
+  ; { name = "workspace.ticket_archive"
+    ; summary = "Read the verified cold projection of one archived ticket."
+    ; use_when = "Inspect the ticket evidence preserved by an earlier archive."
+    ; search_terms = [ "retention"; "archive"; "capacity" ]
+    ; related = [ "workspace.metrics" ]
     }
   ; { name = "workspace.register"
     ; summary = "Verify and register an existing portable workspace tree, then open it."

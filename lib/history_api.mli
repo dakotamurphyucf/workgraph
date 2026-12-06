@@ -22,6 +22,12 @@ module Command : sig
 end
 
 module Query : sig
+  type freshness =
+    | Current
+    | Published
+    | Indexed
+  [@@deriving equal]
+
   module Part : sig
     type t =
       | Payload
@@ -51,6 +57,8 @@ module Query : sig
         ; kinds : string list option
         ; after : Session.Event_ref.t option
         ; limit : int
+        ; freshness : freshness
+        ; include_cold : bool
         }
     (** Ordered expansion of 1..100 exact event references at one capture. Each
         primary payload is included, possibly as a bounded prefix. Resume each
@@ -87,3 +95,10 @@ val response_codec : method_:string -> Jsonaf.t Api_codec.t option
 val mutation_result : method_:string -> Jsonaf.t -> Jsonaf.t
 
 val validate_result : method_:string -> Jsonaf.t -> unit
+
+(** Validate either pending acceptance or a committed append receipt against the
+    frozen request. Malformed responses leave the write outcome uncertain. *)
+val validate_append_acknowledgement
+  :  params:Jsonaf.t
+  -> Api_response.t
+  -> (unit, Problem.t) Result.t

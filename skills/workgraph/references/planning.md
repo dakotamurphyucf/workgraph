@@ -281,11 +281,23 @@ needed for immutable evidence.
 ## Search and the change trail
 
 [search.query](api/search.query.md) performs case-insensitive substring search over
-current revisions. Text must be nonblank and at most 256 bytes; supplied `kinds`
+one indexed workspace revision. Default `--freshness indexed` can use a previous
+durable revision. To search after a just-acknowledged edit, use
+`--freshness published`. It waits for the durable revision observed at admission.
+`index_revision` and `meta.workspace_revision` report the revision searched.
+
+Text must be nonblank and at most 256 bytes. Supplied `kinds`
 must be nonempty and distinct. Hits include exact source identity/revision,
 target, byte offsets and bounded snippets. Text resources contribute at most
-64 KiB each and 1 MiB per request. Inspect `coverage` and `unindexed_resources`:
-coverage reports current-only indexing and eligible/indexed/unindexed/truncated
+64 KiB each and 1 MiB per request. For a fast page, use `--count-mode bounded`.
+It stops after verifying one more hit than the requested `--limit`, sets
+`has_more`, and reports `remaining: null` if the exact count is unknown. Follow
+`next_offset` with the original selectors and `meta.workspace_revision` as
+`at_revision`. The offset advances by the hits returned after byte fitting.
+The default `--count-mode exact` returns an exact remaining count.
+
+Inspect `coverage` and `unindexed_resources` for resource text coverage at the
+searched revision, including eligible/indexed/unindexed/truncated
 counts; each unindexed item explains unsupported MIME type, invalid UTF-8,
 unrequested content, prefix-only indexing or exhausted query text budget, with
 indexed/omitted byte counts and whether size is known. Narrow scope or read the
@@ -319,6 +331,13 @@ worker-only publication are excluded. Template expansion counts toward 128.
 Results are in `result.data.results` in input order, each with `method` and its
 normal `data`; template expansion has one outer result with tagged internal results.
 External tools and file edits are never rolled back by this transaction.
+
+Use one transaction for related changes one caller already has ready, such as
+creating a ticket and recording its prerequisite. Keep work that depends on an
+intervening read, an external action, or a separate acknowledgement in separate
+requests. Independent actors and runs each keep their own mutation identity and
+saved request. If an acknowledgement is lost, retry the entire saved
+transaction with its original identity. [CLI and wire contract](cli-contract.md)
 
 A creation can bind an `as` alias. Use `"$alias"` only in supported typed ID positions,
 including nested declared references. Aliases are type-checked; text stays literal.

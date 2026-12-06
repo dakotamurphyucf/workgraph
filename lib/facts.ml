@@ -536,7 +536,7 @@ type t =
 let empty = { entries = Map.empty (module Address); retained_bytes = 2 }
 let to_json t = `Array (Map.data t.entries |> List.concat |> List.map ~f:Change.to_json)
 
-let apply t change =
+let apply ?(profile = Admission.Profile.default) ?(replay = false) t change =
   Result.bind
     (Change.of_json (Change.to_json change))
     ~f:(fun change ->
@@ -577,27 +577,29 @@ let apply t change =
           + String.length (Json.canonical (Change.to_json change))
           + if Map.is_empty t.entries then 0 else 1
         in
-        let next = { entries; retained_bytes } in
-        if Map.length entries > Admission.Limit.maximum Fact_keys
-        then
-          Error
-            (Admission.refusal
-               Fact_keys
-               ~used:(Map.length t.entries)
-               ~attempted:(Map.length entries)
-               ~kind:Blocked)
-        else if retained_bytes > Admission.Limit.maximum Fact_version_bytes
-        then
-          Error
-            (Admission.refusal
-               Fact_version_bytes
-               ~used:t.retained_bytes
-               ~attempted:retained_bytes
-               ~kind:Blocked)
-        else Ok next))
+        let open Result.Let_syntax in
+        let%bind () =
+          Admission.check
+            ~replay
+            profile
+            Fact_keys
+            ~used:(Map.length t.entries)
+            ~attempted:(Map.length entries)
+            ~kind:Blocked
+        in
+        let%map () =
+          Admission.check
+            ~replay
+            profile
+            Fact_version_bytes
+            ~used:t.retained_bytes
+            ~attempted:retained_bytes
+            ~kind:Blocked
+        in
+        { entries; retained_bytes }))
 ;;
 
-let prepare t command ~actor ~run ~timestamp ~sequence =
+let prepare ?profile t command ~actor ~run ~timestamp ~sequence =
   Result.bind (Command.encode command) ~f:(fun _ ->
     let scope, key, expected_revision, value, references =
       match command with
@@ -646,7 +648,7 @@ let prepare t command ~actor ~run ~timestamp ~sequence =
         ; sequence
         }
       in
-      Result.map (apply t change) ~f:(fun _ ->
+      Result.map (apply ?profile t change) ~f:(fun _ ->
         let receipt =
           match Change.to_json change with
           | `Object fields ->
@@ -733,18 +735,36 @@ let keys t ~scope ~limit =
     ]
 ;;
 
+let document_of_change (head : Change.t) =
+  Option.map head.value ~f:(fun value ->
+    { Search.Document.source =
+        Search.Source.Fact { scope = Scope.target head.scope; key = head.key }
+    ; target = Scope.target head.scope
+    ; revision = head.revision
+    ; fields = [ "key", head.key; "value", Json.canonical value ]
+    })
+;;
+
+let search_document t ~scope ~key =
+  Option.bind
+    (Map.find t.entries (scope, key))
+    ~f:(function
+      | [] -> None
+      | head :: _ -> document_of_change head)
+;;
+
+let iter_search_changes t ~previous ~f =
+  Map.symmetric_diff previous.entries t.entries ~data_equal:phys_equal
+  |> Sequence.iter ~f:(function
+    | (scope, key), (`Right _ | `Unequal _) -> f ~scope ~key
+    | _, `Left _ -> ())
+;;
+
 let search_documents t =
   Map.data t.entries
   |> List.filter_map ~f:(function
     | [] -> None
-    | head :: _ ->
-      Option.map head.Change.value ~f:(fun value ->
-        { Search.Document.source =
-            Search.Source.Fact { scope = Scope.target head.scope; key = head.key }
-        ; target = Scope.target head.scope
-        ; revision = head.revision
-        ; fields = [ "key", head.key; "value", Json.canonical value ]
-        }))
+    | head :: _ -> document_of_change head)
 ;;
 
 let readable_files t =
@@ -1318,12 +1338,12 @@ let request_schema method_ =
 
 let response_schema method_ = Result.map (Response.codec method_) ~f:Api_codec.schema
 
-let admission t =
+let admission ?profile t =
   let checked = function
     | Ok x -> x
     | Error e -> raise (Json.Decode_error e)
   in
-  [ checked (Admission.create Fact_keys ~used:(Map.length t.entries))
-  ; checked (Admission.create Fact_version_bytes ~used:t.retained_bytes)
+  [ checked (Admission.create ?profile Fact_keys ~used:(Map.length t.entries))
+  ; checked (Admission.create ?profile Fact_version_bytes ~used:t.retained_bytes)
   ]
 ;;

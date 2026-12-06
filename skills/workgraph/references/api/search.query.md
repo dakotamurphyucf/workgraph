@@ -9,6 +9,8 @@ Tier: `core`. The result is `{data, meta}`; see [common envelopes and types](com
 | Input | Presence | Type and constraints |
 | --- | --- | --- |
 | `at_revision` | optional | string; pattern=&quot;^(0&#124;[1-9][0-9]*)(?![\\s\\S])&quot;; maximum decimal=&quot;4611686018427387903&quot; |
+| `count_mode` | optional | string; enum=[&quot;exact&quot;,&quot;bounded&quot;]; Defaults to exact. Bounded mode verifies one match past the record limit to determine continuation without requiring an exact count. |
+| `freshness` | optional | string; enum=[&quot;indexed&quot;,&quot;published&quot;]; Defaults to indexed, which may use an earlier durable revision. Published waits for the index to cover the durable revision observed at admission. Both modes report the actual searched revision. |
 | `include_archived` | optional | boolean |
 | `kinds` | optional | array; max items=9; Nonempty distinct source kinds. |
 | `limit` | optional | string; pattern=&quot;^(0&#124;[1-9][0-9]*)(?![\\s\\S])&quot;; maximum decimal=&quot;100&quot;; Canonical decimal within 1..100. |
@@ -57,6 +59,30 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
           "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
           "type": "string",
           "x-maximumDecimal": "4611686018427387903"
+        },
+        "count_mode": {
+          "allOf": [
+            {
+              "enum": [
+                "exact",
+                "bounded"
+              ],
+              "type": "string"
+            }
+          ],
+          "description": "Defaults to exact. Bounded mode verifies one match past the record limit to determine continuation without requiring an exact count."
+        },
+        "freshness": {
+          "allOf": [
+            {
+              "enum": [
+                "indexed",
+                "published"
+              ],
+              "type": "string"
+            }
+          ],
+          "description": "Defaults to indexed, which may use an earlier durable revision. Published waits for the index to cover the durable revision observed at admission. Both modes report the actual searched revision."
         },
         "include_archived": {
           "type": "boolean"
@@ -252,15 +278,7 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
 ```json
 {
   "$defs": {
-    "metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017"
-        }
-      ],
-      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
-    },
-    "metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017": {
+    "metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd": {
       "additionalProperties": false,
       "properties": {
         "budget": {
@@ -374,7 +392,7 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
                     {
                       "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                       "type": "string",
-                      "x-maximumDecimal": "1000000"
+                      "x-maximumDecimal": "10000000"
                     }
                   ],
                   "description": "History journal commit sequence, independent of planning."
@@ -397,7 +415,7 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
                           {
                             "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                             "type": "string",
-                            "x-maximumDecimal": "1000000"
+                            "x-maximumDecimal": "10000000"
                           }
                         ],
                         "description": "Event sequence within one history session."
@@ -409,7 +427,7 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
                     ],
                     "type": "object"
                   },
-                  "maxItems": 1000000,
+                  "maxItems": 10000000,
                   "type": "array"
                 },
                 "workspace_id": {
@@ -437,7 +455,7 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "1000000"
+              "x-maximumDecimal": "10000000"
             }
           ],
           "description": "History journal commit sequence, independent of planning."
@@ -645,6 +663,14 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
       },
       "required": [],
       "type": "object"
+    },
+    "metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd"
+        }
+      ],
+      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
     },
     "next_request_001f8c3a3c0ec01762b6a78983f1a5d31310b42f6421426d6a09744548c2e178": {
       "anyOf": [
@@ -1047,6 +1073,9 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
               "allOf": [
                 {
                   "properties": {
+                    "has_more": {
+                      "type": "boolean"
+                    },
                     "items": {
                       "items": {
                         "allOf": [
@@ -1252,9 +1281,16 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
                       "x-maximumDecimal": "4611686018427387903"
                     },
                     "remaining": {
-                      "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
-                      "type": "string",
-                      "x-maximumDecimal": "4611686018427387903"
+                      "anyOf": [
+                        {
+                          "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
+                          "type": "string",
+                          "x-maximumDecimal": "4611686018427387903"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -1266,7 +1302,7 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
                   "type": "object"
                 }
               ],
-              "description": "Ordered nonempty remaining pages advance by actual returned-item count."
+              "description": "Next offsets advance by the returned item count. Bounded pages include has_more. Their remaining count is null if a verified lookahead stopped the search early. When the search is exhausted, remaining is exact."
             },
             {
               "properties": {
@@ -1321,7 +1357,7 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
                       "type": "object"
                     }
                   ],
-                  "description": "Validated Coverage metadata."
+                  "description": "Resource coverage at index_revision. current_revisions_only means each source contributes its revision in that searched snapshot."
                 },
                 "index_revision": {
                   "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
@@ -1433,10 +1469,10 @@ For preconditions and a small example, run `workgraph help search.query`. Use `-
           "unevaluatedProperties": false
         }
       ],
-      "description": "Whole current search hits, exact byte offsets, and complete coverage counts."
+      "description": "Whole search hits and exact byte offsets at index_revision, which equals meta.workspace_revision. Coverage counts describe that same snapshot."
     },
     "meta": {
-      "$ref": "#/$defs/metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e"
+      "$ref": "#/$defs/metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e"
     }
   },
   "required": [

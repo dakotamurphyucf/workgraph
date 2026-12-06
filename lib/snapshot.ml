@@ -7,6 +7,7 @@ type t =
   ; head_bytes : string
   ; head : string option
   ; transactions : (string * string) list
+  ; planning_blobs : File_content.Location.t String.Map.t
   ; history : Session_store.Capture.t option
   }
 
@@ -14,6 +15,7 @@ let workspace t = State.workspace t.state
 let revision t = State.revision t.state
 let head t = t.head
 let history_head t = Option.bind t.history ~f:Session_store.Capture.head
+let with_planning_blobs t planning_blobs = { t with planning_blobs }
 
 let with_history t history =
   if not (Id.Workspace.equal (workspace t) (Session_store.Capture.workspace history))
@@ -60,7 +62,15 @@ let create ~state ~source_root ~descriptor ~head_bytes ~transactions =
       || sequence <> State.revision state
       || List.length transactions <> sequence
     then Json.fail Corrupt_store "capture identity or revision differs from storage";
-    { state; source_root; descriptor; head_bytes; head; transactions; history = None })
+    { state
+    ; source_root
+    ; descriptor
+    ; head_bytes
+    ; head
+    ; transactions
+    ; planning_blobs = String.Map.empty
+    ; history = None
+    })
 ;;
 
 let write t ~fs ~destination ~stage ~check_cancelled ~before_publish =
@@ -113,13 +123,21 @@ let write t ~fs ~destination ~stage ~check_cancelled ~before_publish =
     write "portable/.gitignore" ".local/\n";
     List.iter t.transactions ~f:(fun (name, bytes) ->
       write ("portable/transactions/" ^ name) bytes);
+    let source_root = Eio.Path.(fs / t.source_root) in
     List.iter (State.blob_digests t.state) ~f:(fun digest ->
+      let source =
+        match Map.find t.planning_blobs digest with
+        | Some location -> location
+        | None -> File_content.Location.loose ~relative:("blobs/" ^ digest) |> Disk.unwrap
+      in
       let copy name =
         check_cancelled ();
         let actual, size =
-          Blob.copy
-            Eio.Path.(fs / t.source_root / "blobs" / digest)
+          File_content.Location.copy
+            source
+            ~root:source_root
             ~dst:Eio.Path.(stage_path / name)
+            ~max_bytes:Resource.max_blob_bytes
           |> Disk.unwrap
         in
         if not (String.equal actual digest)
@@ -179,9 +197,13 @@ let write t ~fs ~destination ~stage ~check_cancelled ~before_publish =
               if not (String.equal (Json.text previous) digest)
               then Json.fail Corrupt_store "history/domain file identities conflict"
             | None ->
+              let source =
+                Session_store.Capture.portable_file history ~relative |> Disk.unwrap
+              in
               let actual, size =
-                File_content.copy
-                  Eio.Path.(fs / t.source_root / relative)
+                File_content.Location.copy
+                  source
+                  ~root:source_root
                   ~dst:Eio.Path.(stage_path / name)
                   ~max_bytes:(1024 * 1024 * 1024)
                 |> Disk.unwrap
@@ -223,10 +245,29 @@ let write t ~fs ~destination ~stage ~check_cancelled ~before_publish =
            ("export installed but parent sync failed: " ^ error.message)))
 ;;
 
+module Format = struct
+  type t =
+    | Current
+    | Released_6
+  [@@deriving equal]
+
+  let read representation manifest =
+    match Current_format.validate representation manifest with
+    | Ok () -> Ok Current
+    | Error { Problem.details = Some (Version { observed = Some "6"; _ }); _ } ->
+      Ok Released_6
+    | Error error -> Error error
+  ;;
+
+  let workspace_set = read Registry_export
+end
+
 module Verified = struct
   type t =
     { directory : string
     ; manifest : Jsonaf.t
+    ; format : Format.t
+    ; upgraded_descriptor_hash : string option
     ; files : string String.Map.t
     ; workspace : Id.Workspace.t
     ; revision : int
@@ -234,6 +275,7 @@ module Verified = struct
     ; history_head : string option
     }
 
+  let format t = t.format
   let manifest t = t.manifest
   let workspace t = t.workspace
   let revision t = t.revision
@@ -272,7 +314,7 @@ let verify ~fs ~directory =
       |> Json.parse_with_limit ~max_bytes:max_manifest_bytes
       |> Disk.unwrap
     in
-    Current_format.validate Workspace_export manifest |> Disk.unwrap;
+    let format = Format.read Workspace_export manifest |> Disk.unwrap in
     Json.fields
       manifest
       ~allowed:
@@ -367,12 +409,20 @@ let verify ~fs ~directory =
           when String.is_suffix filename ~suffix:".json" ->
           check_hash (String.drop_suffix filename 5)
         | _ -> Json.fail Corrupt_store "unsupported private/canonical file in export"));
-    let descriptor =
-      Disk.read Eio.Path.(root / "portable/workspace.json")
-      |> Json.parse
-      |> Disk.unwrap
-      |> Storage.Descriptor.of_json
-      |> Disk.unwrap
+    let descriptor_json =
+      Disk.read Eio.Path.(root / "portable/workspace.json") |> Json.parse |> Disk.unwrap
+    in
+    let descriptor, upgraded_descriptor_hash =
+      match format with
+      | Current -> Storage.Descriptor.of_json descriptor_json |> Disk.unwrap, None
+      | Released_6 ->
+        let descriptor =
+          Storage.Descriptor.released_v6_of_json descriptor_json |> Disk.unwrap
+        in
+        let digest =
+          Storage.Descriptor.to_json descriptor |> Json.canonical |> Json.hash
+        in
+        descriptor, Some digest
     in
     let sequence, head = decode_head (Disk.read Eio.Path.(root / "portable/HEAD.json")) in
     if
@@ -408,7 +458,16 @@ let verify ~fs ~directory =
     in
     if not (Option.equal String.equal history_head declared_history_head)
     then Json.fail Corrupt_store "manifest history head differs from portable history";
-    { Verified.directory; manifest; files; workspace; revision; head; history_head })
+    { Verified.directory
+    ; manifest
+    ; format
+    ; upgraded_descriptor_hash
+    ; files
+    ; workspace
+    ; revision
+    ; head
+    ; history_head
+    })
 ;;
 
 let validate_canonical (verified : Verified.t) ~snapshot =
@@ -428,6 +487,14 @@ let validate_canonical (verified : Verified.t) ~snapshot =
     in
     let actual =
       Map.filter_keys verified.files ~f:(String.is_prefix ~prefix:"portable/")
+    in
+    (* The checked staging copy upgrades only the descriptor. Compare its
+       normalized digest against the verified source descriptor, retaining
+       exact inventory checks for every other file. *)
+    let actual =
+      match verified.upgraded_descriptor_hash with
+      | None -> actual
+      | Some digest -> Map.set actual ~key:"portable/workspace.json" ~data:digest
     in
     if not (Map.equal String.equal actual expected)
     then

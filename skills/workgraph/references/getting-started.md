@@ -29,14 +29,12 @@ setup and `"$WG" help ticket.start` for offline method help.
 
 ## Set up a fresh local example
 
-Skip this section when you already have a working context. Use the matching
-supplied 0.9.0 executable for this source skill. Its application
-API is still 0.7; this is distinct from the executable package version and does
-not announce a published download. Normal startup/restore accept current formats. Existing supported
-0.6.2-format workspaces need [offline migration](migration.md) into a new root,
-with a fresh registry, context and request directory afterward. Preserve old saved
-requests and resolve uncertain writes with their old matching executable first;
-see [compatibility](compatibility.md).
+Skip this section when you already have a working context. Use the supplied
+0.9.0 executable, which implements application API 0.7. For existing data,
+resolve uncertain requests with the old executable and back up the stopped
+registry and workspace roots first. Format-6 workspaces upgrade on first open.
+The released 0.6.2 workspace format uses offline conversion into a new root.
+[Upgrade and conversion](migration.md) · [Format compatibility](compatibility.md)
 
 On macOS or Linux, choose a new private absolute directory. The following creates
 an isolated example under a fresh temporary directory; it does not use the current

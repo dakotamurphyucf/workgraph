@@ -78,7 +78,7 @@ let%expect_test "receipt identity and shape validation is independent of hashes"
   reject "key" (Json.string "other:create");
   reject "key" (Json.string "agent:../bad");
   reject "sequence" (Json.int 0);
-  reject "sequence" (Json.int 100_001);
+  reject "sequence" (Json.int 1_000_001);
   reject "previous" (Json.string (String.make 64 'a'));
   reject "request_hash" (Json.string (String.make 64 'A'));
   let response = Json.field json "response" in
@@ -131,15 +131,15 @@ let%expect_test
 
 let%expect_test "descriptor and HEAD accept only supported exact schemas" =
   List.iter
-    [ {|{"version":"6","workspace_id":"demo","name":"Demo"}|}
-    ; {|{"version":"7","workspace_id":"demo","name":"Demo"}|}
-    ; {|{"version":"6","workspace_id":"demo","name":"Demo","extra":true}|}
+    [ {|{"version":"8","workspace_id":"demo","name":"Demo"}|}
+    ; {|{"version":"6","workspace_id":"demo","name":"Demo"}|}
+    ; {|{"version":"8","workspace_id":"demo","name":"Demo","extra":true}|}
     ]
     ~f:(fun bytes -> outcome (Storage.Descriptor.of_json (parse bytes)));
   List.iter
     [ {|{"version":"1","sequence":"0","digest":null}|}
     ; {|{"version":"1","sequence":"1","digest":null}|}
-    ; {|{"version":"1","sequence":"100001","digest":null}|}
+    ; {|{"version":"1","sequence":"1000001","digest":null}|}
     ; {|{"version":"2","sequence":"0","digest":null}|}
     ]
     ~f:(fun bytes -> outcome (Storage.Head.of_json (parse bytes)));

@@ -26,6 +26,11 @@ Workspaces hold independent local planning and context collections in the regist
 | [workspace.receipt](../api/workspace.receipt.md) | method | A planning write&#x27;s outcome is uncertain and current entity state cannot establish its original result. |
 | [workspace.register](../api/workspace.register.md) | method | You have an existing current-format tree to attach to this local daemon. |
 | [workspace.restore](../api/workspace.restore.md) | method | A portable backup must become a restored workspace before an explicit open. |
+| [workspace.retention_configure](../api/workspace.retention_configure.md) | method | Choose a retention policy for this workspace on this daemon. |
+| [workspace.retention_preview](../api/workspace.retention_preview.md) | method | Check what maintenance could archive before submitting a job. |
+| [workspace.retention_run](../api/workspace.retention_run.md) | method | Archive eligible old work and inspect the outcome in retention status. |
+| [workspace.retention_status](../api/workspace.retention_status.md) | method | Check whether automatic maintenance is enabled or a job needs attention. |
+| [workspace.ticket_archive](../api/workspace.ticket_archive.md) | method | Inspect the ticket evidence preserved by an earlier archive. |
 | [workspace.unregister](../api/workspace.unregister.md) | method | The daemon should stop managing that local registration without deleting its data. |
 | [workspace.update](../api/workspace.update.md) | method | Shared workspace metadata changes without changing its local registry path. |
 

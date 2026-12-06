@@ -1,21 +1,28 @@
 open Core
 
+type durability =
+  | Durable
+  | Buffered
+
 type t =
   | Create of Session.t
   | Archive of Session_id.t
   | Append of
       { session : Session_id.t
       ; inputs : Session_event.Input.t list
+      ; durability : durability
       }
 
 (** Decode through the same public codecs used by method descriptors. Resolved
     references never admit planning aliases. Scope/version existence checks remain
-    the enclosing dispatcher's responsibility. The service always supplies nonnegative
+    the enclosing dispatcher's responsibility. [durability] is the policy selected at
+    daemon startup. The service always supplies nonnegative
     [now_unix_ms] for server creation time; omission permits library fixtures. *)
 val decode
   :  workspace:Id.Workspace.t
   -> actor:Id.Actor.t
   -> ?run:Id.Run.t
+  -> durability:durability
   -> ?now_unix_ms:int64
   -> method_:string
   -> params:Jsonaf.t
@@ -25,8 +32,9 @@ val decode
 val session_scopes : t -> Entity_ref.t list
 val resource_versions : t -> Session_event.Resource_ref.t list
 
-(** Publish on the separate durable journal, then project and validate the saved
-    receipt. Exact retries retain the original receipt metadata. Invalid internal
+(** Publish on the separate durable journal, or prepare a buffered append using
+    [available_buffered_bytes], then project and validate the receipt. Pending
+    acceptance does not expose event references. Invalid internal
     response data raises [Api_method.Invalid_response], preserving uncertain-write
     behavior; cancellation and unexpected exceptions propagate. *)
 val execute
@@ -35,6 +43,9 @@ val execute
   -> actor:Id.Actor.t
   -> ?run:Id.Run.t
   -> ?now_unix_ms:int64
+  -> ?available_buffered_bytes:int
+  -> ?validate_buffered_owner:(unit -> unit)
+  -> ?on_before_publish:(Session_store.Capture.t -> unit)
   -> key:string
   -> request_hash:string
   -> unit

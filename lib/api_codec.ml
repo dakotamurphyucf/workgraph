@@ -14,7 +14,7 @@ let at_field segment f =
     raise (Json.Decode_error (Problem.at_field problem segment))
 ;;
 
-let check_fields json ~allowed =
+let check_fields allowed =
   let one_edit left right =
     let n = String.length left
     and m = String.length right in
@@ -36,33 +36,49 @@ let check_fields json ~allowed =
       in
       walk 0 0 false)
   in
-  match json with
-  | `Object fields ->
-    let seen = ref String.Set.empty in
-    List.iter fields ~f:(fun (name, _) ->
-      if Set.mem !seen name
-      then at_field name (fun () -> Json.fail Invalid_argument "duplicate field");
-      seen := Set.add !seen name;
-      if not (List.mem allowed name ~equal:String.equal)
-      then (
-        let suggestion =
-          match List.filter allowed ~f:(one_edit name) with
-          | [ name ] -> Some name
-          | [] | _ :: _ :: _ -> None
-        in
-        let expected =
-          "unknown field"
-          ^ Option.value_map suggestion ~default:"" ~f:(fun s ->
-            "; did you mean " ^ s ^ "?")
-        in
-        raise
-          (Json.Decode_error
-             (Problem.at_field
-                (Problem.with_details
-                   (Problem.create Invalid_argument expected)
-                   (Field { path = []; expected; suggestion }))
-                name))))
-  | _ -> Json.fail Invalid_argument "expected object"
+  (* Assign a bit to each declared name once when the codec is constructed.
+     Most wire objects fit one immediate word. No mutable lookup is shared by
+     concurrent decoder calls, and duplicate/unknown field errors retain their paths. *)
+  let positions =
+    String.Map.of_alist_exn (List.mapi allowed ~f:(fun i name -> name, i))
+  in
+  let unknown name =
+    let suggestion =
+      match List.filter allowed ~f:(one_edit name) with
+      | [ name ] -> Some name
+      | [] | _ :: _ :: _ -> None
+    in
+    let expected =
+      "unknown field"
+      ^ Option.value_map suggestion ~default:"" ~f:(fun s -> "; did you mean " ^ s ^ "?")
+    in
+    raise
+      (Json.Decode_error
+         (Problem.at_field
+            (Problem.with_details
+               (Problem.create Invalid_argument expected)
+               (Field { path = []; expected; suggestion }))
+            name))
+  in
+  let duplicate name =
+    at_field name (fun () -> Json.fail Invalid_argument "duplicate field")
+  in
+  fun json ->
+    match json with
+    | `Object fields ->
+      let seen = ref 0
+      and overflow = ref String.Set.empty in
+      List.iter fields ~f:(fun (name, _) ->
+        match Map.find positions name with
+        | None -> unknown name
+        | Some i when i < Sys.int_size_in_bits ->
+          let bit = 1 lsl i in
+          if !seen land bit <> 0 then duplicate name;
+          seen := !seen lor bit
+        | Some _ ->
+          if Set.mem !overflow name then duplicate name;
+          overflow := Set.add !overflow name)
+    | _ -> Json.fail Invalid_argument "expected object"
 ;;
 
 let decode t json = Json.decode (fun () -> t.decode_exn json)
@@ -202,7 +218,7 @@ let merge_objects left right =
   let right_names = names right in
   if List.exists left_names ~f:(fun name -> List.mem right_names name ~equal:String.equal)
   then invalid_arg "merge_objects fields overlap";
-  let allowed = left_names @ right_names in
+  let check = check_fields (left_names @ right_names) in
   (* Relax only the current object boundary. Nested properties/items retain
      their closed schemas. The outer unevaluatedProperties closes the union. *)
   let rec open_boundary = function
@@ -222,7 +238,7 @@ let merge_objects left right =
   in
   { decode_exn =
       (fun json ->
-        check_fields json ~allowed;
+        check json;
         let left_fields, right_fields =
           object_fields json
           |> List.partition_tf ~f:(fun (name, _) ->
@@ -574,10 +590,10 @@ module Fields = struct
 end
 
 let object_ (fields : _ Fields.t) =
-  let allowed = List.map fields.properties ~f:fst in
+  let check = check_fields (List.map fields.properties ~f:fst) in
   { decode_exn =
       (fun json ->
-        check_fields json ~allowed;
+        check json;
         fields.decode_exn json)
   ; encode_exn = (fun value -> Json.obj (fields.encode_exn value))
   ; schema =

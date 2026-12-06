@@ -174,3 +174,83 @@ let%expect_test "resolved discussion changes enforce authorship and immutable or
     Invalid_argument
   |}]
 ;;
+
+let%expect_test
+    "search pruning preserves scoped live counts, edits and historical captures"
+  =
+  let actor = Id.Actor.of_string "author" |> Disk.unwrap in
+  let id n = Id.Comment.of_string (Int.to_string n) |> Disk.unwrap in
+  let ticket = Entity_ref.Ticket (Id.Ticket.of_string "work" |> Disk.unwrap) in
+  let version serial revision body tombstone =
+    { Discussion.Version.serial
+    ; sequence = serial
+    ; revision
+    ; actor
+    ; timestamp = "now"
+    ; body
+    ; tombstone
+    }
+  in
+  let add state n target body =
+    Discussion.apply
+      state
+      (Create
+         { id = id n
+         ; target
+         ; reply_to = None
+         ; kind = Progress
+         ; origin = Authored
+         ; version = version n 1 body false
+         })
+      ~sequence:n
+  in
+  let snapshot = add (add Discussion.empty 1 Workspace "Mixed NEEDLE 🐈") 2 ticket "éab" in
+  let updated =
+    Discussion.apply
+      snapshot
+      (Revise { id = id 1; version = version 3 2 "revised" false })
+      ~sequence:3
+  in
+  let deleted =
+    Discussion.apply
+      updated
+      (Revise { id = id 2; version = version 4 2 "" true })
+      ~sequence:4
+  in
+  List.iter [ snapshot; updated; deleted ] ~f:(fun state ->
+    List.iter
+      [ None; Some [ ticket ]; Some [ Workspace; ticket ] ]
+      ~f:(fun targets ->
+        List.iter
+          [ (fun _ -> true); Entity_ref.equal ticket ]
+          ~f:(fun visible ->
+            let reference =
+              Discussion.search_documents ?targets state
+              |> List.filter ~f:(fun doc -> visible doc.Search.Document.target)
+            in
+            List.iter
+              [ "A"; "needLE"; "🐈"; "éa"; "rev"; "x"; "entirely absent" ]
+              ~f:(fun text ->
+                List.iter [ true; false ] ~f:(fun include_comments ->
+                  let docs, count =
+                    Discussion.search_candidates
+                      state
+                      ~targets
+                      ~visible
+                      ~text
+                      ~include_comments
+                  in
+                  assert (count = List.length reference);
+                  let hits docs =
+                    let results =
+                      Search.matches docs ~text ~kinds:None ~offset:0 ~limit:100
+                    in
+                    Json.canonical (`Array results.items)
+                  in
+                  assert (
+                    String.equal
+                      (hits docs)
+                      (hits (if include_comments then reference else []))))))));
+  print_endline "exact scoped hits and counts agree across three revisions";
+  [%expect {|exact scoped hits and counts agree across three revisions|}]
+;;

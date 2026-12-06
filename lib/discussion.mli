@@ -94,5 +94,23 @@ val iter_added_targets : t -> previous:t -> f:(Entity_ref.t -> unit) -> unit
 
 val to_json : t -> Jsonaf.t
 
+(** Current live document. Raises [Json.Decode_error] for an unknown ID. *)
+val search_document : t -> Id.Comment.t -> Search.Document.t option
+
+(** Visit current documents changed since an immutable ancestor of this state,
+    including tombstones. Historical versions do not become search documents. *)
+val iter_search_changes : t -> previous:t -> f:(Id.Comment.t -> unit) -> unit
+
 (** Current, live documents, optionally restricted to distinct indexed targets. *)
 val search_documents : ?targets:Entity_ref.t list -> t -> Search.Document.t list
+
+(** Scan current live comments in scope. The count includes lexical and kind
+    exclusions. A compact byte-pair signature can only rule out candidates;
+    callers must verify surviving bodies with the exact substring matcher. *)
+val search_candidates
+  :  t
+  -> targets:Entity_ref.t list option
+  -> visible:(Entity_ref.t -> bool)
+  -> text:string
+  -> include_comments:bool
+  -> Search.Document.t list * int

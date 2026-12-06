@@ -255,6 +255,90 @@ let base_query t ~request =
     |> unwrap_domain)
 ;;
 
+let search_resource_coverage t ~params ~resource_texts ~kinds ~offset ~limit =
+  let module Wire = Planning_context_wire.Search in
+  let scope = search_scope t params in
+  let text_requested =
+    Option.for_all kinds ~f:(fun kinds ->
+      List.mem kinds "resource_text" ~equal:String.equal)
+  in
+  let texts, indexed, truncated =
+    List.fold_right
+      (Search.Text.Capture.texts resource_texts)
+      ~init:(Id.Resource.Map.empty, 0, 0)
+      ~f:(fun (value : Search.Text.t) (texts, indexed, truncated) ->
+        let texts = Map.set texts ~key:value.id ~data:value.outcome in
+        match value.outcome with
+        | Invalid_utf8 -> texts, indexed, truncated
+        | Content { text; total_bytes } ->
+          texts, indexed + 1, truncated + Bool.to_int (String.length text < total_bytes))
+  in
+  let eligible, omitted, items =
+    Map.fold t.resources ~init:(0, 0, []) ~f:(fun ~key:id ~data:resource all ->
+      if not (scope (Entity_ref.Resource id))
+      then all
+      else (
+        let eligible, omitted, items = all in
+        let version = Resource.get_version resource ~revision:None in
+        let is_eligible = text_requested && searchable_text version.mime_type in
+        let eligible = eligible + Bool.to_int is_eligible in
+        let bytes = Option.value version.size_bytes ~default:0 in
+        let reason =
+          match Map.find texts id with
+          | Some (Search.Text.Content { text; total_bytes }) ->
+            let indexed_bytes = String.length text in
+            Option.some_if
+              (indexed_bytes < total_bytes)
+              ( Wire.Unindexed_resource.Prefix_only
+              , indexed_bytes
+              , total_bytes - indexed_bytes )
+          | Some Invalid_utf8 -> Some (Invalid_utf8, 0, bytes)
+          | None ->
+            let reason =
+              if is_eligible
+              then Wire.Unindexed_resource.Query_text_budget
+              else if text_requested
+              then Unsupported_mime
+              else Not_requested
+            in
+            Some (reason, 0, bytes)
+        in
+        match reason with
+        | None -> eligible, omitted, items
+        | Some (reason, indexed_bytes, omitted_bytes) ->
+          let items =
+            if omitted >= offset && omitted - offset < limit
+            then
+              { Wire.Unindexed_resource.source =
+                  { source = Resource_text id; revision = version.revision }
+              ; reason
+              ; indexed_bytes
+              ; omitted_bytes
+              ; size_known = Option.is_some version.size_bytes
+              }
+              :: items
+            else items
+          in
+          eligible, omitted + 1, items))
+  in
+  let items = List.rev items in
+  let count = List.length items in
+  let remaining = Int.max 0 (omitted - offset - count) in
+  ( { Planning_wire.Page.items
+    ; offset
+    ; remaining
+    ; next_offset = (if remaining = 0 then None else Some (offset + count))
+    }
+  , { Wire.Coverage.current_revisions_only = true
+    ; eligible_text_resources = eligible
+    ; indexed_text_resources = indexed
+    ; unindexed_text_resources = eligible - indexed
+    ; truncated_text_resources = truncated
+    ; resource_prefix_bytes = 65536
+    ; request_text_bytes = 1048576
+    } )
+;;
+
 let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
   let module Q = Planning_context_api.Query in
   Json.decode (fun () ->
@@ -352,6 +436,7 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
           | Allocation_empty { run; attempt } ->
             Allocation_empty { run_id = run; attempt_id = attempt }
           | Ticket_recovered value -> Ticket_recovered value
+          | Ticket_cold value -> Ticket_cold value
           | Signal_receipt value -> Signal_receipt value
           | Settings_changed value -> Settings_changed value
           | Workspace_updated value -> Workspace_updated (workspace_settings_view value)
@@ -382,17 +467,21 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
             })
         in
         Activity (page items)
-      | Search { text; project_id = _; target = _; kinds = _ } ->
+      | Search { text; project_id = _; target = _; kinds = _; count_mode; freshness = _ }
+        ->
         let module Wire = Planning_context_wire.Search in
         let kinds = search_kinds params in
-        let documents = search_documents t ~params ~resource_texts in
+        let documents, sources_scanned =
+          search_documents t ~params ~resource_texts ~text ~kinds ~count_mode
+        in
         let matches =
-          Search.typed_matches
+          Search.typed_page
             documents
             ~text
             ~kinds
             ~offset:(Q.offset request)
             ~limit:(Q.limit request)
+            ~count_mode
         in
         let source : Search.Source.t -> Wire.Source.t = function
           | Workspace id -> Workspace id
@@ -435,89 +524,23 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
                   })
             })
         in
-        let remaining =
-          Int.max 0 (matches.total - Q.offset request - List.length items)
-        in
-        let results : Wire.Item.t Planning_wire.Page.t =
-          { items
-          ; offset = Q.offset request
-          ; remaining
-          ; next_offset =
-              (if remaining = 0 then None else Some (Q.offset request + List.length items))
-          }
-        in
-        let scope = search_scope t params in
-        let omitted =
-          Map.data t.resources
-          |> List.filter ~f:(fun value -> scope (Entity_ref.Resource value.Resource.id))
-          |> List.filter_map ~f:(fun resource ->
-            let version = Resource.get_version resource ~revision:None in
-            let reason =
-              match
-                List.find resource_texts ~f:(fun value ->
-                  Id.Resource.equal value.Search.Text.id resource.id)
-              with
-              | Some { outcome = Search.Text.Content { text; total_bytes }; _ }
-                when String.length text < total_bytes ->
-                Some
-                  ( Wire.Unindexed_resource.Prefix_only
-                  , String.length text
-                  , total_bytes - String.length text )
-              | Some { outcome = Content _; _ } -> None
-              | Some { outcome = Invalid_utf8; _ } ->
-                Some
-                  ( Wire.Unindexed_resource.Invalid_utf8
-                  , 0
-                  , Option.value version.size_bytes ~default:0 )
-              | None ->
-                Some
-                  ( (if
-                       not
-                         (Option.for_all kinds ~f:(fun kinds ->
-                            List.mem kinds "resource_text" ~equal:String.equal))
-                     then Wire.Unindexed_resource.Not_requested
-                     else if searchable_text version.mime_type
-                     then Query_text_budget
-                     else Unsupported_mime)
-                  , 0
-                  , Option.value version.size_bytes ~default:0 )
-            in
-            Option.map reason ~f:(fun (reason, indexed_bytes, omitted_bytes) ->
-              { Wire.Unindexed_resource.source =
-                  { source = Resource_text resource.id; revision = version.revision }
-              ; reason
-              ; indexed_bytes
-              ; omitted_bytes
-              ; size_known = Option.is_some version.size_bytes
-              }))
-        in
-        let eligible = search_resources t ~params |> unwrap_domain in
-        let indexed =
-          List.count resource_texts ~f:(fun value ->
-            match value.Search.Text.outcome with
-            | Content _ -> true
-            | Invalid_utf8 -> false)
-        in
-        let truncated =
-          List.count resource_texts ~f:(fun value ->
-            match value.Search.Text.outcome with
-            | Content { text; total_bytes } -> String.length text < total_bytes
-            | Invalid_utf8 -> false)
+        let offset = Q.offset request in
+        let results = Wire.Page.create ~items ~offset ~remaining:matches.remaining in
+        let unindexed_resources, coverage =
+          search_resource_coverage
+            t
+            ~params
+            ~resource_texts
+            ~kinds
+            ~offset
+            ~limit:(Q.limit request)
         in
         Search
           { results
-          ; unindexed_resources = page omitted
+          ; unindexed_resources
           ; index_revision = t.revision
-          ; sources_scanned = List.length documents
-          ; coverage =
-              { current_revisions_only = true
-              ; eligible_text_resources = List.length eligible
-              ; indexed_text_resources = indexed
-              ; unindexed_text_resources = List.length eligible - indexed
-              ; truncated_text_resources = truncated
-              ; resource_prefix_bytes = 65536
-              ; request_text_bytes = 1048576
-              }
+          ; sources_scanned
+          ; coverage
           }
       | Workspace_overview { actor_id; run_id } ->
         let tickets =
@@ -660,11 +683,7 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
                         (Agent_run.external_conditions t.agent_runs))
           ; parent =
               Option.map ticket.parent ~f:(fun id -> ticket_view (find_ticket t id))
-          ; children =
-              Map.data t.tickets
-              |> List.filter ~f:(fun child ->
-                Option.exists child.Ticket.parent ~f:(Id.Ticket.equal id))
-              |> map_page ~f:ticket_view
+          ; children = children t id |> map_page ~f:ticket_view
           ; blocker_ticket_ids = blockers t ticket
           ; handoff = Option.map handoff ~f:handoff_view
           ; updates =
@@ -675,15 +694,16 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
               |> List.rev
               |> List.filter ~f:(fun event ->
                 Json.integer (Json.field event "revision") > after
-                && not
-                     (List.for_all
-                        (Json.list (Json.field event "changes"))
-                        ~f:(fun change ->
-                          match Event.t_of_jsonaf change, handoff with
-                          | Handoff_put value, Some current ->
-                            Id.Ticket.equal value.ticket id
-                            && Int.equal value.revision current.revision
-                          | _ -> false)))
+                && Option.for_all handoff ~f:(fun current ->
+                  not
+                    (List.for_all
+                       (Json.list (Json.field event "changes"))
+                       ~f:(fun change ->
+                         match Event.t_of_jsonaf change with
+                         | Handoff_put value ->
+                           Id.Ticket.equal value.ticket id
+                           && Int.equal value.revision current.revision
+                         | _ -> false))))
               |> map_page ~f:event_summary
           }
       | Ticket_list filter | Ticket_ready { filter; _ } ->
@@ -793,6 +813,7 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
               | Evidence_changed _
               | Allocation_empty _
               | Ticket_recovered _
+              | Ticket_cold _
               | Signal_receipt _
               | Policy_changed _
               | Policy_unchanged _
@@ -813,11 +834,17 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
     |> unwrap_domain)
 ;;
 
-let query_with_texts ?now_unix_ms t ~resource_texts ~method_ ~params =
+let query_with_text_capture ?now_unix_ms t ~resource_texts ~method_ ~params =
   match Planning_read_api.request_codec ~method_ with
   | None ->
     (match Planning_context_api.request_codec ~method_ with
-     | None -> query_other_with_texts ?now_unix_ms t ~resource_texts ~method_ ~params
+     | None ->
+       query_other_with_texts
+         ?now_unix_ms
+         t
+         ~resource_texts:(Search.Text.Capture.texts resource_texts)
+         ~method_
+         ~params
      | Some _ ->
        Json.decode (fun () ->
          let unscoped =
@@ -831,11 +858,9 @@ let query_with_texts ?now_unix_ms t ~resource_texts ~method_ ~params =
          let request =
            Planning_context_api.Query.decode ~method_ ~params:unscoped |> unwrap_domain
          in
-         let result =
-           rich_query ?now_unix_ms t ~resource_texts ~params ~request |> unwrap_domain
-         in
-         Planning_context_api.validate_result ~method_ (Json.field result "data");
-         result))
+         (* Response.fit validates both the complete typed data and any shortened
+            result with the method's codec. The transport checks its envelope. *)
+         rich_query ?now_unix_ms t ~resource_texts ~params ~request |> unwrap_domain))
   | Some _ ->
     Json.decode (fun () ->
       let unscoped =
@@ -852,6 +877,15 @@ let query_with_texts ?now_unix_ms t ~resource_texts ~method_ ~params =
       let result = base_query t ~request |> unwrap_domain in
       Planning_read_api.validate_result ~method_ (Json.field result "data");
       result)
+;;
+
+let query_with_texts ?now_unix_ms t ~resource_texts ~method_ ~params =
+  query_with_text_capture
+    ?now_unix_ms
+    t
+    ~resource_texts:(Search.Text.Capture.of_texts resource_texts)
+    ~method_
+    ~params
 ;;
 
 let query ?now_unix_ms t ~method_ ~params =

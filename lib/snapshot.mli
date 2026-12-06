@@ -16,6 +16,11 @@ val create
 (** Add a frozen history capture; the enclosing source root remains pinned. *)
 val with_history : t -> Session_store.Capture.t -> (t, Problem.t) Result.t
 
+(** Attach the pinned extent map for planning blobs. A digest without an
+    extent resolves to its existing loose file. Only the captured state
+    determines which digests can be exported. *)
+val with_planning_blobs : t -> File_content.Location.t String.Map.t -> t
+
 val history_head : t -> string option
 val workspace : t -> Id.Workspace.t
 val revision : t -> int
@@ -26,6 +31,8 @@ val head : t -> string option
     cancellation or claim publication. Sync every file before the final rename.
     Readable history pages contain at most 100 events and 4096 UTF-8 preview bytes
     per event, with explicit omissions and links to complete verified blob bytes.
+    Journal batches, planning transactions and blobs are materialized as logical
+    portable files. Blob copies are hash-verified, including native extents.
     All readable additions participate in the export inventory and size bounds. *)
 val write
   :  t
@@ -36,9 +43,21 @@ val write
   -> before_publish:(unit -> unit)
   -> (Jsonaf.t, Problem.t) Result.t
 
+(** The two manifest generations accepted at the export boundary. All members
+    of a workspace-set export must use the same generation as its manifest. *)
+module Format : sig
+  type t =
+    | Current
+    | Released_6
+  [@@deriving equal]
+
+  val workspace_set : Jsonaf.t -> (t, Problem.t) Result.t
+end
+
 module Verified : sig
   type t
 
+  val format : t -> Format.t
   val manifest : t -> Jsonaf.t
   val workspace : t -> Id.Workspace.t
   val revision : t -> int
@@ -47,7 +66,7 @@ module Verified : sig
 end
 
 (** Verify all listed files and reject missing/extra files, unsafe names, symlinks,
-    partial exports or inconsistent descriptor/head metadata. Accepts only the complete current format. Limits: 64MiB manifest, 500k files/directories,
+    partial exports or inconsistent descriptor/head metadata. Accepts complete current and released format-6 exports. Limits: 64MiB manifest, 500k files/directories,
     1GiB per projection, 4GiB aggregate. Canonical transaction/domain validation is
     separately required when restoring, through Store.open_existing. *)
 val verify : fs:_ Eio.Path.t -> directory:string -> (Verified.t, Problem.t) Result.t

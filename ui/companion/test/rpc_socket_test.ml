@@ -256,6 +256,82 @@ rejected
 outcome_unknown|}]
 ;;
 
+let append_params =
+  {|{"workspace_id":"demo","actor_id":"author","session_id":"chat","events":[{"client_id":"input-one","kind":"message","phase":"completed","role":"author","payload":{"kind":"inline","bytes_base64":"ZW5jb2RlZA=="},"attachments":[]}]}|}
+;;
+
+let buffered_append_receipt ~session =
+  Protocol.Success
+    (Json.obj
+       [ "data", Json.obj [ "session_id", Json.string session ]
+       ; "meta", Json.obj [ "durable", `False ]
+       ])
+;;
+
+let committed_append_receipt =
+  Protocol.Success
+    (json
+       {|{"data":{"session_id":"chat","through":"1","events":[{"session_id":"chat","sequence":"1"}]},"meta":{"durable":true}}|})
+;;
+
+let observe_append respond =
+  let sent = ref [] in
+  with_bridge
+    (fun request ->
+       sent := Json.canonical (Protocol.Request.to_json request) :: !sent;
+       Some (respond (List.length !sent)))
+    (fun env _ store bridge connection ->
+       let original =
+         prepare bridge (input connection ~method_:"session.append" ~params:append_params)
+       in
+       let id = Operation.id original in
+       Rpc_bridge.execute bridge ~id ~retry:false |> Disk.unwrap |> ignore;
+       let current () = observe store id in
+       until env (fun () -> not (String.equal "sending" (state (current ()))));
+       let frozen =
+         Json.canonical (Protocol.Request.to_json (Operation.request original))
+       in
+       printf
+         "%s attempts=%d exact=%b\n"
+         (state (current ()))
+         (List.length !sent)
+         (List.for_all !sent ~f:(String.equal frozen)))
+;;
+
+let%expect_test "only valid buffered append acceptance starts bounded exact confirmation" =
+  let pending = buffered_append_receipt ~session:"chat" in
+  let rejection = Protocol.Failure (Problem.create Blocked "history is busy") in
+  let wrong_session = buffered_append_receipt ~session:"another-chat" in
+  let extraneous_metadata =
+    Protocol.Success
+      (json
+         {|{"data":{"session_id":"chat"},"meta":{"durable":false,"workspace_revision":"2"}}|})
+  in
+  observe_append (function
+    | 1 -> pending
+    | _ -> committed_append_receipt);
+  observe_append (Fn.const rejection);
+  observe_append (function
+    | 1 -> pending
+    | _ -> rejection);
+  observe_append (Fn.const wrong_session);
+  observe_append (Fn.const extraneous_metadata);
+  observe_append (function
+    | 1 -> pending
+    | _ -> wrong_session);
+  observe_append (Fn.const pending);
+  [%expect
+    {|
+    committed attempts=2 exact=true
+    rejected attempts=1 exact=true
+    outcome_unknown attempts=2 exact=true
+    outcome_unknown attempts=1 exact=true
+    outcome_unknown attempts=1 exact=true
+    outcome_unknown attempts=2 exact=true
+    outcome_unknown attempts=41 exact=true
+    |}]
+;;
+
 let%expect_test
     "known empty claim_next is observed and retries only by explicit exact request"
   =

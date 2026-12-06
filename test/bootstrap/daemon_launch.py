@@ -149,6 +149,52 @@ def settle(request, intention):
     raise AssertionError("local launch did not settle")
 
 
+def confirm_buffered_history(request, profile, socket, root):
+    context = {"workspace_id": "history", "actor_id": "author"}
+
+    def call(method, params):
+        result = subprocess.run(
+            [str(core), "call", str(socket), method, json.dumps(params)],
+            check=True, capture_output=True, text=True, timeout=8,
+        )
+        return json.loads(result.stdout)["result"]
+
+    def event(client_id):
+        return {"client_id": client_id, "kind": "message", "phase": "completed",
+                "role": "author", "payload": {"kind": "inline", "bytes_base64": "dGVzdA=="}}
+
+    call("workspace.create", {**context, "mutation_id": "create-history",
+                              "root": str(root / "workspace"), "name": "Native history fixture"})
+    call("session.create", {**context, "mutation_id": "create-session",
+                            "session_id": "chat", "title": "Native history fixture"})
+    append = {**context, "session_id": "chat"}
+    pending = call("session.append", {**append, "mutation_id": "verify-default", "events": [event("default")]})
+    check(pending == {"data": {"session_id": "chat"}, "meta": {"durable": False}},
+          "a daemon launched by the companion defaults to buffered history")
+    prepared = success(request("POST", "/operations/prepare", {
+        "intention_id": "confirm-history", "connection_id": profile["id"], "generation": profile["generation"],
+        "context": {"workspace_id": "history", "project_id": None, "writer": {"actor_id": "author", "run_id": None}},
+        "method": "session.append", "params": {**append, "events": [event("companion")]},
+    }))
+    operation = "/operations/" + prepared["operation_id"]
+    success(request("POST", operation + "/execute", {}))
+    deadline = time.monotonic() + 8
+    while True:
+        observed = success(request("GET", operation))
+        if observed["state"]["kind"] != "sending":
+            break
+        if time.monotonic() >= deadline:
+            raise AssertionError("buffered history operation did not settle")
+        time.sleep(0.025)
+    receipt = observed["state"].get("response", {})
+    check(observed["state"]["kind"] == "committed" and receipt.get("meta") == {"durable": True}
+          and receipt.get("data", {}).get("through") == "2", "companion confirms durable append")
+    retained = call("history.read", {"workspace_id": "history", "session_id": "chat",
+                                     "direction": "after", "anchor": "0"})
+    check([item["event"]["client_id"] for item in retained["data"]["items"]] == ["default", "companion"],
+          "confirmation leaves exactly one event from each append")
+
+
 def lifecycle_regressions():
     with tempfile.TemporaryDirectory(prefix="wg-launch-owner-", dir="/tmp") as temporary:
         late_marker = pathlib.Path(temporary) / "late-effect"
@@ -235,6 +281,7 @@ with tempfile.TemporaryDirectory(prefix="wg-launch-", dir="/tmp") as temporary, 
             check(observed["state"]["status"] == "ready" and observed["state"]["ownership"] == "unknown", "real detached startup readiness never asserts process ownership")
             attached = success(request("POST", "/connections/fixture/attach", {"generation": profile["generation"]}))
             check(attached["connection"] == profile and "initialize" in attached and "health" in attached, "full current daemon attach handshake")
+            confirm_buffered_history(request, profile, socket, local)
             code, _ = request("POST", "/daemon-launches/" + intention + "/start", {})
             check(code == 409, "known ready launch does not execute again")
             competing = {**plan, "intention_id": "existing-fixture", "registry": str(local / "unused-registry")}

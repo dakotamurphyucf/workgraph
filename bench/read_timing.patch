@@ -1,0 +1,427 @@
+--- a/bench/production_scale.py
++++ b/bench/production_scale.py
+@@ -155,6 +155,7 @@
+         self.samples = []
+         self.epoch = time.perf_counter()
+         self.request_number = 0
++        self.read_timing = None
+ 
+     async def connect(self, sample, retries):
+         for attempt in range(retries + 1):
+@@ -178,6 +179,13 @@
+         params = {} if params is None else params
+         self.request_number += 1
+         request_id = str(self.request_number)
++        tracing = self.read_timing is not None and method in {"ticket.context", "search.query"}
++        marks = {"rpc_start": time.monotonic_ns()} if tracing else None
++
++        def mark(stage):
++            if marks is not None:
++                marks[stage] = time.monotonic_ns()
++
+         payload = json.dumps(dict(jsonrpc="2.0", workgraph_api="0.7", id=request_id,
+                                   method=method, params=params),
+                              separators=(",", ":")).encode()
+@@ -189,15 +197,20 @@
+         try:
+             async def exchange():
+                 nonlocal writer
++                mark("connect_start")
+                 reader, writer = await self.connect(sample, self.connect_retries if record else 0)
++                mark("connect_done")
+                 sample.connect_ms = milliseconds(started)
++                mark("send_start")
+                 writer.write(FRAME_HEADER.pack(len(payload)) + payload)
+                 await writer.drain()
++                mark("client_drained")
+                 sample.send_ms = milliseconds(started)
+                 size, = FRAME_HEADER.unpack(await reader.readexactly(FRAME_HEADER.size))
+                 if not 0 < size <= FRAME_LIMIT:
+                     raise ValueError(f"{method}: invalid inbound frame length {size}")
+                 body = await reader.readexactly(size)
++                mark("reply_read")
+                 sample.response_bytes = len(body)
+                 response = json.loads(body)
+                 if (response.get("jsonrpc") != "2.0" or response.get("id") != request_id
+@@ -205,6 +218,7 @@
+                     raise ValueError(f"{method}: unexpected response envelope {response!r}")
+                 if "error" in response:
+                     raise Rejected(response["error"])
++                mark("reply_decoded")
+                 return response["result"]
+ 
+             return await asyncio.wait_for(exchange(), self.timeout if timeout is None else timeout)
+@@ -235,6 +249,11 @@
+                                                        sort_keys=True) + "\n")
+             if writer is not None:
+                 writer.close()
++            if marks is not None:
++                mark("rpc_done")
++                marks["response_bytes"] = sample.response_bytes
++                marks["connect_attempts"] = sample.connect_attempts
++                self.read_timing[request_id] = marks
+ 
+     async def mutate(self, method, workspace, key, *, actor="bench-admin", **parameters):
+         return await self.call(method, dict(workspace_id=workspace, actor_id=actor,
+--- a/lib/dune
++++ b/lib/dune
+@@ -19,10 +19,12 @@
+   activity_digest
+   resume_record
+   resume_task
+-  planning_render)
++  planning_render
++  read_timing)
+  (libraries
+   core
+   core_unix
++  mtime.clock.os
+   eio
+   eio.unix
+   jsonaf
+--- a/lib/framing.ml
++++ b/lib/framing.ml
+@@ -2,7 +2,7 @@
+ 
+ let max_bytes = 4 * 1024 * 1024
+ 
+-let read_with_reservation flow ~reserve =
++let read_with_reservation ?(on_body = ignore) flow ~reserve =
+   let header = Cstruct.create 4 in
+   Eio.Flow.read_exact flow header;
+   let n = Cstruct.BE.get_uint32 header 0 |> Int32.to_int_exn in
+@@ -10,17 +10,20 @@
+   reserve ~bytes:n;
+   let body = Cstruct.create n in
+   Eio.Flow.read_exact flow body;
++  on_body ();
+   Json.parse (Cstruct.to_string body) |> Disk.unwrap
+ ;;
+ 
+ let read flow = read_with_reservation flow ~reserve:(fun ~bytes:_ -> ())
+ 
+-let write flow value =
++let write ?(on_encoded = ignore) flow value =
+   let bytes = Json.canonical value in
+   let n = String.length bytes in
+   if n > max_bytes
+   then Json.fail Invalid_argument "response exceeds frame limit; reduce query limit";
+   let header = Cstruct.create 4 in
+   Cstruct.BE.set_uint32 header 0 (Int32.of_int_exn n);
+-  Eio.Flow.write flow [ header; Cstruct.of_string bytes ]
++  let body = Cstruct.of_string bytes in
++  on_encoded ();
++  Eio.Flow.write flow [ header; body ]
+ ;;
+--- a/lib/framing.mli
++++ b/lib/framing.mli
+@@ -1,7 +1,7 @@
+ val max_bytes : int
+ 
+ (** Called after validating the length and before allocating the body. *)
+-val read_with_reservation : _ Eio.Flow.source -> reserve:(bytes:int -> unit) -> Jsonaf.t
++val read_with_reservation : ?on_body:(unit -> unit) -> _ Eio.Flow.source -> reserve:(bytes:int -> unit) -> Jsonaf.t
+ 
+ val read : _ Eio.Flow.source -> Jsonaf.t
+-val write : _ Eio.Flow.sink -> Jsonaf.t -> unit
++val write : ?on_encoded:(unit -> unit) -> _ Eio.Flow.sink -> Jsonaf.t -> unit
+--- a/lib/planning_query.ml
++++ b/lib/planning_query.ml
+@@ -335,6 +335,7 @@
+       ; changes = Json.list (Json.field value "changes") |> List.length
+       }
+     in
++    Read_timing.detail "assemble_start";
+     let response : Planning_context_wire.Response.t =
+       match Q.query request with
+       | Activity_since { after; target; actor_id } ->
+@@ -385,9 +386,11 @@
+       | Search { text; project_id = _; target = _; kinds = _ } ->
+         let module Wire = Planning_context_wire.Search in
+         let kinds = search_kinds params in
++        Read_timing.detail "documents_start";
+         let documents, sources_scanned =
+           search_documents t ~params ~resource_texts ~text ~kinds
+         in
++        Read_timing.detail "matches_start";
+         let matches =
+           Search.typed_matches
+             documents
+@@ -396,6 +399,7 @@
+             ~offset:(Q.offset request)
+             ~limit:(Q.limit request)
+         in
++        Read_timing.detail "matches_done";
+         let source : Search.Source.t -> Wire.Source.t = function
+           | Workspace id -> Workspace id
+           | Project id -> Project id
+@@ -805,6 +809,7 @@
+         in
+         Handoffs (page records)
+     in
++    Read_timing.detail "fit_start";
+     Planning_context_wire.Response.fit
+       response
+       ~workspace_revision:t.revision
+--- /dev/null
++++ b/lib/read_timing.ml
+@@ -0,0 +1,54 @@
++open Core
++
++let tick () = Mtime.to_uint64_ns (Mtime_clock.now ())
++
++let selected = function
++  | "ticket.context" | "search.query" -> true
++  | _ -> false
++;;
++
++(* Only the service domain accesses these tables. The search domain returns its
++   own immutable marks with the result, after completing the work. *)
++let pending = String.Table.create ()
++let completed = ref []
++
++let start id ~accepted ~body_read ~envelope_ready =
++  Hashtbl.set
++    pending
++    ~key:id
++    ~data:(ref [ "envelope_ready", envelope_ready; "body_read", body_read; "accepted", accepted ])
++;;
++
++let record id marks =
++  Option.iter (Hashtbl.find pending id) ~f:(fun current -> current := marks @ !current)
++;;
++
++let mark id stage =
++  Option.iter (Hashtbl.find pending id) ~f:(fun current ->
++    current := (stage, tick ()) :: !current)
++;;
++
++let details = Stdlib.Domain.DLS.new_key (fun () -> ignore)
++let detail stage = (Stdlib.Domain.DLS.get details) stage
++
++let collect f =
++  let marks = ref [] in
++  let old = Stdlib.Domain.DLS.get details in
++  Stdlib.Domain.DLS.set details (fun stage -> marks := (stage, tick ()) :: !marks);
++  Exn.protect ~f:(fun () -> let result = f () in result, !marks)
++    ~finally:(fun () -> Stdlib.Domain.DLS.set details old)
++;;
++
++let finish id =
++  Option.iter (Hashtbl.find_and_remove pending id) ~f:(fun marks ->
++    completed := (id, !marks) :: !completed)
++;;
++
++let flush write =
++  List.iter !completed ~f:(fun (id, marks) ->
++    let fields =
++      List.map marks ~f:(fun (name, time) -> sprintf "%s=%Ld" name time)
++    in
++    write (String.concat ~sep:" " ("read-timing" :: id :: fields) ^ "\n"));
++  completed := []
++;;
+--- /dev/null
++++ b/lib/read_timing.mli
+@@ -0,0 +1,11 @@
++open Core
++
++val tick : unit -> int64
++val selected : string -> bool
++val start : string -> accepted:int64 -> body_read:int64 -> envelope_ready:int64 -> unit
++val mark : string -> string -> unit
++val detail : string -> unit
++val collect : (unit -> 'a) -> 'a * (string * int64) list
++val record : string -> (string * int64) list -> unit
++val finish : string -> unit
++val flush : (string -> unit) -> unit
+--- a/lib/service.ml
++++ b/lib/service.ml
+@@ -609,7 +609,14 @@
+         ~finally:(fun () -> publishing_write := false)
+         ~f:(fun () -> await_publication (start_worker_job f))
+     in
++    let trace_id request =
++      match Json.field request "id" with
++      | `String id -> id
++      | _ -> ""
++    in
++    let mark request stage = Read_timing.mark (trace_id request) stage in
+     let dispatch request =
++      mark request "dispatch_start";
+       Json.decode (fun () ->
+         let method_, params = validate_request request in
+         let get key = Json.field params key in
+@@ -626,8 +633,20 @@
+         match method_ with
+         | method_ when reads_published_state method_ ->
+           let value = get_loaded (Json.text (get "workspace_id")) in
+-          State.query ~now_unix_ms:observed_unix_ms value.state ~method_ ~params
+-          |> Disk.unwrap
++          if Read_timing.selected method_
++          then (
++            let id = trace_id request in
++            Read_timing.mark id "context_start";
++            let result, marks =
++              Read_timing.collect (fun () ->
++                State.query ~now_unix_ms:observed_unix_ms value.state ~method_ ~params)
++            in
++            Read_timing.mark id "context_done";
++            Read_timing.record id marks;
++            Disk.unwrap result)
++          else
++            State.query ~now_unix_ms:observed_unix_ms value.state ~method_ ~params
++            |> Disk.unwrap
+         | method_ when String.equal method_ (Api_method.name Daemon_methods.shutdown) ->
+           Api_method.invoke Daemon_methods.shutdown ~params ~f:(fun () -> Ok true)
+           |> Disk.unwrap
+@@ -1962,6 +1981,7 @@
+          | Queued_ticket_read _ | History_finished _ | Export_finished _ -> ());
+         (match message with
+          | Capture_search (_, request, resolver) ->
++           mark request "capture_start";
+            let capture =
+              Service_admission.with_dispatch ingress ~f:(fun () ->
+                Json.decode (fun () ->
+@@ -1979,6 +1999,7 @@
+                  in
+                  { state = value.state; resource_texts; params }))
+            in
++           mark request "capture_done";
+            Eio.Promise.resolve resolver capture
+          | Queued_ticket_read read -> read ()
+          | Request (_, request, resolver)
+@@ -2146,7 +2167,10 @@
+     on_ready ();
+     let on_error exn = diagnostic (Exn.to_string exn ^ "\n") in
+     let respond flow reserved_bytes =
++      let accepted = Read_timing.tick () in
++      let body_read = ref accepted in
+       let submit request =
++        mark request "serial_queue";
+         let promise, resolver = Eio.Promise.create () in
+         let queued = Service_admission.enqueue ingress ~now:(now ()) in
+         let scope_change =
+@@ -2162,6 +2186,7 @@
+         Eio.Promise.await promise
+       in
+       let submit_search request =
++        mark request "slot_wait";
+         (* Wait before capturing a revision so a burst cannot pin many old
+            snapshots. Writes and unrelated reads continue in the dispatcher. *)
+         let queued = Service_admission.enqueue ingress ~now:(now ()) in
+@@ -2170,6 +2195,7 @@
+          | exception exn ->
+            Service_admission.dequeue ingress queued;
+            Exn.reraise exn "wait for planning search");
++        mark request "slot_got";
+         Exn.protect
+           ~finally:(fun () -> Eio.Semaphore.release search_slot)
+           ~f:(fun () ->
+@@ -2181,12 +2207,20 @@
+                Exn.reraise exn "enqueue planning search");
+             Result.bind (Eio.Promise.await p) ~f:(fun { state; resource_texts; params } ->
+               Service_admission.with_dispatch ingress ~f:(fun () ->
+-                Eio.Executor_pool.submit_exn search_pool ~weight:1. (fun () ->
+-                  State.query_with_texts
+-                    state
+-                    ~method_:"search.query"
+-                    ~resource_texts
+-                    ~params))))
++                let id = trace_id request in
++                Read_timing.mark id "executor_submit";
++                let result, marks =
++                  Eio.Executor_pool.submit_exn search_pool ~weight:1. (fun () ->
++                    Read_timing.collect (fun () ->
++                      Read_timing.detail "search_start";
++                      let result =
++                        State.query_with_texts state ~method_:"search.query" ~resource_texts ~params
++                      in
++                      Read_timing.detail "search_done";
++                      result))
++                in
++                Read_timing.record id marks;
++                result)))
+       in
+       let submit_ticket_read request =
+         let promise, resolver = Eio.Promise.create () in
+@@ -2462,10 +2496,10 @@
+                  Storage_unavailable
+                  "attention read did not complete before timeout"))
+       in
+-      let write_response response =
++      let write_response ?(on_encoded = ignore) response =
+         try
+           Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 30. (fun () ->
+-            Framing.write flow response)
++            Framing.write ~on_encoded flow response)
+         with
+         | Eio.Time.Timeout | End_of_file -> ()
+       in
+@@ -2474,7 +2508,10 @@
+         try
+           let request =
+             Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 30. (fun () ->
+-              Framing.read_with_reservation flow ~reserve:(fun ~bytes ->
++              Framing.read_with_reservation
++                ~on_body:(fun () -> body_read := Read_timing.tick ())
++                flow
++                ~reserve:(fun ~bytes ->
+                 Service_admission.reserve_frame ingress ~bytes;
+                 reserved_bytes := bytes))
+           in
+@@ -2495,7 +2532,12 @@
+         match envelope with
+         | None -> ()
+         | Some (request, id) ->
++          let envelope_ready = Read_timing.tick () in
+           let method_ = Json.text (Json.field request "method") in
++          let tracing = Read_timing.selected method_ in
++          let id_string = trace_id request in
++          if tracing then Read_timing.start id_string ~accepted ~body_read:!body_read ~envelope_ready;
++          let trace stage = if tracing then Read_timing.mark id_string stage in
+           let result =
+             match Api_catalog.find method_ with
+             | None ->
+@@ -2547,9 +2589,10 @@
+                     !publishing_write
+                     && Int.equal !pending_scope_changes 0
+                     && reads_published_state method_
+-                  then
++                  then (
++                    trace "direct";
+                     Service_admission.with_dispatch ingress ~f:(fun () ->
+-                      dispatch request)
++                      dispatch request))
+                   else if
+                     String.equal method_ "changes.read"
+                     &&
+@@ -2567,6 +2610,7 @@
+                   then submit_ticket_read request
+                   else submit request)
+           in
++          trace "result_ready";
+           (* Starting cancellation in the dispatcher can race this connection's
+              reply. Stop after its bounded write attempt, even if the peer has
+              disconnected; other admitted work still drains through the barrier. *)
+@@ -2592,7 +2636,10 @@
+                 | Error error ->
+                   Protocol.error_response_json ~id ~code:Application_failure error
+               in
+-              write_response response)
++              trace "project_done";
++              write_response ~on_encoded:(fun () -> trace "encoded") response;
++              trace "written";
++              if tracing then Read_timing.finish id_string)
+       with
+       | End_of_file | Eio.Time.Timeout -> ()
+     in
+@@ -2650,7 +2697,8 @@
+          | Error error -> diagnostic (Json.canonical (Problem.to_json error) ^ "\n"));
+         Store.close store);
+       Eio.Resource.close registry_lock);
+-    Eio.Stream.add jobs Stop)
++    Eio.Stream.add jobs Stop;
++    Read_timing.flush diagnostic)
+ ;;
+ 
+ let serve ~env ~registry ~listener =

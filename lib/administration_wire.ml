@@ -84,7 +84,9 @@ let capture =
   validated
     (obj
        (req "workspace_id" workspace
-        <*> req "revision" (Api_codec.decimal ~max:100_000)
+        <*> req
+              "revision"
+              (Api_codec.decimal ~max:(Admission.Limit.ceiling Planning_commits))
         <*> req "head" (Api_codec.nullable digest)
         <*> req "history_head" (Api_codec.nullable digest))
        ~decode:(fun (((workspace, revision), head), history_head) ->
@@ -505,7 +507,9 @@ module Verification = struct
     validated
       (obj
          (req "workspace_id" workspace
-          <*> req "revision" (Api_codec.decimal ~max:100_000)
+          <*> req
+                "revision"
+                (Api_codec.decimal ~max:(Admission.Limit.ceiling Planning_commits))
           <*> req "head" (Api_codec.nullable digest)
           <*> req "verified" (flag true)
           <*> req "canonical_state_validated" (flag false))

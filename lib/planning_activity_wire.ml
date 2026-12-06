@@ -69,6 +69,7 @@ module Change = struct
         ; attempt_id : Attempt.Id.t
         }
     | Ticket_recovered of Ticket_recovery.t
+    | Ticket_cold of Ticket_retention.Entry.t
     | Signal_receipt of External_condition.Repeat.t
     | Settings_changed of Workflow.Change.t
     | Workspace_updated of Planning_wire.Workspace_settings.t
@@ -93,6 +94,7 @@ module Change = struct
         | Policy_changed _ -> "policy_changed"
         | Policy_unchanged _ -> "policy_unchanged"
         | Ticket_recovered _ -> "ticket_recovered"
+        | Ticket_cold _ -> "ticket_cold"
         | Signal_receipt _ -> "signal_receipt"
         | Settings_changed _ -> "settings_changed"
         | Workspace_updated _ -> "workspace_updated"
@@ -112,6 +114,15 @@ module Change = struct
                  ~decode:(fun ((), value) -> Facts_changed value)
                  ~encode:(function
                    | Facts_changed value -> (), value
+                   | _ -> wrong ())) )
+        ; ( "ticket_cold"
+          , Api_codec.object_
+              (F.map
+                 (F.required "kind" (Api_codec.literal "ticket_cold")
+                  ++ F.required "archive" Ticket_retention.Entry.codec)
+                 ~decode:(fun ((), entry) -> Ticket_cold entry)
+                 ~encode:(function
+                   | Ticket_cold entry -> (), entry
                    | _ -> wrong ())) )
         ; ( "communication_changed"
           , Api_codec.object_
@@ -424,6 +435,7 @@ module Activity = struct
               | Policy_changed _
               | Policy_unchanged _
               | Allocation_empty _
+              | Ticket_cold _
               | Settings_changed _
               | Workspace_updated _
               | Project_put _

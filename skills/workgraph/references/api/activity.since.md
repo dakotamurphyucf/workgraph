@@ -2055,23 +2055,7 @@ For preconditions and a small example, run `workgraph help activity.since`. Use 
       ],
       "type": "object"
     },
-    "metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017"
-        }
-      ],
-      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
-    },
-    "metadata_44d1e782449d4583203e3d8b75a091e0f0107ed687cb44dfa1f02c92ecb81952": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/metadata_047e642d38d480d252dc604b894a5533fc4c2c6d0183b6a73b144d137193187e"
-        }
-      ],
-      "description": "Complete immutable historical metadata, validated by actual Resource metadata invariants."
-    },
-    "metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017": {
+    "metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd": {
       "additionalProperties": false,
       "properties": {
         "budget": {
@@ -2185,7 +2169,7 @@ For preconditions and a small example, run `workgraph help activity.since`. Use 
                     {
                       "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                       "type": "string",
-                      "x-maximumDecimal": "1000000"
+                      "x-maximumDecimal": "10000000"
                     }
                   ],
                   "description": "History journal commit sequence, independent of planning."
@@ -2208,7 +2192,7 @@ For preconditions and a small example, run `workgraph help activity.since`. Use 
                           {
                             "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                             "type": "string",
-                            "x-maximumDecimal": "1000000"
+                            "x-maximumDecimal": "10000000"
                           }
                         ],
                         "description": "Event sequence within one history session."
@@ -2220,7 +2204,7 @@ For preconditions and a small example, run `workgraph help activity.since`. Use 
                     ],
                     "type": "object"
                   },
-                  "maxItems": 1000000,
+                  "maxItems": 10000000,
                   "type": "array"
                 },
                 "workspace_id": {
@@ -2248,7 +2232,7 @@ For preconditions and a small example, run `workgraph help activity.since`. Use 
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "1000000"
+              "x-maximumDecimal": "10000000"
             }
           ],
           "description": "History journal commit sequence, independent of planning."
@@ -2456,6 +2440,22 @@ For preconditions and a small example, run `workgraph help activity.since`. Use 
       },
       "required": [],
       "type": "object"
+    },
+    "metadata_44d1e782449d4583203e3d8b75a091e0f0107ed687cb44dfa1f02c92ecb81952": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/metadata_047e642d38d480d252dc604b894a5533fc4c2c6d0183b6a73b144d137193187e"
+        }
+      ],
+      "description": "Complete immutable historical metadata, validated by actual Resource metadata invariants."
+    },
+    "metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd"
+        }
+      ],
+      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
     },
     "metrics_a2b58976ddd5992ff4dd5c2138db4fc098d5aa7b4c4fe31da353cd7b50742b2e": {
       "items": {
@@ -4607,6 +4607,65 @@ For preconditions and a small example, run `workgraph help activity.since`. Use 
                               "required": [
                                 "kind",
                                 "fact"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "archive": {
+                                  "allOf": [
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "cutoff_unix_ms": {
+                                          "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
+                                          "type": "string",
+                                          "x-maximumDecimal": "9223372036854775807"
+                                        },
+                                        "digest": {
+                                          "type": "string",
+                                          "x-maxUtf8Bytes": 64
+                                        },
+                                        "ticket_id": {
+                                          "allOf": [
+                                            {
+                                              "type": "string",
+                                              "x-maxUtf8Bytes": 96
+                                            }
+                                          ],
+                                          "description": "Validated coordination identity."
+                                        },
+                                        "ticket_revision": {
+                                          "allOf": [
+                                            {
+                                              "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
+                                              "type": "string",
+                                              "x-maximumDecimal": "4611686018427387903"
+                                            }
+                                          ],
+                                          "description": "Positive decimal counter."
+                                        }
+                                      },
+                                      "required": [
+                                        "ticket_id",
+                                        "ticket_revision",
+                                        "cutoff_unix_ms",
+                                        "digest"
+                                      ],
+                                      "type": "object"
+                                    }
+                                  ],
+                                  "description": "A content-addressed archive entry for an exact terminal ticket revision."
+                                },
+                                "kind": {
+                                  "const": "ticket_cold",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "archive"
                               ],
                               "type": "object"
                             },
@@ -10563,7 +10622,7 @@ For preconditions and a small example, run `workgraph help activity.since`. Use 
       "description": "Ordered nonempty remaining pages advance by actual returned-item count."
     },
     "meta": {
-      "$ref": "#/$defs/metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e"
+      "$ref": "#/$defs/metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e"
     }
   },
   "required": [

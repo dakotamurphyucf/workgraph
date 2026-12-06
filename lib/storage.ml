@@ -23,7 +23,8 @@ let optional_digest = function
 
 let decode_sequence json =
   let value = Json.integer json in
-  if value > 100_000 then Json.fail Corrupt_store "storage sequence exceeds 100000";
+  if value > Admission.Limit.ceiling Planning_commits
+  then Json.fail Corrupt_store "storage sequence exceeds safety ceiling";
   value
 ;;
 
@@ -36,34 +37,63 @@ module Descriptor = struct
   type t =
     { workspace : Id.Workspace.t
     ; name : string
+    ; capacity : Admission.Profile.t
     }
 
   let workspace t = t.workspace
   let name t = t.name
+  let capacity t = t.capacity
+  let with_capacity t capacity = { t with capacity }
 
   let create ~workspace ~name =
     Json.decode (fun () ->
       if String.is_empty (String.strip name) || String.length name > 512
       then Json.fail Invalid_argument "workspace name requires 1..512 bytes";
-      { workspace; name })
+      { workspace; name; capacity = Admission.Profile.default })
+  ;;
+
+  let identity json =
+    create
+      ~workspace:(Id.Workspace.t_of_jsonaf (Json.field json "workspace_id"))
+      ~name:(Json.text (Json.field json "name"))
+    |> unwrap
+  ;;
+
+  let released_v6_of_json json =
+    Json.decode (fun () ->
+      if not (String.equal (Json.text (Json.field json "version")) "6")
+      then Json.fail Unsupported_version "expected released workspace descriptor format 6";
+      Json.fields json ~allowed:[ "version"; "workspace_id"; "name" ];
+      identity json)
   ;;
 
   let of_json json =
     Json.decode (fun () ->
       Current_format.validate Workspace json |> unwrap;
-      Json.fields json ~allowed:[ "version"; "workspace_id"; "name" ];
-      create
-        ~workspace:(Id.Workspace.t_of_jsonaf (Json.field json "workspace_id"))
-        ~name:(Json.text (Json.field json "name"))
-      |> unwrap)
+      Json.fields json ~allowed:[ "version"; "workspace_id"; "name"; "capacity" ];
+      let descriptor = identity json in
+      let capacity =
+        Option.value_map
+          (Json.optional json "capacity")
+          ~default:Admission.Profile.default
+          ~f:(fun value -> Api_codec.decode Admission.Profile.codec value |> unwrap)
+      in
+      with_capacity descriptor capacity)
   ;;
 
   let to_json t =
-    Json.obj
+    let fields =
       [ "version", Current_format.value Workspace
       ; "workspace_id", Id.Workspace.jsonaf_of_t t.workspace
       ; "name", Json.string t.name
       ]
+    in
+    if Admission.Profile.equal t.capacity Admission.Profile.default
+    then Json.obj fields
+    else
+      Json.obj
+        (("capacity", Api_codec.encode Admission.Profile.codec t.capacity |> unwrap)
+         :: fields)
   ;;
 end
 

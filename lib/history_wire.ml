@@ -39,7 +39,9 @@ let event_ref =
   Api_codec.map
     (Api_codec.object_
        (Fields.required "session_id" session_id
-        ++ Fields.required "sequence" (positive 1_000_000)))
+        ++ Fields.required
+             "sequence"
+             (positive (Admission.Limit.ceiling Session_sequence))))
     ~decode:(fun (session, sequence) -> Session.Event_ref.create ~session ~sequence)
     ~encode:(fun ref_ -> ref_.Session.Event_ref.session, ref_.sequence)
     ~description:"Immutable committed session event reference."
@@ -60,7 +62,9 @@ let resource_ref =
   Api_codec.map
     (Api_codec.object_
        (Fields.required "resource_id" resource_id
-        ++ Fields.required "revision" (positive 100_000)))
+        ++ Fields.required
+             "revision"
+             (positive (Admission.Limit.ceiling Planning_commits))))
     ~decode:(fun (id, revision) -> Session_event.Resource_ref.create ~id ~revision)
     ~encode:(fun ref_ -> ref_.Session_event.Resource_ref.id, ref_.revision)
     ~description:"Pinned immutable workspace resource version."

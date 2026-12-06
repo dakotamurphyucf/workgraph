@@ -21,7 +21,7 @@ let identifier = function
   | History_batch -> "2"
   | Upload_plan -> "2"
   | Registry | Planning_transaction | Planning_events -> "5"
-  | Workspace | Workspace_export | Registry_export -> "6"
+  | Workspace | Workspace_export | Registry_export -> "8"
 ;;
 
 let field = function

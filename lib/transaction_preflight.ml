@@ -21,6 +21,7 @@ let run state request ~fresh ~now_unix_ms ~timestamp =
   let%bind prepared =
     State.prepare
       state
+      ~defer_search_index:true
       command
       ~actor:request.actor
       ?run:request.run

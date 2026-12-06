@@ -31,8 +31,11 @@ val prepare
   -> Operation.Preparation.t
   -> (Operation_store.prepared, Workgraph.Problem.t) Result.t
 
-(** Nonblocking companion-owned task. Ordinary repeated execute while Sending
-    coalesces; it never sends twice. HTTP caller cancellation detaches only its
+(** Nonblocking companion-owned task. Repeated execute while Sending coalesces
+    with the existing flight. A valid buffered session append acknowledgement
+    permits bounded confirmation using the original request. Confirmation stops
+    on a transport error, rejection or malformed reply, leaving the earlier
+    acceptance uncertain. HTTP caller cancellation detaches only its
     observation. At most 64 distinct service-owned write tasks may be pending;
     capacity rejection occurs before admission and leaves a new preparation
     unsent. Existing tasks still coalesce at capacity. Retry is explicit and

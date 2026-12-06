@@ -13,8 +13,23 @@
     blob, so byte-range size alone does not bound their latency.
     Connection handlers reserve announced frame bytes before allocation. Parked
     observers and the short reads they issue have separate capacity limits.
-    Planning and history wakeups use workspace-local conditions. The dispatcher
+    Planning and history wakeups use workspace-local conditions. Eligible planning writes already waiting for the same workspace share a journal
+    sync by default. A lone write starts immediately. The dispatcher
     publishes state and signals its observers only after durable commit.
+    Selected pure planning reads (including ticket.context, ticket.list and comment.list)
+    may run on the service domain while a write waits for disk. They capture the
+    most recently published state at execution. An overlapping read may see the
+    previous revision, and a read started after acknowledgement sees that write
+    or a later revision within the same open workspace generation. Pending
+    workspace lifecycle operations retain FIFO dispatch. One planning change-feed read
+    (direct or inside changes.wait) may reserve service between dispatcher turns
+    or during planning publication. Both paths share the per-turn allowance.
+    History feeds continue through the storage owner. The dispatcher retires
+    completed buffered flushes between foreground turns.
+    During planning journal I/O for the same workspace, a fresh inline buffered
+    append or its pending retry may receive acceptance on the service domain.
+    A request that needs disk validation or a resource version stays in order
+    with its successors. Pending lifecycle operations retain their ordering.
     daemon.load samples ingress on its owning domain even while dispatch is
     waiting on disk.
     Admission canonicalizes workspace/restore
@@ -31,6 +46,64 @@
     do not stop service; cancellation and unexpected errors propagate. *)
 val run : env:Eio_unix.Stdenv.base -> registry:string -> socket:string -> unit
 
+(** As [run], with optional promotion of one queued ticket.context or
+    ticket.list during a slow planning commit. A pending lifecycle change keeps
+    the request in FIFO order. [run] leaves queued ticket reads in FIFO order. *)
+val run_with_read_scheduling
+  :  promote_waiting_reads:bool
+  -> env:Eio_unix.Stdenv.base
+  -> registry:string
+  -> socket:string
+  -> unit
+
+(** As [run], with independent controls for queued ticket reads and grouped
+    publication of consecutive planning writes to a single workspace. Only
+    already-waiting work is grouped. Each member has its own durable receipt. *)
+val run_with_scheduling
+  :  group_planning_writes:bool
+  -> promote_waiting_reads:bool
+  -> env:Eio_unix.Stdenv.base
+  -> registry:string
+  -> socket:string
+  -> unit
+
+(** As [run_with_scheduling], with validated limits for forming groups.
+    [None] uses individual commits. [Some limits] groups already-waiting
+    planning writes within the supplied limits. The dispatcher prepares each group;
+    the persistence domain syncs it before acknowledgement. *)
+val run_with_planning_groups
+  :  planning_group_limits:Planning_group_limits.t option
+  -> promote_waiting_reads:bool
+  -> env:Eio_unix.Stdenv.base
+  -> registry:string
+  -> socket:string
+  -> unit
+
+(** As [run_with_planning_groups], with one or two independently admitted
+    planning searches. A separate domain updates immutable planning indexes after
+    durable publication. Indexed searches may lag and a published search waits on
+    its own fiber. Queued workspaces take turns as capacity becomes free.
+    The default in all other entry points is one worker. *)
+val run_with_search_workers
+  :  search_workers:int
+  -> planning_group_limits:Planning_group_limits.t option
+  -> promote_waiting_reads:bool
+  -> env:Eio_unix.Stdenv.base
+  -> registry:string
+  -> socket:string
+  -> unit
+
+(** Select the history acknowledgement policy for the lifetime of the daemon. *)
+val run_with_history_policy
+  :  history_durability:History_command.durability
+  -> search_workers:int
+  -> planning_group_limits:Planning_group_limits.t option
+  -> promote_waiting_reads:bool
+  -> env:Eio_unix.Stdenv.base
+  -> registry:string
+  -> socket:string
+  -> unit
+
 (** Serve an already prepared listener using the same dispatcher and disk
     workers as [run]. The caller owns the listener's lifetime and endpoint
     permissions. Unlike [run], this does not install process signal handlers.
@@ -41,6 +114,14 @@ val run : env:Eio_unix.Stdenv.base -> registry:string -> socket:string -> unit
     an operating-system socket. *)
 val serve
   :  env:Eio_unix.Stdenv.base
+  -> registry:string
+  -> listener:[ `Generic ] Eio.Net.listening_socket_ty Eio.Resource.t
+  -> unit
+
+(** Prepared-listener variant with an explicit history acknowledgement policy. *)
+val serve_with_history_policy
+  :  history_durability:History_command.durability
+  -> env:Eio_unix.Stdenv.base
   -> registry:string
   -> listener:[ `Generic ] Eio.Net.listening_socket_ty Eio.Resource.t
   -> unit

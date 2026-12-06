@@ -47,6 +47,19 @@ async function configure(page: Page, companion: CompanionFixture, daemon: Daemon
   }
   return headers;
 }
+async function waitForSearchIndex(daemon: DaemonFixture) {
+  result(
+    await daemon.call(
+      "search.query",
+      JSON.stringify({
+        workspace_id: "demo",
+        text: "copperfox",
+        kinds: ["ticket"],
+        freshness: "published",
+      }),
+    ),
+  );
+}
 async function seed(daemon: DaemonFixture) {
   const write = writer(daemon);
   await write("workspace.update", {
@@ -103,6 +116,7 @@ async function seed(daemon: DaemonFixture) {
     mime_type: "text/markdown",
     text: "# copperfox original resource\n\nExact retained Markdown.",
   });
+  await waitForSearchIndex(daemon);
   return write;
 }
 async function mount(page: Page, companion: CompanionFixture) {
@@ -143,6 +157,7 @@ test("S00 actual native search exposes all nine qualified source shapes and trut
       JSON.stringify({
         workspace_id: "demo",
         text: "copperfox",
+        freshness: "published",
         limit: "100",
         max_bytes: "1048576",
       }),
@@ -333,6 +348,7 @@ test("S03 planning continuation retains native capture and explicit coverage ins
       title: `copperfox page ${i}`,
       project_id: "release",
     });
+  await waitForSearchIndex(daemon);
   await configure(page, companion, daemon);
   await mount(page, companion);
   const dialog = await query(page);
@@ -440,29 +456,39 @@ test("S05 unfamiliar pasted endpoint requires deliberate mapping; recents remain
   expect(page.url()).toContain("generation=1");
   expect(page.url()).toContain("comment_revision=1");
   await expect(page.getByText("Searching this captured scope…", { exact: true })).toHaveCount(0);
-  await daemon.dispose();
   const readURL = new URL("/ui-api/v1/read", companion.url).href;
   browserDiagnostics.expectedHTTP.set(readURL, 503);
-  try {
-    dialog = await palette(page);
-    await dialog.getByLabel("Search text", { exact: true }).fill("copperfox");
-    const response = page.waitForResponse((r) => r.url() === readURL && r.status() === 503);
-    await dialog.getByRole("button", { name: "Search", exact: true }).click();
-    const failure = await response;
-    expect(await failure.text()).toContain("Storage_unavailable");
-    await expect(dialog.getByRole("alert")).toContainText("Storage_unavailable");
-    await dialog.getByRole("tab", { name: "Jump", exact: true }).click();
-    await expect(
-      dialog
-        .getByRole("region", { name: "Recent typed links", exact: true })
-        .getByRole("button", { name: /discussions · search-comment/u }),
-    ).toBeVisible();
-    await screenshot(page, info, "search-offline-recents");
-    await page.keyboard.press("Escape");
-    await expect(page.getByText("Searching this captured scope…", { exact: true })).toHaveCount(0);
-  } finally {
-    browserDiagnostics.expectedHTTP.delete(readURL);
-  }
+  browserDiagnostics.expectedHTTP.set(
+    new URL("/ui-api/v1/live-observations", companion.url).href,
+    503,
+  );
+  await daemon.dispose();
+  dialog = await palette(page);
+  await dialog.getByLabel("Search text", { exact: true }).fill("copperfox");
+  const response = page.waitForResponse((r) => {
+    if (r.url() !== readURL) return false;
+    const body: unknown = r.request().postDataJSON();
+    return (
+      typeof body === "object" &&
+      body !== null &&
+      "method" in body &&
+      body.method === "search.query"
+    );
+  });
+  await dialog.getByRole("button", { name: "Search", exact: true }).click();
+  const failure = await response;
+  expect(failure.status()).toBe(503);
+  expect(await failure.text()).toContain("Storage_unavailable");
+  await expect(dialog.getByRole("alert")).toContainText("Storage_unavailable");
+  await dialog.getByRole("tab", { name: "Jump", exact: true }).click();
+  await expect(
+    dialog
+      .getByRole("region", { name: "Recent typed links", exact: true })
+      .getByRole("button", { name: /discussions · search-comment/u }),
+  ).toBeVisible();
+  await screenshot(page, info, "search-offline-recents");
+  await page.keyboard.press("Escape");
+  await expect(page.getByText("Searching this captured scope…", { exact: true })).toHaveCount(0);
   expect(browserFailures).toEqual([]);
 });
 

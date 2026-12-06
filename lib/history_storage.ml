@@ -32,7 +32,8 @@ let ref_ json =
   Json.fields json ~allowed:[ "session_id"; "sequence" ];
   ignore (id (Json.field json "session_id") : string);
   let n = Json.integer (Json.field json "sequence") in
-  if n < 1 || n > 1_000_000 then Json.fail Corrupt_store "invalid frozen event sequence"
+  if n < 1 || n > Admission.Limit.ceiling Session_sequence
+  then Json.fail Corrupt_store "invalid frozen event sequence"
 ;;
 
 let blob json =
@@ -136,7 +137,7 @@ let event json =
     Json.fields json ~allowed:[ "resource_id"; "revision" ];
     ignore (id (Json.field json "resource_id") : string);
     let revision = Json.integer (Json.field json "revision") in
-    if revision < 1 || revision > 100_000
+    if revision < 1 || revision > Admission.Limit.ceiling Planning_commits
     then Json.fail Corrupt_store "invalid frozen resource revision")
 ;;
 
@@ -209,7 +210,11 @@ let validate_receipt ~workspace ~actor ~change:change_json response =
         then Json.fail Corrupt_store "frozen event attribution differs from append");
     let through = Json.integer (Json.field response "through") in
     let refs = Json.list (Json.field response "events") in
-    if through < 1 || through > 1_000_000 || List.is_empty refs || List.length refs > 128
+    if
+      through < 1
+      || through > Admission.Limit.ceiling Session_sequence
+      || List.is_empty refs
+      || List.length refs > 128
     then Json.fail Corrupt_store "invalid frozen append receipt bounds";
     List.iter refs ~f:(fun reference ->
       ref_ reference;
@@ -233,7 +238,7 @@ module Head = struct
         ignore (validate_digest (Json.string text) : string));
       if
         sequence < 0
-        || sequence > 1_000_000
+        || sequence > Admission.Limit.ceiling History_commits
         || Bool.(Int.equal sequence 0 <> Option.is_none digest)
       then Json.fail Corrupt_store "history HEAD sequence/digest mismatch";
       { workspace; sequence; digest })
@@ -287,7 +292,7 @@ module Batch = struct
       let previous = nullable (Json.field json "previous") validate_digest in
       if
         sequence < 1
-        || sequence > 1_000_000
+        || sequence > Admission.Limit.ceiling History_commits
         || Bool.(Int.equal sequence 1 <> Option.is_none previous)
       then Json.fail Corrupt_store "invalid frozen batch predecessor";
       let key = Json.text (Json.field json "key") in

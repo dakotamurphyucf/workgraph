@@ -54,12 +54,26 @@ export const searchPage: c.Codec<SearchPage> = c.refine(
         (v) => BigInt(v.indexed_through) <= BigInt(v.committed_through),
         "index watermark <= committed through",
       ),
-      1_000_000,
+      d.HISTORY_COMMIT_CEILING,
     ),
     index_complete: c.boolean,
     unindexed_events: d.decimal,
     unsearchable_events: d.decimal,
     omitted_for_budget: d.decimal,
+    cold_coverage: c.optional(
+      c.refine(
+        c.record({
+          included: c.boolean,
+          omitted_sessions: d.decimal,
+          omitted_events: d.decimal,
+        }),
+        (value) =>
+          value.included
+            ? value.omitted_sessions === "0" && value.omitted_events === "0"
+            : value.omitted_sessions !== "0",
+        "consistent cold history coverage",
+      ),
+    ),
   }),
   (v) =>
     v.index_complete === (v.unindexed_events === "0") &&

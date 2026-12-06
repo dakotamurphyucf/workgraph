@@ -11,8 +11,11 @@ val search_resources
 val search_documents
   :  Planning_state.t
   -> params:Jsonaf.t
-  -> resource_texts:Search.Text.t list
-  -> Search.Document.t list
+  -> resource_texts:Search.Text.Capture.t
+  -> text:string
+  -> kinds:string list option
+  -> count_mode:Search.Count_mode.t
+  -> Search.Document.t Sequence.t * int
 
 (** Shared filters used by the query's coverage diagnostics. *)
 val search_scope : Planning_state.t -> Jsonaf.t -> Entity_ref.t -> bool

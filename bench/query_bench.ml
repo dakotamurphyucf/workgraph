@@ -18,11 +18,18 @@ let () =
       state := State.candidate prepared
     in
     let count = 1000 in
+    let comments_per_ticket =
+      match Sys.get_argv () with
+      | [| _ |] -> 1
+      | [| _; value |] | [| _; value; "bounded" |] -> Int.of_string value
+      | _ -> failwith "usage: query_bench [comments-per-ticket [bounded]]"
+    in
     List.init count ~f:(fun i ->
       let id = Id.Ticket.of_string (sprintf "t%04d" i) |> Disk.unwrap in
       Domain_command.Ticket_create
         { id
-        ; title = "Search fixture"
+        ; title =
+            (if i = count - 1 then "Search fixture selective-marker" else "Search fixture")
         ; description = String.make 512 'x'
         ; project = None
         ; parent = None
@@ -30,8 +37,8 @@ let () =
         })
     |> List.chunks_of ~length:32
     |> List.iter ~f:apply;
-    List.init count ~f:(fun i ->
-      let ticket = Id.Ticket.of_string (sprintf "t%04d" i) |> Disk.unwrap in
+    List.init (count * comments_per_ticket) ~f:(fun i ->
+      let ticket = Id.Ticket.of_string (sprintf "t%04d" (i % count)) |> Disk.unwrap in
       Domain_command.Comment_add
         { id = None
         ; target = Entity_ref.Ticket ticket
@@ -41,33 +48,55 @@ let () =
         })
     |> List.chunks_of ~length:32
     |> List.iter ~f:apply;
-    let clock = Eio.Stdenv.clock env in
-    let measure method_ params =
-      Gc.full_major ();
-      let words = Gc.allocated_words () in
-      let start = Eio.Time.now clock in
-      let result = State.query !state ~method_ ~params |> Disk.unwrap in
-      let elapsed_ms = (Eio.Time.now clock -. start) *. 1000. in
-      let bytes_allocated =
-        (Gc.allocated_words () - words) * (Sys.word_size_in_bits / 8)
-      in
-      Eio.Flow.copy_string
-        (sprintf
-           "%s: %.3f ms, %d allocated bytes, %d response bytes\n"
-           method_
-           elapsed_ms
-           bytes_allocated
-           (String.length (Json.canonical result)))
-        (Eio.Stdenv.stdout env)
-    in
+    Gc.full_major ();
     Eio.Flow.copy_string
       (sprintf
-         "fixture: %d tickets, %d comments, revision %d\n"
-         count
-         count
-         (State.revision !state))
+         "fixture_live_bytes %d\n"
+         ((Gc.stat ()).live_words * (Sys.word_size_in_bits / 8)))
       (Eio.Stdenv.stdout env);
-    measure "ticket.context" (Json.obj [ "ticket_id", Json.string "t0500" ]);
-    measure "workspace.overview" (Json.obj []);
-    measure "search.query" (Json.obj [ "text", Json.string "needle" ]))
+    let clock = Eio.Stdenv.mono_clock env in
+    let samples = 100 in
+    let measure label method_ params =
+      let query () = State.query !state ~method_ ~params |> Disk.unwrap in
+      let reference = query () |> Json.canonical in
+      Gc.full_major ();
+      let words = Gc.allocated_words () in
+      let elapsed =
+        Array.init samples ~f:(fun _ ->
+          let start = Eio.Time.Mono.now clock in
+          ignore (query () : Jsonaf.t);
+          Mtime.span start (Eio.Time.Mono.now clock) |> Mtime.Span.to_float_ns)
+      in
+      let bytes =
+        (Gc.allocated_words () - words) * (Sys.word_size_in_bits / 8) / samples
+      in
+      Array.sort elapsed ~compare:Float.compare;
+      Eio.Flow.copy_string
+        (sprintf
+           "%s median %.1f us, p95 %.1f us, %d allocated bytes, %d response bytes, %s\n"
+           label
+           (elapsed.(49) /. 1000.)
+           (elapsed.(94) /. 1000.)
+           bytes
+           (String.length reference)
+           Digestif.SHA256.(to_hex (digest_string reference)))
+        (Eio.Stdenv.stdout env)
+    in
+    let page fields = Json.obj (("limit", Json.int 5) :: fields) in
+    measure "ticket.context" "ticket.context" (page [ "ticket_id", Json.string "t0500" ]);
+    measure "workspace.overview" "workspace.overview" (page []);
+    List.iter
+      [ "selective", "selective-marker"
+      ; "dense", "needle"
+      ; "missing", "absent phrase"
+      ; "short", "x"
+      ]
+      ~f:(fun (label, text) ->
+        measure ("search." ^ label) "search.query" (page [ "text", Json.string text ]);
+        if Array.length (Sys.get_argv ()) = 3
+        then
+          measure
+            ("search.bounded." ^ label)
+            "search.query"
+            (page [ "text", Json.string text; "count_mode", Json.string "bounded" ])))
 ;;

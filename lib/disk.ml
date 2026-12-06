@@ -62,10 +62,14 @@ let read_with_limit path ~max_bytes =
 
 let read path = read_with_limit path ~max_bytes:(4 * 1024 * 1024)
 
-let write_new path content =
+let write_new_file path content =
   Eio.Path.with_open_out ~create:(`Exclusive 0o600) path (fun file ->
     Eio.Flow.copy_string content file;
-    Eio.File.sync file);
+    Eio.File.sync file)
+;;
+
+let write_new path content =
+  write_new_file path content;
   Platform.sync_directory (parent path)
 ;;
 
@@ -78,32 +82,69 @@ let sync_existing path =
 
 let sequence = Atomic.make 0
 
-let replace path content =
-  let directory, basename =
-    match Eio.Path.split path with
-    | Some pair -> pair
-    | None -> Json.fail Invalid_argument "invalid path"
-  in
-  let temporary =
-    Eio.Path.(
-      directory / (basename ^ ".tmp-" ^ Int.to_string (Atomic.fetch_and_add sequence 1)))
-  in
+let replacement_path directory basename =
   (* An interrupted temporary file is never reused or taken as authoritative. *)
-  let rec choose n =
-    let path =
-      if n = 0
-      then temporary
-      else
-        Eio.Path.(
-          directory
-          / (basename ^ ".tmp-" ^ Int.to_string (Atomic.fetch_and_add sequence 1)))
+  let rec choose () =
+    let temporary =
+      Eio.Path.(
+        directory / (basename ^ ".tmp-" ^ Int.to_string (Atomic.fetch_and_add sequence 1)))
     in
-    match Eio.Path.kind ~follow:false path with
-    | `Not_found -> path
-    | _ -> choose (n + 1)
+    match Eio.Path.kind ~follow:false temporary with
+    | `Not_found -> temporary
+    | _ -> choose ()
   in
-  let temporary = choose 0 in
-  write_new temporary content;
-  Eio.Path.rename temporary path;
+  choose ()
+;;
+
+let check_basename basename =
+  if
+    String.is_empty basename
+    || String.equal basename "."
+    || String.equal basename ".."
+    || String.mem basename '\000'
+    || String.mem basename '/'
+    || String.mem basename '\\'
+  then Json.fail Invalid_argument "expected a replacement basename"
+;;
+
+let stage_file directory ~basename ~write =
+  check_basename basename;
+  let temporary = replacement_path directory basename in
+  write temporary;
+  temporary
+;;
+
+let replace_validated_entries ~sync_staging directory ~files =
+  let staged =
+    List.map files ~f:(fun (basename, content) ->
+      let temporary = replacement_path directory basename in
+      write_new_file temporary content;
+      temporary, Eio.Path.(directory / basename))
+  in
+  if sync_staging && not (List.is_empty staged) then Platform.sync_directory directory;
+  List.iter staged ~f:(fun (temporary, target) -> Eio.Path.rename temporary target);
   Platform.sync_directory directory
+;;
+
+let checked_replace_entries ~sync_staging directory ~files =
+  let basenames = List.map files ~f:fst in
+  List.iter basenames ~f:check_basename;
+  if List.contains_dup basenames ~compare:String.compare
+  then Json.fail Invalid_argument "duplicate replacement basename";
+  replace_validated_entries ~sync_staging directory ~files
+;;
+
+let replace_entries directory ~files =
+  checked_replace_entries ~sync_staging:true directory ~files
+;;
+
+let publish_entries directory ~files =
+  checked_replace_entries ~sync_staging:false directory ~files
+;;
+
+let replace path content =
+  match Eio.Path.split path with
+  | Some (directory, basename) ->
+    replace_validated_entries ~sync_staging:true directory ~files:[ basename, content ]
+  | None -> Json.fail Invalid_argument "invalid path"
 ;;

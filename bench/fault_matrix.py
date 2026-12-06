@@ -1,7 +1,7 @@
 """Linux POSIX syscall failure qualification, not a power-loss simulator.
 Usage: python3 fault_matrix.py EXECUTABLE SHIM_SO NEW_ABSOLUTE_DIRECTORY
-Each case proves interception fired, checks the acknowledged/error outcome and
-restarts/retries the exact mutation against its authoritative head.
+Each case proves interception at the active planning segment, verifies recovery
+and retries the exact resource mutation without adding a second frame.
 """
 import errno
 import itertools
@@ -42,39 +42,20 @@ def check(response):
     return response["result"]
 
 
-# Destination match for writes/sync includes private temporary filenames. Directory
-# matches are exact, so syncing transactions cannot accidentally trigger HEAD sync.
-boundaries = [
-    ("blob_write", "write", "/blobs/", False, False, 1),
-    ("blob_file_sync", "file_sync", "/blobs/", False, False, 1),
-    ("blob_rename", "rename", "/blobs/", False, False, 1),
-    ("blob_temp_directory_sync", "directory_sync", "/blobs", True, False, 1),
-    ("blob_publish_directory_sync", "directory_sync", "/blobs", True, False, 2),
-    ("transaction_write", "write", "/transactions/", False, False, 1),
-    ("transaction_file_sync", "file_sync", "/transactions/", False, False, 1),
-    ("transaction_rename", "rename", "/transactions/", False, False, 1),
-    ("transaction_temp_directory_sync", "directory_sync", "/transactions", True, False, 1),
-    ("transaction_publish_directory_sync", "directory_sync", "/transactions", True, False, 2),
-    ("head_write", "write", "/HEAD.json.tmp-", False, True, 1),
-    ("head_file_sync", "file_sync", "/HEAD.json.tmp-", False, True, 1),
-    ("head_rename", "rename", "/HEAD.json", True, True, 1),
-    ("head_temp_directory_sync", "directory_sync", "", True, True, 1),
-    ("head_publish_directory_sync", "directory_sync", "", True, True, 2),
-]
+boundaries = ("write", "file_sync")
 results = []
-for index, (boundary, when, action) in enumerate(itertools.product(boundaries, ["before", "after"], ["error", "exit"])):
-    name, phase, suffix, exact, uncertain, occurrence = boundary
-    case = root / ("%02d-%s-%s-%s" % (index, name, when, action))
+for index, (phase, when, action) in enumerate(itertools.product(boundaries, ["before", "after"], ["error", "exit"])):
+    case = root / ("%02d-%s-%s-%s" % (index, phase, when, action))
     case.mkdir()
     workspace = case / "workspace"
+    segment = workspace / "planning.journal.v1.wgs"
+    head = workspace / "HEAD.json"
     arm = case / "arm"
     number = errno.ENOSPC if phase == "write" else errno.EIO
     env = {**os.environ, "LD_PRELOAD": str(shim), "EIO_BACKEND": "posix",
-           "WG_FAULT_ARM": str(arm), "WG_FAULT_MATCH": str(workspace) + suffix,
+           "WG_FAULT_ARM": str(arm), "WG_FAULT_MATCH": str(segment), "WG_FAULT_EXACT": "1",
            "WG_FAULT_PHASE": phase, "WG_FAULT_WHEN": when, "WG_FAULT_ACTION": action,
-           "WG_FAULT_ERRNO": str(number), "WG_FAULT_N": str(occurrence)}
-    if exact:
-        env["WG_FAULT_EXACT"] = "1"
+           "WG_FAULT_ERRNO": str(number), "WG_FAULT_N": "1"}
     process = None
     with tempfile.TemporaryDirectory(prefix="wg-fault-") as sockets, (case / "daemon.log").open("ab") as log:
         address = str(Path(sockets) / "s")
@@ -94,8 +75,17 @@ for index, (boundary, when, action) in enumerate(itertools.product(boundaries, [
         try:
             start()
             check(request(address, "workspace.create", {"workspace_id": "demo", "name": "Fault fixture", "root": str(workspace), "actor_id": "operator", "mutation_id": "create"}))
+            seed = check(request(address, "ticket.create", {
+                "workspace_id": "demo", "actor_id": "operator", "mutation_id": "seed",
+                "ticket_id": "task", "title": "Previously published",
+            }))
+            assert seed["meta"]["workspace_revision"] == "1", seed
+            base_frame = segment.read_bytes()
+            base_head = head.read_bytes()
+            assert base_frame
             params = {"workspace_id": "demo", "actor_id": "agent", "mutation_id": "commit",
                       "resource_id": "r", "expected_revision": "0", "title": "Resource", "text": "durable bytes"}
+            identity = {key: params[key] for key in ("workspace_id", "actor_id", "mutation_id")}
             arm.touch()
             if action == "exit":
                 try:
@@ -107,29 +97,36 @@ for index, (boundary, when, action) in enumerate(itertools.product(boundaries, [
                 assert process.returncode == 86, process.returncode
             else:
                 response = request(address, "resource.put_text", params)
-                expected = "Outcome_unknown" if uncertain else "Storage_unavailable"
-                assert response["error"]["data"]["kind"] == expected, response
-                # Known failures leave published memory at revision zero; uncertain
-                # failures fence until recovery instead of guessing from memory.
-                if not uncertain:
-                    state = check(request(address, "workspace.get", {"workspace_id": "demo"}))
-                    assert state["meta"]["workspace_revision"] == "0", state
+                assert response["error"]["data"]["kind"] == "Outcome_unknown", response
+                fenced = request(address, "workspace.receipt", identity)
+                assert fenced["error"]["data"]["kind"] == "Outcome_unknown", fenced
             assert Path(str(arm) + ".fired").exists(), "intended boundary was not intercepted"
             arm.unlink()
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=10)
             start()
-            prior = check(request(address, "workspace.receipt", {"workspace_id": "demo", "actor_id": "agent", "mutation_id": "commit"}))
-            should_commit = name == "head_publish_directory_sync" or (name == "head_rename" and when == "after")
+            prior = check(request(address, "workspace.receipt", identity))
+            should_commit = phase == "file_sync" or when == "after"
             assert prior["data"]["status"] == ("committed" if should_commit else "absent"), prior
+            recovered = segment.read_bytes()
+            assert recovered.startswith(base_frame), recovered
+            assert (len(recovered) > len(base_frame)) == should_commit
             result = check(request(address, "resource.put_text", params))
-            assert result["meta"]["workspace_revision"] == "1", result
+            assert result["meta"] == {"workspace_revision": "2", "durable": True}, result
+            installed = segment.read_bytes()
+            if should_commit:
+                assert result == prior["data"]["response"]
+                assert installed == recovered
             assert result == check(request(address, "resource.put_text", params))
+            assert segment.read_bytes() == installed and head.read_bytes() == base_head
+            assert check(request(address, "resource.read", {
+                "workspace_id": "demo", "resource_id": "r",
+            }))["data"]["text"] == params["text"]
             check(request(address, "daemon.shutdown", {}))
             process.wait(timeout=10)
             assert process.returncode == 0, process.returncode
-            item = {"boundary": name, "when": when, "action": action, "errno": number, "recovered_before_retry": prior["data"]["status"], "result": "passed"}
+            item = {"boundary": phase, "when": when, "action": action, "errno": number, "recovered_before_retry": prior["data"]["status"], "result": "passed"}
             results.append(item)
             print(json.dumps(item), flush=True)
         finally:

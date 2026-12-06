@@ -27,6 +27,20 @@ storage/upload counters, without scanning workspace files on each read. Closed o
 unavailable workspaces have `capacity: null`. Use explicit reads, metrics and verified
 exports when you need current source or storage integrity checks.
 
+Use `workgraph capacity show --root ABS_ROOT` to read the workspace's profile,
+or `workgraph capacity defaults` for the initial values. Apply a complete edited
+profile with `workgraph capacity set --root ABS_ROOT --profile ABS_FILE` while the
+workspace is closed, then reopen it. Existing usage can exceed a reduced allowance.
+Metrics retain the exact usage and show zero remaining allowance for such a meter.
+
+Where an archive destination is available, `workspace.retention_preview` shows
+eligible archived sessions and terminal tickets and which protections excluded
+other records. `workspace.retention_configure` stores a local policy. An explicitly
+enabled policy can run automatically above its watermarks, and `workspace.retention_run`
+queues one bounded manual pass. Use `workspace.retention_status` for its outcome.
+Use `workgraph help workspace.retention_configure --full` for the policy fields
+and [administration](administration.md) for export and restore procedures.
+
 ## Temporary upload occupancy
 
 `active_uploads` and `reserved_upload_bytes` are temporary. An upload reserves its whole
@@ -44,13 +58,13 @@ planning/history/resource/fact capacity.
 
 ## Roll over before saturation
 
-Planning commits/transaction bytes/payload bytes, history commits/batch bytes, entities,
-referenced resource bytes and fact keys/version bytes are cumulative under the current
-retention rules. Archived entities and deleted fact tombstones still count. Archiving is
-not reclamation, and restoring the same export preserves its history and utilization.
-There is no supported in-place history deletion or automatic summarization. Plan a fresh
-successor while there is room to export and record the transition. Read and export
-operations remain available when an admission meter refuses new retained writes.
+Planning commits, transaction and payload bytes, referenced resource bytes and fact
+keys/version bytes accrue across retained history. Fact tombstones continue to count.
+Verified retention can reclaim hot history and ticket allowance. Closing a session
+or setting a ticket's archived flag leaves its hot occupancy until retention runs.
+Plan a fresh successor when you need a separate workspace or when cumulative meters
+approach their limits. Leave enough room to verify a complete export and record the
+transition.
 
 The executable [capacity-rollover.py](../scripts/capacity-rollover.py) recipe uses the
 current CLI/API. The harness/operator must first stop or isolate predecessor writers,

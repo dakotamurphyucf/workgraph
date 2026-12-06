@@ -40,6 +40,7 @@ let weight capture =
   in
   (4 * Session_store.Capture.metadata_bytes capture)
   + (192 * Session_store.Capture.file_count capture)
+  + (192 * Session_store.Capture.extent_count capture)
   + (256 * (List.length sessions + events))
 ;;
 

@@ -1,6 +1,10 @@
 open Core
 
-(** Offline conversion of the released 0.6.2 workspace representations only.
+type source_format =
+  | Release_062
+  | Workspace_6
+
+(** Offline conversion of released workspace representations.
     The old root's committed files are never changed. Stop its daemon and resolve
     uncertain old writes with the old executable before conversion. Registry
     jobs, local caches/uploads, exports and saved API envelopes are not migrated.
@@ -18,6 +22,17 @@ val to_json : t -> Jsonaf.t
     History digests change; [to_json] includes every old-to-new history head. *)
 val run
   :  sw:Eio.Switch.t
+  -> fs:Eio.Fs.dir_ty Eio.Path.t
+  -> random:_ Eio.Flow.source
+  -> source:string
+  -> destination:string
+  -> (t, Problem.t) Result.t
+
+(** [Workspace_6] preserves the exact committed history bytes and read pins.
+    [Release_062] performs the timestamp conversion provided by [run]. *)
+val from_format
+  :  format:source_format
+  -> sw:Eio.Switch.t
   -> fs:Eio.Fs.dir_ty Eio.Path.t
   -> random:_ Eio.Flow.source
   -> source:string

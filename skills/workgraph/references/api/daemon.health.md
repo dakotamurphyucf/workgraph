@@ -693,15 +693,7 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
       ],
       "type": "object"
     },
-    "metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017"
-        }
-      ],
-      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
-    },
-    "metadata_b92e88d8363bb6547e9bd2448289fced6edc55694786ec51670b6107a522e017": {
+    "metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd": {
       "additionalProperties": false,
       "properties": {
         "budget": {
@@ -815,7 +807,7 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
                     {
                       "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                       "type": "string",
-                      "x-maximumDecimal": "1000000"
+                      "x-maximumDecimal": "10000000"
                     }
                   ],
                   "description": "History journal commit sequence, independent of planning."
@@ -838,7 +830,7 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
                           {
                             "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                             "type": "string",
-                            "x-maximumDecimal": "1000000"
+                            "x-maximumDecimal": "10000000"
                           }
                         ],
                         "description": "Event sequence within one history session."
@@ -850,7 +842,7 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
                     ],
                     "type": "object"
                   },
-                  "maxItems": 1000000,
+                  "maxItems": 10000000,
                   "type": "array"
                 },
                 "workspace_id": {
@@ -878,7 +870,7 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
             {
               "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
               "type": "string",
-              "x-maximumDecimal": "1000000"
+              "x-maximumDecimal": "10000000"
             }
           ],
           "description": "History journal commit sequence, independent of planning."
@@ -1086,6 +1078,14 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
       },
       "required": [],
       "type": "object"
+    },
+    "metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/metadata_44ca83d3d2522d33cdb30c33866077f2c6bff517c6a08f16bb24f6b1c6deb5bd"
+        }
+      ],
+      "description": "Only applicable metadata is present; null does not mean absent. Query revisions require query_scope. Planning and history feed positions are distinct."
     },
     "next_request_001f8c3a3c0ec01762b6a78983f1a5d31310b42f6421426d6a09744548c2e178": {
       "anyOf": [
@@ -1644,6 +1644,7 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
                                             "lifetime": {
                                               "enum": [
                                                 "cumulative",
+                                                "reclaimable",
                                                 "temporary"
                                               ],
                                               "type": "string"
@@ -1660,6 +1661,7 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
                                                 "planning_payload_bytes",
                                                 "history_commits",
                                                 "history_batch_bytes",
+                                                "session_sequence",
                                                 "tickets",
                                                 "projects",
                                                 "milestones",
@@ -1728,12 +1730,12 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
                                   "omitted_meters": {
                                     "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                                     "type": "string",
-                                    "x-maximumDecimal": "14"
+                                    "x-maximumDecimal": "15"
                                   },
                                   "warning_count": {
                                     "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
                                     "type": "string",
-                                    "x-maximumDecimal": "14"
+                                    "x-maximumDecimal": "15"
                                   }
                                 },
                                 "required": [
@@ -1745,7 +1747,7 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
                                 "type": "object"
                               }
                             ],
-                            "description": "Bounded cached advisory capacity: three most utilized meters of fourteen, highest 0/50/80/95-percent band, and explicit omitted count."
+                            "description": "Bounded cached advisory capacity: three most utilized meters, highest 0/50/80/95-percent band, and explicit omitted count."
                           },
                           {
                             "type": "null"
@@ -2196,7 +2198,7 @@ For preconditions and a small example, run `workgraph help daemon.health`. Use `
       "description": "Immutable local registry health; counts are nonnegative, active export admission is at most 8, and workspace IDs are unique."
     },
     "meta": {
-      "$ref": "#/$defs/metadata_3e00f50d0d7bcb0bfe42e8e5c1ff7db7ded0f194d56127db1f798e2e8bb7598e"
+      "$ref": "#/$defs/metadata_93c5f574e0aac3d481fedfcd8c2f159e0601270f67d6aebf91aa0decfa01719e"
     }
   },
   "required": [

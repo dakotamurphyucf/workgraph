@@ -127,7 +127,9 @@ module Command = struct
             | Append { session; inputs } -> session, inputs
             | _ -> Json.fail Invalid_argument "wrong history command")
           ~description:
-            "Atomically append preserved adapter events to the independent journal." )
+            "Append events under the daemon history acknowledgement policy. A buffered \
+             acceptance has durable=false until publication. Retry the exact request to \
+             obtain committed event references." )
     ]
   ;;
 
@@ -150,6 +152,18 @@ module Command = struct
 end
 
 module Query = struct
+  type freshness =
+    | Current
+    | Published
+    | Indexed
+  [@@deriving equal]
+
+  let freshness =
+    Api_codec.enum
+      [ "current", Current; "published", Published; "indexed", Indexed ]
+      ~equal:equal_freshness
+  ;;
+
   module Part = struct
     type t =
       | Payload
@@ -211,6 +225,8 @@ module Query = struct
         ; kinds : string list option
         ; after : Session.Event_ref.t option
         ; limit : int
+        ; freshness : freshness
+        ; include_cold : bool
         }
     | Payloads of
         { events : Session.Event_ref.t list
@@ -327,7 +343,9 @@ module Query = struct
         , Api_codec.map
             (Api_codec.object_
                (Fields.required "session_id" session_id
-                ++ Fields.optional "anchor" (Api_codec.decimal ~max:1_000_000)
+                ++ Fields.optional
+                     "anchor"
+                     (Api_codec.decimal ~max:(Admission.Limit.ceiling Session_sequence))
                 ++ Fields.required "direction" direction
                 ++ Fields.optional "limit" limit))
             ~decode:(fun (((session, anchor), direction), limit) ->
@@ -354,16 +372,37 @@ module Query = struct
                      "kinds"
                      (Api_codec.list (Api_codec.text ~max_bytes:256) ~max_items:100)
                 ++ Fields.optional "after_event" History_wire.event_ref
-                ++ Fields.optional "limit" limit))
-            ~decode:(fun ((((text, session), kinds), after), limit) ->
+                ++ Fields.optional "limit" limit
+                ++ Fields.optional "freshness" freshness
+                ++ Fields.optional "include_cold" Api_codec.boolean))
+            ~decode:
+              (fun
+                ((((((text, session), kinds), after), limit), freshness), include_cold) ->
               Ok
                 (Search
-                   { text; session; kinds; after; limit = Option.value limit ~default:50 }))
+                   { text
+                   ; session
+                   ; kinds
+                   ; after
+                   ; limit = Option.value limit ~default:50
+                   ; freshness = Option.value freshness ~default:Current
+                   ; include_cold = Option.value include_cold ~default:false
+                   }))
             ~encode:(function
-              | Search { text; session; kinds; after; limit } ->
-                (((text, session), kinds), after), Some limit
+              | Search { text; session; kinds; after; limit; freshness; include_cold } ->
+                ( ( ((((text, session), kinds), after), Some limit)
+                  , match freshness with
+                    | Current -> None
+                    | (Published | Indexed) as freshness -> Some freshness )
+                , if include_cold then Some true else None )
               | _ -> Json.fail Invalid_argument "wrong history query")
-            ~description:"Search complete indexed adapter text at an immutable capture." )
+            ~description:
+              "Search adapter text at an immutable capture. For unpinned searches, \
+               freshness=published can use the previous durable head during publication, \
+               and freshness=indexed can also return incomplete index coverage. An \
+               explicit head always requires complete coverage. Cold sessions require \
+               include_cold=true, which reads verified adapter text from archive \
+               storage." )
       ; ( "history.payloads"
         , Api_codec.map
             (Api_codec.object_
@@ -443,6 +482,18 @@ let field name codec =
     ~decode:(fun value -> [ name, unwrap (Api_codec.encode codec value) ])
     ~encode:(fun fields ->
       unwrap (Api_codec.decode codec (Json.field (`Object fields) name)))
+;;
+
+let optional_field name codec =
+  Fields.map
+    (Fields.optional name codec)
+    ~decode:(function
+      | None -> []
+      | Some value -> [ name, unwrap (Api_codec.encode codec value) ])
+    ~encode:(fun fields ->
+      Option.map
+        (Json.optional (`Object fields) name)
+        ~f:(fun value -> unwrap (Api_codec.decode codec value)))
 ;;
 
 let record fields =
@@ -531,17 +582,27 @@ let payload_result =
 ;;
 
 let search_result =
+  let cold_coverage =
+    record
+      [ field "included" bool
+      ; field "omitted_sessions" decimal
+      ; field "omitted_events" decimal
+      ]
+  in
   Api_codec.map
     (record
        [ field "items" (Api_codec.list hit ~max_items:100)
        ; field "next" (Api_codec.nullable History_wire.event_ref)
        ; field "restart_after_indexing" bool
        ; field "has_more" bool
-       ; field "coverage" (Api_codec.list coverage ~max_items:1_000_000)
+       ; field
+           "coverage"
+           (Api_codec.list coverage ~max_items:(Admission.Limit.ceiling History_commits))
        ; field "index_complete" bool
        ; field "unindexed_events" decimal
        ; field "unsearchable_events" decimal
        ; field "omitted_for_budget" decimal
+       ; optional_field "cold_coverage" cold_coverage
        ])
     ~decode:(fun result ->
       let flag name =
@@ -577,11 +638,26 @@ let responses =
     , record [ field "session" History_wire.session; field "through" decimal ] )
   ; "session.archive", record [ field "session" History_wire.session ]
   ; ( "session.append"
-    , record
-        [ field "session_id" session_id
-        ; field "through" decimal
-        ; field "events" (Api_codec.list History_wire.event_ref ~max_items:128)
-        ] )
+    , Api_codec.map
+        (Api_codec.as_json
+           (Api_codec.object_
+              (Fields.required "session_id" session_id
+               ++ Fields.optional "through" decimal
+               ++ Fields.optional
+                    "events"
+                    (Api_codec.list History_wire.event_ref ~max_items:128))))
+        ~decode:(fun result ->
+          match Json.optional result "through", Json.optional result "events" with
+          | Some _, Some _ | None, None -> Ok result
+          | Some _, None | None, Some _ ->
+            Error
+              (Problem.create
+                 Invalid_argument
+                 "append watermark and event references must appear together"))
+        ~encode:Fn.id
+        ~description:
+          "Buffered acceptance contains just the session ID. Durable receipts include \
+           the committed watermark and exact event references." )
   ; ( "session.get"
     , record [ field "session" History_wire.session; field "through" decimal ] )
   ; ( "session.list"
@@ -632,6 +708,18 @@ let methods =
 
 let validate_result ~method_ result =
   let data = Api_response.project History result |> Api_response.data in
+  if String.equal method_ "session.append"
+  then (
+    let durable = Json.optional result "durable" in
+    let has_references = Option.is_some (Json.optional data "events") in
+    match durable, has_references with
+    | Some `True, true | Some `False, false -> ()
+    | _ ->
+      raise
+        (Api_method.Invalid_response
+           ( method_
+           , Problem.create Invalid_argument "append references require a durable receipt"
+           )));
   match
     List.find methods ~f:(fun (Api_method.Packed.Pack descriptor) ->
       String.equal (Api_method.name descriptor) method_)
@@ -662,4 +750,38 @@ let mutation_result ~method_ result =
   in
   validate_result ~method_ result;
   result
+;;
+
+let validate_append_acknowledgement ~params response =
+  Json.decode (fun () ->
+    let codec = Option.value_exn (response_codec ~method_:"session.append") in
+    let data = Api_codec.decode codec (Api_response.data response) |> Disk.unwrap in
+    let session = Session_id.t_of_jsonaf (Json.field params "session_id") in
+    if
+      not
+        (Session_id.equal session (Session_id.t_of_jsonaf (Json.field data "session_id")))
+    then Json.fail Invalid_argument "append acknowledgement session differs";
+    match
+      Json.optional (Api_response.meta response) "durable", Json.optional data "events"
+    with
+    | Some `False, None -> ()
+    | Some `True, Some events ->
+      let through = Json.integer (Json.field data "through") in
+      let events = Json.list events in
+      if List.length events <> List.length (Json.list (Json.field params "events"))
+      then Json.fail Invalid_argument "append acknowledgement event count differs";
+      List.iter events ~f:(fun event ->
+        let reference = Session.Event_ref.of_json event |> Disk.unwrap in
+        if
+          (not (Session_id.equal session reference.session))
+          || reference.sequence > through
+        then
+          Json.fail
+            Invalid_argument
+            "append acknowledgement has an invalid event reference")
+    | _ -> Json.fail Invalid_argument "append acknowledgement disagrees with durability")
+  |> Result.map_error ~f:(fun problem ->
+    Problem.create
+      Outcome_unknown
+      ("invalid buffered history acknowledgement: " ^ problem.message))
 ;;

@@ -113,6 +113,7 @@ module Routing = struct
     | Project_put _
     | Milestone_put _
     | Ticket_recovered _
+    | Ticket_cold _
     | Signal_receipt _
     | Comment_changed _
     | Handoff_put _
@@ -723,6 +724,7 @@ let read t ~now_unix_ms ~params =
                  (ticket_project recovery.request.ticket_id)
           then invalidation revision index "ticket_recovery"
         | Amendment_unchanged _
+        | Ticket_cold _
         | Policy_unchanged _
         | Allocation_empty _
         | Signal_receipt _

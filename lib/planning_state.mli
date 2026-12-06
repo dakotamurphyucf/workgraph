@@ -184,6 +184,7 @@ module Event : sig
     | Project_put of Project.t
     | Milestone_put of Milestone.t
     | Ticket_put of Ticket.t
+    | Ticket_cold of Ticket_retention.Entry.t
     | Ticket_recovered of Ticket_recovery.t
     | Signal_receipt of External_condition.Repeat.t
     | Comment_changed of Discussion.Change.t
@@ -196,11 +197,19 @@ type t =
   { workspace : Id.Workspace.t
   ; name : string
   ; revision : int
+  ; capacity : Admission.Profile.t
   ; settings : Workspace_settings.t
   ; workflow : Workflow.t
   ; projects : Project.t Id.Project.Map.t
   ; milestones : Milestone.t Id.Milestone.Map.t
   ; tickets : Ticket.t Id.Ticket.Map.t
+  ; cold_tickets : Id.Ticket.Set.t
+  ; ticket_archives : Ticket_retention.Entry.t Id.Ticket.Map.t
+  ; search_index : Planning_search_index.t
+  ; search_index_revision : int
+  ; resources_by_target :
+      (Entity_ref.t, Id.Resource.Set.t, Entity_ref.comparator_witness) Map.t
+  ; children_by_parent : Id.Ticket.Set.t Id.Ticket.Map.t
   ; ticket_keys : Id.Ticket.t String.Map.t
   ; ticket_recoveries : Ticket_recovery.t Coordination_id.Recovery.Map.t
   ; discussion : Discussion.t
@@ -232,13 +241,54 @@ val evidence_ticket_context : t -> Id.Ticket.t -> Evidence.Ticket_context.t opti
 val workspace : t -> Id.Workspace.t
 val name : t -> string
 val archived : t -> bool
+val hot_ticket_count : t -> int
+
+val ticket_retention_candidate
+  :  t
+  -> cutoff_unix_ms:int64
+  -> Id.Ticket.t
+  -> Ticket_retention.Candidate.t
+
+val ticket_retention_candidates
+  :  t
+  -> cutoff_unix_ms:int64
+  -> Ticket_retention.Candidate.t list
+
+val ticket_archive_bytes : t -> Id.Ticket.t -> string
+val mark_ticket_cold : t -> Ticket_retention.Entry.t -> t
+val history_event_references : t -> Session.Event_ref.t list
+val ticket_is_terminal : t -> Id.Ticket.t -> bool
 val empty : workspace:Id.Workspace.t -> name:string -> (t, Problem.t) Result.t
+
+val empty_with_capacity
+  :  capacity:Admission.Profile.t
+  -> workspace:Id.Workspace.t
+  -> name:string
+  -> (t, Problem.t) Result.t
+
 val require : bool -> Problem.kind -> string -> unit
 val find_ticket : t -> Id.Ticket.t -> Ticket.t
 val find_project : t -> Id.Project.t -> Project.t
 val find_milestone : t -> Id.Milestone.t -> Milestone.t
 val validate_target : t -> Entity_ref.t -> unit
 val active_scope : t -> Ticket.t -> bool
+
+(** Refresh the search view of the validated successor before publication.
+    The event list identifies changed sources. Structural archive transitions
+    also update dependent visibility. *)
+val update_search_index : t -> previous:t -> events:Event.t list -> t
+
+(** Reconcile immutable metadata from an already indexed ancestor of this
+    workspace. Only changed current documents and dependent visibility are
+    processed. Derived results are attached to the supplied capture. *)
+val index_search_since : t -> previous:t -> t
+
+(** Replace a resolved resource and maintain its reverse attachments independently
+    of whether the capture's lexical index is current. *)
+val put_resource : t -> Resource.t -> t
+
+val search_visible : t -> Entity_ref.t -> bool
+val search_project : t -> Entity_ref.t -> Id.Project.t option
 val expected : int -> int -> unit
 val reachable : t -> from:Id.Ticket.t -> target:Id.Ticket.t -> parents:bool -> bool
 val waived : Ticket.t -> Id.Ticket.t -> bool
@@ -327,6 +377,13 @@ val eligibility_reasons
 val ready : ?run:Id.Run.t -> ?now_unix_ms:int64 -> t -> Ticket.t -> bool
 val readiness : ?run:Id.Run.t -> ?now_unix_ms:int64 -> t -> Ticket.t -> Jsonaf.t
 val sort_ready : Ticket.t list -> Ticket.t list
+
+(** Direct children in ticket ID order, from this revision. *)
+val children : t -> Id.Ticket.t -> Ticket.t list
+
+(** Replace the ticket and maintain its reverse parent index during preparation and replay. *)
+val put_ticket : t -> Ticket.t -> t
+
 val unfinished_children : t -> Ticket.t -> Ticket.t list
 
 module Allocation_capture : sig
@@ -423,7 +480,7 @@ val validate : ?previous:t -> t -> unit
 (** Validate a staged or replayed transaction given its already validated
     predecessor. Persistent ticket maps allow reusing validation for unchanged
     records when their dependencies are also unchanged. *)
-val validate_successor : previous:t -> t -> unit
+val validate_successor : ?replay:bool -> previous:t -> t -> unit
 
 val validate_new_claim_run : t -> Claim.t -> unit
 

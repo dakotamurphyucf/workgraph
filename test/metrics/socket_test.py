@@ -45,9 +45,9 @@ class MetricsTest(unittest.TestCase):
                     value = response['data']
                     self.assertEqual(response['meta']['workspace_revision'], value['planning_commits'])
                     meters = value['planning_admission'] + value['storage_admission']
-                    self.assertEqual(len(meters), 14)
+                    self.assertEqual(len(meters), 15)
                     for meter in meters:
-                        self.assertEqual(int(meter['remaining']), int(meter['limit']) - int(meter['used']))
+                        self.assertEqual(int(meter['remaining']), max(0, int(meter['limit']) - int(meter['used'])))
                     return value, {m['name']: int(m['used']) for m in meters}
                 try:
                     start()

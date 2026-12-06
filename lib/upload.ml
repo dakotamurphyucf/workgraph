@@ -14,10 +14,11 @@ end
 
 type t =
   { directory : Eio.Fs.dir_ty Eio.Path.t
+  ; capacity : Admission.Profile.t
   ; mutable entries : Entry.t Id.Upload.Map.t
   }
 
-let create ~directory =
+let create_with_capacity ~capacity ~directory =
   Disk.ensure_directory directory;
   List.iter (Eio.Path.read_dir directory) ~f:(fun name ->
     match String.chop_suffix name ~suffix:".part" with
@@ -29,9 +30,10 @@ let create ~directory =
        | `Regular_file -> Eio.Path.unlink path
        | _ -> Json.fail Corrupt_store "invalid abandoned upload file"));
   Platform.sync_directory directory;
-  { directory; entries = Id.Upload.Map.empty }
+  { directory; capacity; entries = Id.Upload.Map.empty }
 ;;
 
+let create = create_with_capacity ~capacity:Admission.Profile.default
 let max_chunk_bytes = 256 * 1024
 let path t id = Eio.Path.(t.directory / (Id.Upload.to_string id ^ ".part"))
 
@@ -76,24 +78,20 @@ let begin_upload t ~id ~actor ~now_unix_ms ~size_bytes ~digest =
         Map.fold t.entries ~init:0 ~f:(fun ~key:_ ~data total ->
           total + data.Entry.size_bytes)
       in
-      if Map.length t.entries >= Admission.Limit.maximum Active_uploads
-      then
-        raise
-          (Json.Decode_error
-             (Admission.refusal
-                Active_uploads
-                ~used:(Map.length t.entries)
-                ~attempted:(Map.length t.entries + 1)
-                ~kind:Invalid_argument));
-      if reserved + size_bytes > Admission.Limit.maximum Reserved_upload_bytes
-      then
-        raise
-          (Json.Decode_error
-             (Admission.refusal
-                Reserved_upload_bytes
-                ~used:reserved
-                ~attempted:(reserved + size_bytes)
-                ~kind:Invalid_argument));
+      Admission.check
+        t.capacity
+        Active_uploads
+        ~used:(Map.length t.entries)
+        ~attempted:(Map.length t.entries + 1)
+        ~kind:Invalid_argument
+      |> Disk.unwrap;
+      Admission.check
+        t.capacity
+        Reserved_upload_bytes
+        ~used:reserved
+        ~attempted:(reserved + size_bytes)
+        ~kind:Invalid_argument
+      |> Disk.unwrap;
       Disk.ensure_directory t.directory;
       (match Eio.Path.kind ~follow:false (path t id) with
        | `Not_found -> ()
@@ -227,8 +225,10 @@ let list t ~now_unix_ms =
 let forget t ~id = t.entries <- Map.remove t.entries id
 
 let admission t =
-  [ Admission.create Active_uploads ~used:(Map.length t.entries) |> Disk.unwrap
+  [ Admission.create ~profile:t.capacity Active_uploads ~used:(Map.length t.entries)
+    |> Disk.unwrap
   ; Admission.create
+      ~profile:t.capacity
       Reserved_upload_bytes
       ~used:
         (Map.fold t.entries ~init:0 ~f:(fun ~key:_ ~data total ->

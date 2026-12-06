@@ -97,7 +97,7 @@ let%expect_test "history requests reject legacy forms, aliases and malformed con
     /part/kind: expected object
     /part/index: expected canonical decimal string in 0..99
     /after: unknown field
-    /anchor: expected canonical decimal string in 0..1000000
+    /anchor: expected canonical decimal string in 0..10000000
     /head: invalid blob digest/size (maximum 64MiB)
     |}]
 ;;
@@ -209,7 +209,7 @@ let%expect_test "complete family descriptors and payload cursors validate actual
     session.list fields=7
     history.get fields=3
     history.read fields=6
-    history.search fields=7
+    history.search fields=9
     history.payloads fields=4
     history.payload fields=6
     ok
@@ -226,7 +226,14 @@ let%expect_test
     let workspace = History_test.workspace in
     let execute method_ params key =
       let command =
-        unwrap (History_command.decode ~workspace ~actor ~method_ ~params ())
+        unwrap
+          (History_command.decode
+             ~durability:Durable
+             ~workspace
+             ~actor
+             ~method_
+             ~params
+             ())
       in
       unwrap
         (History_command.execute

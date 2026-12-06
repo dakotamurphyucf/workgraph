@@ -82,12 +82,12 @@ class ActivitySocketTest(unittest.TestCase):
                     self.assertEqual(json.loads(str(error.exception))["data"]["kind"], "Invalid_argument")
                     expanded = read("activity.since", after="1", max_bytes="1048576")
                     self.assertEqual(expanded["data"]["items"][0], rows[1])
-                    search = read("search.query", text="needle")
+                    search = read("search.query", text="needle", freshness="published")
                     sources = [row["source"] for row in search["data"]["items"]]
                     self.assertFalse(any(row["kind"] in {"ticket", "comment"} for row in sources))
                     self.assertTrue(all("id" not in row for row in sources))
                     self.assertTrue(any(row.get("project_id") == "p" for row in sources))
-                    facts = read("search.query", text="nullable", kinds=["fact"], target={"kind": "ticket", "ticket_id": "task"})["data"]["items"]
+                    facts = read("search.query", text="nullable", kinds=["fact"], target={"kind": "ticket", "ticket_id": "task"}, freshness="published")["data"]["items"]
                     self.assertEqual(facts[0]["source"]["scope"], {"kind": "ticket", "id": "task"})
                     self.assertEqual(facts[0]["source"]["key"], "nullable")
                     daemon.terminate()
@@ -95,7 +95,7 @@ class ActivitySocketTest(unittest.TestCase):
                     address.unlink(missing_ok=True)
                     daemon = start()
                     self.assertEqual(read("activity.since", max_bytes="1048576"), activity)
-                    self.assertEqual(read("search.query", text="needle"), search)
+                    self.assertEqual(read("search.query", text="needle", freshness="published"), search)
                 finally:
                     if daemon is not None and daemon.poll() is None:
                         daemon.terminate()

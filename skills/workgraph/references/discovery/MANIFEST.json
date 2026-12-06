@@ -1,6 +1,6 @@
 {
   "capability_count": 8,
-  "catalog_sha256": "da7ea68587481336eaa8e3005be86168595921211aaa41511d076ef42aede167",
+  "catalog_sha256": "3a6b8b74a58792bb06e3cf19c255cb9b7ce1d8593a2312db210c5f1df47e8dd5",
   "files": {
     "capability.administration.md": "7322be38b1f22bb2265450059aa7c32f85f27c6beff9ea16b946711946e335a4",
     "capability.communication.md": "7bee34b62420bc5925e59b563e6fb252971a39aee7b0af3053cc25bd98d660c3",
@@ -61,7 +61,7 @@
     "group.upload.md": "8feaa1fc5eac2768e2f46bdf99db6496d709aa185582f128a56b571695bde1a5",
     "group.usage.md": "3712b086e2bc6ac45b819a4a1fbe66d7c38b1bec0fa127107a0c0896b2127d8a",
     "group.validation.md": "e3bd20a508a6da2777298330fcdcf23567f24112d01934530ea20723521a30b6",
-    "group.workspace.md": "af27acbdbbdb4d1c11bf5af4a6d2e95bb3c997a149012432e1556a588e8ddff2",
+    "group.workspace.md": "653b0111ddf35b0d15d7cd0e68f3685938a0964e2443ab37b827ee2b5b552917",
     "index.md": "f8eab80209edb8539c65fc704508684c2671f31898c91d1e22fd1e714d914d96",
     "workflow.ask_question.md": "c449c142596d0ec677033cd9867802753bebf8556bf0bd96f2b0438e5ac94bdd",
     "workflow.backup_restore.md": "6bf0d2cd4a9ccb969c21307730361f258f1cac430cc697d5ca03bee011cd1ac6",

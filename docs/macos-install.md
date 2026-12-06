@@ -1,61 +1,48 @@
 # macOS ARM64 native installation
 
-Version 0.7.0 uses application API 0.7, workspace/export format 6 and history
-batch format 2. Upgrade by [migrating a supported 0.6.2-format workspace](migration.md)
-into a new root; this release does not rewrite an older installation in place.
-Resolve uncertain writes with the old executable first, preserve its stopped roots
-and exact journals, then use a fresh registry, socket, contexts and request directory.
-Install the matching client/daemon and replace the complete [agent skill](agent-skill.md).
-Earlier preview formats are not supported by the converter. See the
-[release notes](releases/v0.7.0.md) for changes and qualification limits.
-Release records identify exact source, artifacts and observed platform checks;
-installation instructions do not substitute for that evidence.
+Workgraph 0.9.0 uses application API 0.7, workspace/export format 8 and
+history batch format 2. Before replacing the old package, follow the [upgrade
+procedure](migration.md) to settle uncertain writes and back up your stopped
+registry and all registered workspace roots. The 0.9.0 daemon upgrades a format-6
+workspace on first open. The released 0.6.2 representation uses the offline
+converter. Install the matching [agent skill](agent-skill.md) and optional UI
+if used. [Release notes and verification scope](releases/v0.9.0.md)
 
-Use the [release notes](releases/v0.7.0.md) for features, breaking changes, upgrade
-steps and qualification limits. Use a matching 0.7.0 executable and guide.
+Read the exact macOS deployment target and tested OS from the matching
+qualification record. Developer ID signing, notarization and downloaded
+Gatekeeper launch need their own evidence.
 
-The macOS deployment target and tested OS must come from the final matching
-qualification JSON. Prior-release checks do not qualify the 0.7.0 executable.
-Developer ID signing, notarization and downloaded Gatekeeper launch require
-separate evidence; no such qualification is claimed here.
+## Install v0.9.0 preview
 
-## Install v0.7.0 preview
-
-This installation walkthrough targets **v0.7.0 preview**, application API **0.7**
-with workspace/export format **6**, history batch format **2** and matching bundled
-guide/API.
-Download its archive and qualification evidence from the
-[v0.7.0 release](https://github.com/dakotamurphyucf/workgraph/releases/tag/v0.7.0).
-Alternatively, use the [source build](../README.md#build-the-current-checkout-from-source)
-or the local archive procedure below. For existing data, follow the
-[migration procedure](migration.md) before switching
-to the new executable. Only the supported 0.6.2 workspace representation converts;
-older formats require their matching binary.
+When published, download the matching archive and qualification evidence from the
+[v0.9.0 release](https://github.com/dakotamurphyucf/workgraph/releases/tag/v0.9.0).
+For a candidate checkout, use the [source build](../README.md#build-the-current-checkout-from-source)
+or the local archive procedure below.
 
 The native archive is intended for Apple Silicon Macs. It contains the executable,
 complete offline guide and references, examples, dependency license texts and a
 file-hash manifest. Running the executable does not require opam or OCaml.
 Packaging does not publish release assets.
 
-Download the v0.7.0 preview archive and its checksums from the release, then
+Download the v0.9.0 preview archive and its checksums from the release, then
 verify the selected archive before extracting it. The release's `SHA256SUMS`
 also lists other assets, so select exactly this archive's entry:
 
 ```sh
 set -eu
-mkdir -p "$HOME/Downloads/workgraph-0.7.0"
-cd "$HOME/Downloads/workgraph-0.7.0" || exit
-WORKGRAPH_RELEASE="https://github.com/dakotamurphyucf/workgraph/releases/download/v0.7.0"
-curl -fLO "$WORKGRAPH_RELEASE/workgraph-0.7.0-macos-arm64.tar.gz"
+mkdir -p "$HOME/Downloads/workgraph-0.9.0"
+cd "$HOME/Downloads/workgraph-0.9.0" || exit
+WORKGRAPH_RELEASE="https://github.com/dakotamurphyucf/workgraph/releases/download/v0.9.0"
+curl -fLO "$WORKGRAPH_RELEASE/workgraph-0.9.0-macos-arm64.tar.gz"
 curl -fLO "$WORKGRAPH_RELEASE/SHA256SUMS"
-awk '$2 == "workgraph-0.7.0-macos-arm64.tar.gz" { print; count++ }
+awk '$2 == "workgraph-0.9.0-macos-arm64.tar.gz" { print; count++ }
      END { if (count != 1) exit 1 }' SHA256SUMS > macos.SHA256SUMS &&
   shasum -a 256 -c macos.SHA256SUMS &&
-  tar -xzf workgraph-0.7.0-macos-arm64.tar.gz &&
-  ./workgraph-0.7.0-macos-arm64/bin/workgraph --version
+  tar -xzf workgraph-0.9.0-macos-arm64.tar.gz &&
+  ./workgraph-0.9.0-macos-arm64/bin/workgraph --version
 ```
 
-The version must print `0.7.0`. Check the release's macOS qualification JSON
+The version must print `0.9.0`. Check the release's macOS qualification JSON
 and evidence archive for the source identity and actual macOS version tested.
 
 Keep the extracted directory together so relative guide links remain usable. Add

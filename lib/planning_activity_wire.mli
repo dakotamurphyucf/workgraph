@@ -19,6 +19,7 @@ module Change : sig
         ; attempt_id : Attempt.Id.t
         }
     | Ticket_recovered of Ticket_recovery.t
+    | Ticket_cold of Ticket_retention.Entry.t
     | Signal_receipt of External_condition.Repeat.t
     | Settings_changed of Workflow.Change.t
     | Workspace_updated of Planning_wire.Workspace_settings.t

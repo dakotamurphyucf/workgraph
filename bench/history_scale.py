@@ -1,8 +1,10 @@
 """Compare socket history reads against two daemons using a single retained journal.
 
 Use a fresh directory. The baseline creates the corpus. Every timed series
-opens it anew and runs the same queries. Derived indexes and the OS page cache
-may already be warm. Every full public response must match the baseline.
+opens it anew and runs the same queries. For a format-6 baseline and newer
+candidate, convert a separate copy before timing with --migrate-candidate.
+Derived indexes and the OS page cache may already be warm. Every full public
+response must match the baseline.
 """
 import argparse
 import base64
@@ -10,6 +12,7 @@ import hashlib
 import json
 from pathlib import Path
 import statistics
+import subprocess
 import tempfile
 import time
 
@@ -30,7 +33,8 @@ def seed(fixture, batches):
                                phase="completed", payload=content, searchable_text=content))
         fixture.ok("session.append", fixture.mutation(f"append-{batch}", session_id="events",
                                                        events=events))
-        heads.append(json.loads((fixture.workspace / "history/HEAD.json").read_bytes())["digest"])
+        session = fixture.ok("session.get", dict(workspace_id=WORKSPACE, session_id="events"))
+        heads.append(session["meta"]["history_capture"]["head"])
     return heads
 
 
@@ -64,14 +68,29 @@ def run(args):
     root = args.directory.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="wg-history-", dir="/tmp") as sockets:
-        fixture = Fixture(None, root, Path(sockets) / "s", "history")
+        baseline = Fixture(None, root, Path(sockets) / "s", "history")
+        candidate = baseline
         try:
-            fixture.start(args.baseline.resolve())
-            heads = seed(fixture, args.batches)
-            fixture.stop()
+            baseline.start(args.baseline.resolve())
+            heads = seed(baseline, args.batches)
+            baseline.stop()
+            if args.migrate_candidate:
+                destination = root / "candidate"
+                destination.mkdir(mode=0o700)
+                candidate = Fixture(None, destination, Path(sockets) / "c", "history-candidate")
+                report = subprocess.run(
+                    [str(args.candidate.resolve()), "migrate", "--from", "workspace-6",
+                     "--source", str(baseline.workspace), "--destination", str(candidate.workspace)],
+                    check=True, capture_output=True, text=True, timeout=180,
+                )
+                assert json.loads(report.stdout)["history_head"] == heads[-1]
+                candidate.start(args.candidate.resolve())
+                candidate.admin("workspace.register", root=str(candidate.workspace))
+                candidate.stop()
             expected = {}
             for label, binary in [("baseline", args.baseline), ("candidate", args.candidate),
                                   ("candidate", args.candidate), ("baseline", args.baseline)]:
+                fixture = baseline if label == "baseline" else candidate
                 start = time.monotonic()
                 fixture.start(binary.resolve())
                 print(json.dumps(dict(binary=label, stage="reopen", seconds=time.monotonic() - start)),
@@ -91,8 +110,11 @@ def run(args):
                                           digest=digest)), flush=True)
                 fixture.stop()
         finally:
-            fixture.stop()
-            fixture.log.close()
+            baseline.stop()
+            baseline.log.close()
+            if candidate is not baseline:
+                candidate.stop()
+                candidate.log.close()
 
 
 if __name__ == "__main__":
@@ -102,6 +124,8 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--batches", default=32, type=int, help="50 events per batch")
     parser.add_argument("--samples", default=5, type=int, help="first plus warm calls per series")
+    parser.add_argument("--migrate-candidate", action="store_true",
+                        help="convert a format-6 baseline to current storage in a separate candidate root")
     args = parser.parse_args()
     if args.batches < 13 or args.samples < 2:
         parser.error("use at least 13 batches and two samples")

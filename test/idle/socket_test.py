@@ -94,7 +94,7 @@ class Idle(unittest.TestCase):
 
     def test_empty_identities_leave_head_receipts_feed_and_bytes_unchanged_then_select(self):
         before = self.snapshot()
-        head = json.loads((self.workspace / "HEAD.json").read_text())["sequence"]
+        head = self.result("workspace.get")["meta"]["workspace_revision"]
         with concurrent.futures.ThreadPoolExecutor() as executor:
             waiting = executor.submit(self.result, "changes.wait", source="planning", after=head, timeout_ms="5000")
             for index in range(40):

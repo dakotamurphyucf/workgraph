@@ -9,10 +9,15 @@ let usage =
   workgraph help METHOD [--brief|--full] [--output json|text]
   workgraph schema [METHOD]
   workgraph fields METHOD
-  workgraph serve ABS_REGISTRY ABS_SOCKET
+  workgraph serve ABS_REGISTRY ABS_SOCKET [--promote-waiting-reads] [--individual-planning-writes | --group-planning-writes]
+    [--planning-group-max-writes N] [--planning-group-max-transaction-bytes BYTES]
+    [--planning-group-max-bytes BYTES] [--search-workers 1|2] [--history-durability buffered|durable]
   workgraph remote-stdio ABS_SSH_PROFILE
-  workgraph migrate --from 0.6.2 --source ABS_OLD_ROOT --destination ABS_NEW_ROOT
+  workgraph migrate --from (workspace-6|0.6.2) --source ABS_OLD_ROOT --destination ABS_NEW_ROOT
   workgraph migrate cleanup --stage ABS_STAGE --owner-token TOKEN
+  workgraph capacity defaults
+  workgraph capacity show --root ABS_ROOT
+  workgraph capacity set --root ABS_ROOT --profile ABS_PROFILE
   workgraph call ABS_SOCKET METHOD PARAMS_JSON
   workgraph request [ABS_SOCKET] METHOD [OPTIONS] [--FIELD VALUE ...]
   workgraph METHOD [ABS_SOCKET] [OPTIONS] [--FIELD VALUE ...]
@@ -60,6 +65,79 @@ Reissuing generates a new identity when journaling; retry preserves the saved
 operation. Only the explicit reservation wait helper creates bounded fresh attempts
 after definite contention. Ordinary requests never retry or create a workspace.
 |}
+;;
+
+let parse_serve_options arguments =
+  let parse_limit flag value =
+    match Json.decode (fun () -> Json.integer (Json.string value)) with
+    | Ok count when count > 0 -> count
+    | Ok _ | Error _ ->
+      Json.fail Invalid_argument (flag ^ " requires a positive decimal integer")
+  in
+  let rec collect options = function
+    | [] -> options
+    | flag :: rest ->
+      if Map.mem options flag
+      then Json.fail Invalid_argument ("repeated serve option " ^ flag);
+      (match flag with
+       | "--promote-waiting-reads"
+       | "--group-planning-writes"
+       | "--individual-planning-writes" ->
+         collect (Map.set options ~key:flag ~data:None) rest
+       | "--history-durability" ->
+         (match rest with
+          | (("durable" | "buffered") as mode) :: tail ->
+            collect (Map.set options ~key:flag ~data:(Some mode)) tail
+          | _ ->
+            Json.fail Invalid_argument "--history-durability requires buffered or durable")
+       | "--search-workers"
+       | "--planning-group-max-writes"
+       | "--planning-group-max-transaction-bytes"
+       | "--planning-group-max-bytes" ->
+         (match rest with
+          | [] -> Json.fail Invalid_argument (flag ^ " requires a value")
+          | value :: tail ->
+            collect
+              (Map.set
+                 options
+                 ~key:flag
+                 ~data:(Some (Int.to_string (parse_limit flag value))))
+              tail)
+       | _ -> Json.fail Invalid_argument ("unknown serve option " ^ flag))
+  in
+  let options = collect String.Map.empty arguments in
+  let promote_waiting_reads = Map.mem options "--promote-waiting-reads" in
+  let history_durability =
+    match Map.find options "--history-durability" |> Option.join with
+    | Some "durable" -> History_command.Durable
+    | _ -> Buffered
+  in
+  let options = Map.remove options "--history-durability" in
+  let limit flag = Option.map (Map.find options flag |> Option.join) ~f:Int.of_string in
+  let search_workers = Option.value (limit "--search-workers") ~default:1 in
+  if search_workers > 2 then Json.fail Invalid_argument "--search-workers must be 1 or 2";
+  let options = Map.remove options "--search-workers" in
+  let planning_group_limits =
+    if Map.mem options "--individual-planning-writes"
+    then (
+      if Map.mem options "--group-planning-writes"
+      then Json.fail Invalid_argument "conflicting planning write modes";
+      if Map.exists options ~f:Option.is_some
+      then
+        Json.fail
+          Invalid_argument
+          "group limits conflict with --individual-planning-writes";
+      None)
+    else
+      Planning_group_limits.create
+        ?max_members:(limit "--planning-group-max-writes")
+        ?max_transaction_bytes:(limit "--planning-group-max-transaction-bytes")
+        ?max_frame_bytes:(limit "--planning-group-max-bytes")
+        ()
+      |> Disk.unwrap
+      |> Option.some
+  in
+  promote_waiting_reads, planning_group_limits, search_workers, history_durability
 ;;
 
 type options =
@@ -254,7 +332,10 @@ let normalize_help arguments =
       | "--stdout"
       | "--stderr"
       | "--paginate"
-      | "--catalog" )
+      | "--catalog"
+      | "--promote-waiting-reads"
+      | "--group-planning-writes"
+      | "--individual-planning-writes" )
       :: rest -> help_flag rest
     | flag :: _ :: rest when String.is_prefix flag ~prefix:"--" -> help_flag rest
     | _ :: rest -> help_flag rest
@@ -281,7 +362,10 @@ let normalize_help arguments =
       | "--stdout"
       | "--stderr"
       | "--paginate"
-      | "--catalog" )
+      | "--catalog"
+      | "--promote-waiting-reads"
+      | "--group-planning-writes"
+      | "--individual-planning-writes" )
       :: rest -> reference_options rest
     | flag :: _ :: rest when String.is_prefix flag ~prefix:"--" -> reference_options rest
     | _ :: rest -> reference_options rest
@@ -667,7 +751,12 @@ let run ~env arguments =
            (Mutation_acknowledgement.of_response envelope ~method_:"ticket.claim_next"
             |> Disk.unwrap
             : Mutation_acknowledgement.t)
-       else Api_response.require_durable envelope |> Disk.unwrap
+       else (
+         let params = Protocol.Request.params request in
+         match Protocol.Request.method_ request with
+         | "session.append" ->
+           History_api.validate_append_acknowledgement ~params envelope |> Disk.unwrap
+         | _ -> Api_response.require_durable envelope |> Disk.unwrap)
      | Success _ | Failure _ -> ());
     if raw_download
     then (
@@ -859,6 +948,7 @@ let run ~env arguments =
         | "fields" :: _
         | "journal" :: _
         | "migrate" :: _
+        | ("capacity" | "capacity.defaults" | "capacity.show" | "capacity.set") :: _
         | ("journal.inspect" | "journal.list") :: _
         | [ ("init" | "bootstrap"); "--help" ]
         | ("evidence-show" | "evidence.show" | "evidence-clean" | "evidence.clean") :: _
@@ -1007,6 +1097,43 @@ let run ~env arguments =
           endpoint
           (if paths then "reservation.paths.acquire" else "reservation.acquire")
           (parse_options ~fs ~stdin:(Eio.Stdenv.stdin env) rest)
+      | [ "capacity"; "defaults" ] | [ "capacity.defaults" ] ->
+        Admission.Profile.default
+        |> Api_codec.encode Admission.Profile.codec
+        |> Disk.unwrap
+        |> Json.canonical
+        |> output;
+        0
+      | [ "capacity"; "show"; "--root"; root ] | [ "capacity.show"; "--root"; root ] ->
+        Store.read_capacity ~fs ~root
+        |> Disk.unwrap
+        |> Api_codec.encode Admission.Profile.codec
+        |> Disk.unwrap
+        |> Json.canonical
+        |> output;
+        0
+      | [ "capacity"; "set"; "--root"; root; "--profile"; file ]
+      | [ "capacity"; "set"; "--profile"; file; "--root"; root ]
+      | [ "capacity.set"; "--root"; root; "--profile"; file ]
+      | [ "capacity.set"; "--profile"; file; "--root"; root ] ->
+        Disk.absolute file;
+        let profile =
+          Disk.read_with_limit Eio.Path.(fs / file) ~max_bytes:16_384
+          |> Json.parse
+          |> Disk.unwrap
+          |> Api_codec.decode Admission.Profile.codec
+          |> Disk.unwrap
+        in
+        Eio.Switch.run (fun sw -> Store.set_capacity ~sw ~fs ~root profile |> Disk.unwrap);
+        Api_codec.encode Admission.Profile.codec profile
+        |> Disk.unwrap
+        |> Json.canonical
+        |> output;
+        0
+      | ("capacity" | "capacity.defaults" | "capacity.show" | "capacity.set") :: _ ->
+        Json.fail
+          Invalid_argument
+          "see workgraph help capacity for offline capacity options"
       | "migrate" :: rest ->
         let cleanup, rest =
           match rest with
@@ -1046,13 +1173,16 @@ let run ~env arguments =
             |> Disk.unwrap;
             Json.obj [ "cleaned", `True ])
           else (
-            if not (String.equal (required "--from") "0.6.2")
-            then
-              Json.fail
-                Unsupported_version
-                "migration supports only the released 0.6.2 source formats";
+            let format =
+              match required "--from" with
+              | "0.6.2" -> Migration.Release_062
+              | "workspace-6" -> Migration.Workspace_6
+              | _ ->
+                Json.fail Unsupported_version "use --from workspace-6 or --from 0.6.2"
+            in
             Eio.Switch.run (fun sw ->
-              Migration.run
+              Migration.from_format
+                ~format
                 ~sw
                 ~fs
                 ~random:(Eio.Stdenv.secure_random env)
@@ -1405,8 +1535,22 @@ let run ~env arguments =
         in
         output (if options.text then render_text value else Json.canonical value);
         0
-      | [ "serve"; registry; socket ] ->
-        Service.run ~env ~registry ~socket;
+      | "serve" :: registry :: socket :: flags ->
+        let ( promote_waiting_reads
+            , planning_group_limits
+            , search_workers
+            , history_durability )
+          =
+          parse_serve_options flags
+        in
+        Service.run_with_history_policy
+          ~history_durability
+          ~search_workers
+          ~planning_group_limits
+          ~promote_waiting_reads
+          ~env
+          ~registry
+          ~socket;
         0
       | [ "remote-stdio"; profile ] ->
         (match Remote_bridge.run ~env ~profile with

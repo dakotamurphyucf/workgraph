@@ -56,6 +56,13 @@ export interface SearchPage {
   readonly unindexed_events: Decimal;
   readonly unsearchable_events: Decimal;
   readonly omitted_for_budget: Decimal;
+  readonly cold_coverage?:
+    | {
+        readonly included: boolean;
+        readonly omitted_sessions: Decimal;
+        readonly omitted_events: Decimal;
+      }
+    | undefined;
 }
 export interface MetricSample {
   readonly name: string;

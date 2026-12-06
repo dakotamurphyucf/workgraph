@@ -26,7 +26,7 @@ class ConcurrentHistory(unittest.TestCase):
             root = Path(d)
             sock = root / "socket"
             with (root / "daemon.log").open("w+") as log:
-                daemon = subprocess.Popen([str(EXE), "serve", str(root / "registry"), str(sock)],
+                daemon = subprocess.Popen([str(EXE), "serve", str(root / "registry"), str(sock), "--history-durability", "durable"],
                                           stdout=log, stderr=log)
                 def call(method, **params):
                     return adapter.Workgraph(sock).call(method, params)

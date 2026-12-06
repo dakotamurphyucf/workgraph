@@ -211,7 +211,7 @@ Regenerate with `python3 tools/generate_api_reference.py --binary /absolute/work
 | [run.sessions](run.sessions.md) | advanced | read | List a run&#x27;s explicit and automatically attributed conversation sessions. |
 | [run.transition](run.transition.md) | advanced | mutation | Record a guarded run lifecycle transition without controlling its external process. |
 | [search.query](search.query.md) | core | read | Search captured planning entities and content with bounded results and coverage metadata. |
-| [session.append](session.append.md) | advanced | mutation | Append a validated batch of explicit conversation or tool events to a session. |
+| [session.append](session.append.md) | advanced | mutation | Append session events under the daemon history policy. Buffered acceptance precedes durable publication. |
 | [session.archive](session.archive.md) | advanced | mutation | Archive a conversation session while preserving retained events and payloads. |
 | [session.create](session.create.md) | advanced | mutation | Create a durable container for explicitly imported conversation and tool events. |
 | [session.get](session.get.md) | advanced | read | Read a session&#x27;s metadata and retained history head. |
@@ -303,5 +303,10 @@ Regenerate with `python3 tools/generate_api_reference.py --binary /absolute/work
 | [workspace.receipt](workspace.receipt.md) | advanced | read | Read a workspace-planning mutation&#x27;s exact durable saved receipt. |
 | [workspace.register](workspace.register.md) | advanced | mutation | Verify and register an existing portable workspace tree, then open it. |
 | [workspace.restore](workspace.restore.md) | advanced | mutation | Verify, copy and replay a complete export into a fresh root, registering the result closed. |
+| [workspace.retention_configure](workspace.retention_configure.md) | advanced | mutation | Set the archive destination, watermarks, age and retained items. |
+| [workspace.retention_preview](workspace.retention_preview.md) | advanced | read | Inspect eligible history and tickets, capacity and exclusions. |
+| [workspace.retention_run](workspace.retention_run.md) | advanced | mutation | Queue one bounded retention job and return its durable identity. |
+| [workspace.retention_status](workspace.retention_status.md) | advanced | read | Read the local retention policy and most recent job outcome. |
+| [workspace.ticket_archive](workspace.ticket_archive.md) | advanced | read | Read the verified cold projection of one archived ticket. |
 | [workspace.unregister](workspace.unregister.md) | advanced | mutation | Remove a closed workspace&#x27;s local registry association while leaving portable files intact. |
 | [workspace.update](workspace.update.md) | advanced | mutation | Update guarded workspace planning name, summary, description or instructions. |
