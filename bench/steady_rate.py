@@ -5,8 +5,9 @@ Outputs one JSON record after verifying the reads and the durable revision span.
 """
 
 import argparse
+import base64
 import asyncio
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import math
 import os
@@ -21,6 +22,73 @@ MIXES = {
     "80-20": ("context", "list", "context", "search", "writes"),
 }
 
+# Keep the same read distribution as 80-20 and vary only the durable write.
+MIXES["80-10-10"] = MIXES["80-20"] + (*MIXES["80-20"][:-1], "history")
+MIXES["80-20-history"] = (*MIXES["80-20"][:-1], "history")
+MIXES["planning-plus-history"] = MIXES["80-20"] * 2 + ("history",)
+SESSION_COUNT = 64
+
+
+def event_body(index):
+    return (f"Agent transcript event {index} ".encode() + b"observation " * 171)[:2048]
+
+
+async def append_history(rpc, session, index):
+    payload = {
+        "kind": "inline",
+        "bytes_base64": base64.b64encode(event_body(index)).decode(),
+    }
+    return await rpc.mutate(
+        "session.append",
+        "work",
+        f"append-{index}",
+        actor=session,
+        session_id=session,
+        events=[
+            dict(
+                client_id=f"event-{index}",
+                role="assistant",
+                kind="message",
+                phase="completed",
+                payload=payload,
+                searchable_text=payload,
+            )
+        ],
+    )
+
+
+async def verify_history(rpc, daemon, events):
+    # Reopen from disk, then check the actual bytes associated with every
+    # acknowledged event reference, including its position in its session.
+    await daemon.stop()
+    await daemon.start()
+    for session, expected in events.items():
+        workspace = {"workspace_id": "work"}
+        result = await rpc.call("session.get", workspace | {"session_id": session})
+        assert int(result["data"]["through"]) == len(expected)
+        assert sorted(expected) == list(range(1, len(expected) + 1))
+        for start in range(1, len(expected) + 1, 32):
+            refs = [
+                {"session_id": session, "sequence": str(i)}
+                for i in range(start, min(start + 32, len(expected) + 1))
+            ]
+            page = await rpc.call(
+                "history.payloads",
+                workspace
+                | {
+                    "event_refs": refs,
+                    "max_bytes": "1048576",
+                },
+            )
+            items = page["data"]["items"]
+            assert [item["event_ref"] for item in items] == refs
+            for item in items:
+                index = expected[int(item["event_ref"]["sequence"])]
+                assert not item["payload"]["has_more"]
+                assert base64.b64decode(
+                    item["payload"]["bytes_base64"], validate=True
+                ) == event_body(index)
+
 
 async def measure(binary, mode, rate, seconds, max_in_flight):
     with (
@@ -32,7 +100,7 @@ async def measure(binary, mode, rate, seconds, max_in_flight):
             str(root / "s"), 30, 0, SimpleNamespace(requests=sink), "steady"
         )
         daemon = scale.Daemon(
-            SimpleNamespace(executable=binary, rpc_timeout=30),
+            SimpleNamespace(executable=binary, rpc_timeout=300),
             rpc,
             root,
             sink,
@@ -56,6 +124,20 @@ async def measure(binary, mode, rate, seconds, max_in_flight):
                     ]
                 )
 
+            cycle = MIXES.get(mode, (mode,))
+            history = defaultdict(dict)
+            by_method = defaultdict(list)
+            if "history" in cycle:
+                for n in range(SESSION_COUNT):
+                    session = f"agent-{n}"
+                    await rpc.mutate(
+                        "session.create",
+                        "work",
+                        f"create-{n}",
+                        actor=session,
+                        session_id=session,
+                        title=session,
+                    )
             initial = await head()
             pending = set()
             revisions, timings, errors = [], [], []
@@ -67,10 +149,14 @@ async def measure(binary, mode, rate, seconds, max_in_flight):
 
             async def call(i, due):
                 began = clock()
-                cycle = MIXES.get(mode, (mode,))
                 method = cycle[i % len(cycle)]
                 # The 80/20 mix visits all tickets for each position in its cycle.
-                ticket_number = (i // len(cycle) if mode == "80-20" else i) % 1000
+                ticket_number = (
+                    i // len(cycle)
+                    if mode
+                    in ("80-20", "80-10-10", "80-20-history", "planning-plus-history")
+                    else i
+                ) % 1000
                 ticket = f"t-{ticket_number:04}"
                 try:
                     if method == "writes":
@@ -84,6 +170,15 @@ async def measure(binary, mode, rate, seconds, max_in_flight):
                         )
                         assert reply["meta"]["durable"] and reply["data"]["comment_id"]
                         revisions.append(int(reply["meta"]["workspace_revision"]))
+                    elif method == "history":
+                        session = f"agent-{(i // len(cycle)) % SESSION_COUNT}"
+                        reply = await append_history(rpc, session, i)
+                        assert reply["meta"]["durable"]
+                        (ref,) = reply["data"]["events"]
+                        assert ref["session_id"] == session
+                        sequence = int(ref["sequence"])
+                        assert sequence not in history[session]
+                        history[session][sequence] = i
                     elif method == "context":
                         reply = await rpc.call(
                             "ticket.context",
@@ -108,7 +203,9 @@ async def measure(binary, mode, rate, seconds, max_in_flight):
                             },
                         )
                         assert reply["data"]["items"]
-                    timings.append((due, began, clock()))
+                    done = clock()
+                    by_method[method].append(done - due)
+                    timings.append((due, began, done))
                     completed_by_method[method] += 1
                 except (
                     OSError,
@@ -138,6 +235,9 @@ async def measure(binary, mode, rate, seconds, max_in_flight):
             assert sorted(revisions) == list(range(initial + 1, final + 1))
             assert len(timings) + len(errors) + skipped == rate * seconds
 
+            if "history" in cycle:
+                await verify_history(rpc, daemon, history)
+
             def percentile(values, fraction):
                 return (
                     round(
@@ -166,6 +266,10 @@ async def measure(binary, mode, rate, seconds, max_in_flight):
                         completed=len(timings),
                         completed_by_method=completed_by_method,
                         rps=round(len(timings) / max(seconds, end - start), 2),
+                        recovered_history_events=sum(map(len, history.values())),
+                        method_p95_ms={
+                            k: percentile(v, 0.95) for k, v in by_method.items()
+                        },
                         errors=errors[:3],
                         error_count=len(errors),
                         skipped=skipped,

@@ -475,6 +475,38 @@ let%expect_test "opaque content identity matches inline and installed blobs" =
   [%expect {| 100 opaque byte identity cases passed |}]
 ;;
 
+let%expect_test "a repeated digest must agree on size before publication" =
+  with_store (fun _env _fs _root store ->
+    ignore (create store : Jsonaf.t);
+    let bytes = "abc" in
+    let wrong =
+      Session_event.Blob_ref.create ~digest:(Json.hash bytes) ~size_bytes:2 |> Disk.unwrap
+    in
+    let event =
+      Session_event.Input.create
+        ~client_id:"item"
+        ~role:"assistant"
+        ~kind:"message"
+        ~phase:"completed"
+        ~payload:(Session_event.Content.Inline bytes)
+        ~searchable_text:(Session_event.Content.Blob wrong)
+        ~attachments:[]
+        ()
+      |> Disk.unwrap
+    in
+    show (append store ~key:"invalid" [ event ]);
+    printf "events after rejection: %d\n" (count (current store));
+    show (append store ~key:"valid" [ input ~text:bytes "item" bytes ]);
+    printf "events after retry: %d\n" (count (current store)));
+  [%expect
+    {|
+    Corrupt_store
+    events after rejection: 0
+    ok
+    events after retry: 1
+    |}]
+;;
+
 let%expect_test "searchable blob must be complete UTF-8, bodies remain opaque" =
   with_store (fun _env fs root store ->
     ignore (create store : Jsonaf.t);

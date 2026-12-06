@@ -109,3 +109,18 @@ source order, snippets, byte offsets, pagination and visibility after edits
 and tombstones. Measure p95 during concurrent writes, index space, memory,
 rebuild time and latency for an unrelated read. A derived index must identify
 the exact revision it covers and use a complete fallback when behind.
+
+Time the proposed 200 µs target inside the engine, from a captured snapshot
+and query to verified hits and snippet offsets. Report socket latency and
+queue time separately. Test identifiers, punctuation, missing text, common
+terms, short queries and unordered terms. Measure the rank of a known relevant
+source and the number of searches an agent needs to retrieve it. Global scans,
+cold mappings, concurrent appends and compaction each need their own results.
+
+For a Rust prototype, GPUIO provides an existing OCaml 5 integration pattern
+with a pinned `ocaml-interop` dependency, a Cargo static archive and Dune
+linkage. A search worker can make one call per result page. Workgraph owns
+durable state. A derived index must publish the base and all visible changes
+at one captured head, mask older versions on replacement, and recover from
+its checkpoint using the journal. Include a test where a reader holds an old
+head across an edit, compaction and deletion. [GPUIO native bindings](https://github.com/dakotamurphyucf/gpuio/blob/ccb265219d6bce29f6d0584df3340feb51a9185c/rust/native/src/ffi.rs)

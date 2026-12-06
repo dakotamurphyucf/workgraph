@@ -503,7 +503,7 @@ let serve_with
     (* Reserve before enqueue can yield. After acceptance the dispatcher owns the
        reservation even if the requesting connection goes away. *)
     let pending_scope_changes = ref 0 in
-    let publishing_planning_write = ref false in
+    let publishing_write = ref false in
     (* The FIFO and this service-domain index refer to the same one-shot read.
        Only accepted queue entries are indexed. Admission and the stream bound
        still apply while a caller is waiting to enqueue. *)
@@ -604,9 +604,9 @@ let serve_with
       Eio.Condition.broadcast value.planning_changed
     in
     let during_publication f =
-      publishing_planning_write := true;
+      publishing_write := true;
       Exn.protect
-        ~finally:(fun () -> publishing_planning_write := false)
+        ~finally:(fun () -> publishing_write := false)
         ~f:(fun () -> await_publication (start_worker_job f))
     in
     let dispatch request =
@@ -1602,7 +1602,7 @@ let serve_with
                |> Disk.unwrap
                : Resource.Version.t));
           let response, published =
-            worker (fun () ->
+            during_publication (fun () ->
               Store.with_history value.store ~f:(fun journal ->
                 let before = Session_store.last_committed_head journal in
                 Result.map
@@ -2224,7 +2224,7 @@ let serve_with
         if (not !serving_request) || not (Int.equal !pending_scope_changes 0)
         then submit request
         else if
-          !publishing_planning_write
+          !publishing_write
           && !feed_slot_available
           && Option.is_none !reserved_feed
           && feed_due ()
@@ -2544,7 +2544,7 @@ let serve_with
                         Ok (Service_admission.snapshot ingress ~now:(now ())))
                       |> Disk.unwrap)
                   else if
-                    !publishing_planning_write
+                    !publishing_write
                     && Int.equal !pending_scope_changes 0
                     && reads_published_state method_
                   then

@@ -85,14 +85,14 @@ class PlanningDaemonTestCase(unittest.TestCase):
         self.group = False
         self.addCleanup(self.stop)
 
-    def start(self, action=None, *, second_fault=None):
+    def start(self, action=None, *, second_fault=None, history_publication=False):
         env = {**os.environ, "EIO_BACKEND": "posix"}
         if action:
             env.update(
                 LD_PRELOAD=str(SHIM),
                 WG_FAULT_ARM=str(self.arm),
                 WG_FAULT_ACTION=action,
-                WG_FAULT_MATCH=str(self.workspace),
+                WG_FAULT_MATCH=str(self.workspace / "history" if history_publication else self.workspace),
                 WG_FAULT_EXACT="1",
                 WG_FAULT_ERRNO=str(errno.EIO),
                 WG_FAULT_PHASE="directory_sync",
@@ -302,6 +302,32 @@ class ConcurrentCommitTest(PlanningDaemonTestCase):
         else:
             self.assert_committed_revision(receipt)
         self.kind(self.call("ticket.list", {"workspace_id": "demo", **continuation}), "Conflict")
+
+    def test_planning_read_finishes_during_history_publication(self):
+        self.seed(action="pause", history_publication=True)
+        self.ok("session.create", {**IDENTITY, "mutation_id": "create-session",
+                                   "session_id": "trace", "title": "Trace"})
+        expected = self.workspace_read("ticket.context", ticket_id="task")
+        params = {**IDENTITY, "mutation_id": "append", "session_id": "trace",
+                  "events": [{"client_id": "event", "role": "assistant", "kind": "message",
+                              "phase": "completed", "payload": {"kind": "inline", "bytes_base64": "aGk="}}]}
+        self.arm.touch()
+        with self.send("session.append", params, timeout=50) as writer:
+            try:
+                deadline = time.monotonic() + 10
+                while not self.fired.exists():
+                    self.assertLess(time.monotonic(), deadline, self.log.read_text())
+                    time.sleep(.01)
+                self.assertEqual(self.workspace_read("ticket.context", ticket_id="task"), expected)
+                self.assertEqual(select.select([writer], [], [], 0)[0], [])
+            finally:
+                self.release.touch()
+            receipt = self.result(response(writer))
+        self.assertTrue(receipt["meta"]["durable"])
+        self.stop()
+        self.start()
+        self.assertEqual(self.ok("session.append", params), receipt)
+        self.assertEqual(self.workspace_read("session.get", session_id="trace")["data"]["through"], "1")
 
     def test_reads_queued_after_workspace_close_observe_closed_scope(self):
         self.seed(action="pause")

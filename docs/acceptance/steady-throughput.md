@@ -85,6 +85,27 @@ Workgraph supplies local transactions, durable receipts, cursor-based observatio
 
 Horizontal scaling is a reasonable design for many independent workspaces. Aggregate usable capacity depends on the busiest shard, independent CPU and durable storage, and the extra writes and reads spent on cross-shard coordination. A shared disk, a central dispatcher receiving all queries or frequent cross-shard dependencies can dominate the fleet. Single-daemon rates do not predict linear cluster throughput or validate high availability. [Transaction and observation contracts](../extension-contracts.md) · [Remote access](../remote-cli.md)
 
+## Sustained traffic with agent transcripts
+
+The transcript fixture starts with 1,000 tickets and 2,000 comments. Its planning reads are 40% ticket context, 20% ticket lists and 20% workspace text search in the two 80%-read mixes. A transcript write appends one unique 2 KiB event to one of 64 sessions. The payload and searchable text have identical bytes, as when a harness records a message verbatim. The additive mix retains the original planning traffic and adds an append every ten planning calls.
+
+Throughput includes the durable response for each append. After the timed interval the harness restarts the daemon, reopens each session, verifies contiguous sequence numbers, and reads back the exact payload of every acknowledged event. Restart and verification are outside the reported latency. The benchmark exercises planning search during history ingestion. Finding words inside the growing transcript requires a separate history-search workload.
+
+Linux ARM64, three-CPU quota, 4 GiB RAM, local VM disk, 128 outstanding calls. Control was `877957a`. The candidate reuses verified blob identities within each history append and serves eligible planning reads while the storage owner publishes history. Each row is one independent trial. Every submitted request succeeded. Skips count scheduled arrivals the client could not issue at its concurrency bound.
+
+| Build | Mix | Offered/s | Seconds | Completed/s | Skips | p95 / p99, ms | Verified events after restart |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 80-20 | 500 | 180 | 500.00 | 0 | 5.84 / 8.18 | 0 |
+| Control | 80-10-10 | 500 | 60 | 499.97 | 0 | 7.95 / 70.85 | 3,000 |
+| Control | 80-20-history | 500 | 60 | 499.97 | 0 | 8.41 / 14.52 | 6,000 |
+| Candidate | 80-10-10 | 550 | 180 | 500.97 | 8,823 | 259.53 / 1625.72 | 9,082 |
+| Candidate | 80-20-history | 550 | 180 | 427.90 | 21,976 | 147.89 / 2957.15 | 15,773 |
+| Candidate | planning-plus-history | 550 | 60 | 549.94 | 0 | 7.64 / 10.47 | 3,000 |
+| Candidate | 80-10-10 | 500 | 180 | 466.13 | 6,096 | 6.76 / 2087.86 | 8,477 |
+| Control | 80-10-10 | 500 | 180 | 486.88 | 2,360 | 7.90 / 65.23 | 8,772 |
+
+At 500/s with 10% planning writes and 10% transcript writes for three minutes, ticket-context p95 fell from 6.57 to 3.72 ms, while workspace-search p95 rose from 3.91 ms to 2,084.93 ms. The candidate completed fewer scheduled arrivals. These runs establish a throughput and tail-latency concern. They cannot attribute it to either candidate change or establish a long-run ceiling. Keep the combined candidate under local review. Measure the two changes independently, including time waiting for the search slot, waiting for the dispatcher to capture a revision, and executing the actual search.
+
 ## Reproduce
 
 Build the daemon and run the benchmark with Python 3.11 or later. It prints offered and completed rates, p95 and p99 latency, p95 in each half, peak outstanding requests, scheduler lag, skipped arrivals, failures and drain time. Each run cleans up its own disposable workspace.
@@ -92,4 +113,7 @@ Build the daemon and run the benchmark with Python 3.11 or later. It prints offe
 ```sh
 python3 bench/steady_rate.py /absolute/path/to/workgraph 80-20 200 180
 python3 bench/steady_rate.py /absolute/path/to/workgraph 80-20 300 180 --max-in-flight 1024
+python3 bench/steady_rate.py /absolute/path/to/workgraph 80-10-10 500 180
+python3 bench/steady_rate.py /absolute/path/to/workgraph 80-20-history 550 180
+python3 bench/steady_rate.py /absolute/path/to/workgraph planning-plus-history 550 60
 ```

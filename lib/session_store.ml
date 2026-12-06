@@ -611,35 +611,29 @@ let get t ~session =
     (get_exn t session).metadata)
 ;;
 
-let verify_and_adopt_blob t ~synced ref_ =
-  verify_blob t ref_;
-  let digest = ref_.Session_event.Blob_ref.digest in
-  let name = "blobs/" ^ digest in
-  if not (Map.mem t.current.files name || Set.mem !synced digest)
-  then (
-    Disk.sync_existing (path t name);
-    Platform.sync_directory (path t "blobs");
-    synced := Set.add !synced digest)
-;;
-
-let install_content t ~synced = function
-  | Session_event.Content.Blob ref_ ->
-    verify_and_adopt_blob t ~synced ref_;
-    ref_
-  | Session_event.Content.Inline bytes ->
-    let digest = Json.hash bytes in
-    let ref_ =
-      Session_event.Blob_ref.create ~digest ~size_bytes:(String.length bytes)
-      |> Disk.unwrap
-    in
-    let destination = path t ("blobs/" ^ digest) in
-    (match Eio.Path.kind ~follow:false destination with
-     | `Not_found ->
-       Disk.write_new destination bytes;
-       synced := Set.add !synced digest
-     | `Regular_file -> verify_and_adopt_blob t ~synced ref_
+(* Verification is local to one append on the serialized storage owner. An
+   existing orphan may come from an interrupted write. Verify and synchronize
+   it before treating its name as durable. *)
+let install_blob t verified (ref_ : Session_event.Blob_ref.t) ~inline =
+  let digest = ref_.digest in
+  match Map.find !verified digest with
+  | Some size ->
+    if size <> ref_.size_bytes
+    then Json.fail Corrupt_store "inconsistent history blob size"
+  | None ->
+    let name = "blobs/" ^ digest in
+    let destination = path t name in
+    (match inline, Eio.Path.kind ~follow:false destination with
+     | Some bytes, `Not_found -> Disk.write_new destination bytes
+     | _, `Regular_file ->
+       verify_blob t ref_;
+       if not (Map.mem t.current.files name)
+       then (
+         Disk.sync_existing destination;
+         Platform.sync_directory (path t "blobs"))
+     | None, `Not_found -> verify_blob t ref_
      | _ -> Json.fail Corrupt_store "history blob destination is unsafe");
-    ref_
+    verified := Map.set !verified ~key:digest ~data:ref_.size_bytes
 ;;
 
 let commit t ~key ~request_hash ~change ~response =
@@ -809,7 +803,7 @@ let append t ~session ~actor ?run ?now_unix_ms ~inputs ~key ~request_hash () =
           let ref_ =
             Session.Event_ref.create ~session ~sequence:!upper_bound |> Disk.unwrap
           in
-          let preview =
+          let event =
             Session_event.commit input ~ref_ ~actor ~run ~install:(function
               | Session_event.Content.Inline bytes ->
                 Session_event.Blob_ref.create
@@ -818,25 +812,32 @@ let append t ~session ~actor ?run ?now_unix_ms ~inputs ~key ~request_hash () =
                 |> Disk.unwrap
               | Session_event.Content.Blob ref_ -> ref_)
           in
-          seen := Map.add_exn !seen ~key:id ~data:preview;
-          pending := (input, ref_) :: !pending);
-      let synced = ref String.Set.empty in
+          seen := Map.add_exn !seen ~key:id ~data:event;
+          pending := (input, event) :: !pending);
+      let verified = ref String.Map.empty in
+      let install content ref_ =
+        let inline =
+          match content with
+          | Session_event.Content.Inline bytes -> Some bytes
+          | Blob _ -> None
+        in
+        install_blob t verified ref_ ~inline
+      in
       let events =
-        List.rev_map !pending ~f:(fun (input, ref_) ->
+        List.rev_map !pending ~f:(fun (input, event) ->
           List.iter
-            (Session_event.attachments
-               (Map.find_exn !seen (Session_event.Input.client_id input)))
-            ~f:(verify_and_adopt_blob t ~synced);
-          let event =
-            Session_event.commit
-              input
-              ~ref_
-              ~actor
-              ~run
-              ~install:(install_content t ~synced)
-          in
-          Option.iter (Session_event.searchable_text event) ~f:(fun ref_ ->
-            History_text.validate (path t ("blobs/" ^ ref_.digest)) |> Disk.unwrap);
+            (Session_event.attachments event)
+            ~f:(install_blob t verified ~inline:None);
+          install (Session_event.Input.payload input) (Session_event.payload event);
+          Option.iter (Session_event.Input.searchable_text input) ~f:(fun content ->
+            let ref_ = Option.value_exn (Session_event.searchable_text event) in
+            install content ref_;
+            (* Input.create has already validated inline text. For references
+               only the stored bytes can establish UTF-8 validity. *)
+            match content with
+            | Inline _ -> ()
+            | Blob _ ->
+              History_text.validate (path t ("blobs/" ^ ref_.digest)) |> Disk.unwrap);
           event)
       in
       let refs =
