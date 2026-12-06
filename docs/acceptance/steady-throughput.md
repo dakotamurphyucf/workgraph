@@ -66,7 +66,7 @@ All issued requests succeeded in these rows. The daemon-load trial includes tran
 
 ## Where another optimization could help
 
-Planning already keeps the current state in memory and persists the changes. Recovery verifies and replays the committed transaction chain. Each transaction has its own immutable file and receipt. With grouped publication enabled, up to 16 already queued eligible writes in one workspace share the transaction-directory sync and the durable replacement of `HEAD.json`. Each new transaction file still gets its own file sync. Readers eligible for a published capture can use the last committed revision while the next one is being made durable. [Storage contract](../../lib/store.mli) · [File and directory writes](../../lib/disk.ml) · [Grouping and fault tests](grouped-planning-writes.md)
+Planning already keeps the current state in memory and persists the changes. Recovery verifies and replays the committed transaction chain. Each transaction has its own immutable file and receipt. With grouped publication enabled, up to 16 already queued eligible writes in one workspace share the transaction-directory syncs and the durable replacement of `HEAD.json`. Each new transaction file still gets its own file sync. Readers eligible for a published capture can use the last committed revision while the next one is being made durable. [Planning durability contract](../extension-contracts.md) · [On-disk layout](../operator-guide.md#runtime-layout) · [Grouping and fault tests](grouped-planning-writes.md)
 
 Two experiments address different costs.
 
