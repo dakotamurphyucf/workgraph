@@ -353,9 +353,8 @@ let apply_event t = function
           agent_runs))
     in
     let ticket = recovered_ticket in
-    { t with
+    { (put_ticket t ticket) with
       agent_runs
-    ; tickets = Map.set t.tickets ~key:ticket.id ~data:ticket
     ; ticket_recoveries =
         Map.set t.ticket_recoveries ~key:request.recovery_id ~data:recovery
     }
@@ -588,9 +587,8 @@ let apply_event t = function
                 "Claim exit lacks explicit automatic path cleanup";
               t.agent_runs)))
     in
-    { t with
+    { (put_ticket t ticket) with
       agent_runs
-    ; tickets = Map.set t.tickets ~key:ticket.id ~data:ticket
     ; ticket_keys = Map.set t.ticket_keys ~key:display_key ~data:ticket.id
     }
   | Comment_changed change ->

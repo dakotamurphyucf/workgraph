@@ -80,7 +80,19 @@ let can_group_write = function
   | _ -> false
 ;;
 
+(* Only the captured planning state and owned resource text cross to the search
+   domain. No worker may look up the live registry or touch the Store. *)
+type search_capture =
+  { state : State.t
+  ; resource_texts : Search.Text.t list
+  ; params : Jsonaf.t
+  }
+
 type message =
+  | Capture_search of
+      Service_admission.queued
+      * Jsonaf.t
+      * (search_capture, Problem.t) Result.t Eio.Promise.u
   | Request of
       Service_admission.queued option
       * Jsonaf.t
@@ -127,6 +139,10 @@ let serve_with
   let diagnostic text = Platform.write_diagnostic (Eio.Stdenv.stderr env) text in
   Disk.absolute registry;
   Eio.Switch.run (fun sw ->
+    let search_pool =
+      Eio.Executor_pool.create ~sw ~domain_count:1 (Eio.Stdenv.domain_mgr env)
+    in
+    let search_slot = Eio.Semaphore.make 1 in
     let jobs = Eio.Stream.create 16 in
     let worker_switch, worker_switch_resolver = Eio.Promise.create () in
     Eio.Fiber.fork ~sw (fun () ->
@@ -1529,23 +1545,6 @@ let serve_with
             ; ( "data"
               , Api_codec.encode Preflight_api.Response.codec prepared |> Disk.unwrap )
             ]
-        | "search.query" ->
-          let value = get_loaded (Json.text (get "workspace_id")) in
-          let resources = State.search_resources value.state ~params |> Disk.unwrap in
-          let resource_texts =
-            match resources with
-            | [] -> []
-            | _ :: _ ->
-              worker (fun () -> Store.extract_search_texts value.store ~resources)
-              |> Disk.unwrap
-          in
-          State.query_with_texts
-            ~now_unix_ms:observed_unix_ms
-            value.state
-            ~resource_texts
-            ~method_
-            ~params
-          |> Disk.unwrap
         | "run.heartbeat" ->
           Api_method.invoke Heartbeat_api.observe ~params ~f:(fun request ->
             let open Result.Let_syntax in
@@ -1957,10 +1956,30 @@ let serve_with
         in
         serving_request := true;
         (match message with
-         | Request (Some queued, _, _) -> Service_admission.dequeue ingress queued
+         | Capture_search (queued, _, _) | Request (Some queued, _, _) ->
+           Service_admission.dequeue ingress queued
          | Request (None, _, _)
          | Queued_ticket_read _ | History_finished _ | Export_finished _ -> ());
         (match message with
+         | Capture_search (_, request, resolver) ->
+           let capture =
+             Service_admission.with_dispatch ingress ~f:(fun () ->
+               Json.decode (fun () ->
+                 let _, params = validate_request request in
+                 let value = get_loaded (Json.text (Json.field params "workspace_id")) in
+                 let resources =
+                   State.search_resources value.state ~params |> Disk.unwrap
+                 in
+                 let resource_texts =
+                   match resources with
+                   | [] -> []
+                   | _ :: _ ->
+                     worker (fun () -> Store.extract_search_texts value.store ~resources)
+                     |> Disk.unwrap
+                 in
+                 { state = value.state; resource_texts; params }))
+           in
+           Eio.Promise.resolve resolver capture
          | Queued_ticket_read read -> read ()
          | Request (_, request, resolver)
            when List.mem
@@ -2141,6 +2160,33 @@ let serve_with
            Service_admission.dequeue ingress queued;
            Exn.reraise exn "enqueue request");
         Eio.Promise.await promise
+      in
+      let submit_search request =
+        (* Wait before capturing a revision so a burst cannot pin many old
+           snapshots. Writes and unrelated reads continue in the dispatcher. *)
+        let queued = Service_admission.enqueue ingress ~now:(now ()) in
+        (match Eio.Semaphore.acquire search_slot with
+         | () -> ()
+         | exception exn ->
+           Service_admission.dequeue ingress queued;
+           Exn.reraise exn "wait for planning search");
+        Exn.protect
+          ~finally:(fun () -> Eio.Semaphore.release search_slot)
+          ~f:(fun () ->
+            let p, u = Eio.Promise.create () in
+            (match Eio.Stream.add requests (Capture_search (queued, request, u)) with
+             | () -> ()
+             | exception exn ->
+               Service_admission.dequeue ingress queued;
+               Exn.reraise exn "enqueue planning search");
+            Result.bind (Eio.Promise.await p) ~f:(fun { state; resource_texts; params } ->
+              Service_admission.with_dispatch ingress ~f:(fun () ->
+                Eio.Executor_pool.submit_exn search_pool ~weight:1. (fun () ->
+                  State.query_with_texts
+                    state
+                    ~method_:"search.query"
+                    ~resource_texts
+                    ~params))))
       in
       let submit_ticket_read request =
         let promise, resolver = Eio.Promise.create () in
@@ -2489,6 +2535,8 @@ let serve_with
                          ignore (Eio.Flow.single_read flow (Cstruct.create 1) : int);
                          Error
                            (Problem.create Invalid_argument "one request per connection"))
+                  else if String.equal method_ "search.query"
+                  then submit_search request
                   else if String.equal method_ (Api_method.name Daemon_methods.load)
                   then
                     Json.decode (fun () ->

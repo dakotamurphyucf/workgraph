@@ -135,7 +135,7 @@ let search_resources t ~params =
         && searchable_text (Resource.get_version r ~revision:None).mime_type))
 ;;
 
-let search_documents t ~params ~resource_texts =
+let search_documents t ~params ~resource_texts ~text ~kinds =
   let target, scope = search_scope_filter t params in
   let resources = Map.data t.resources in
   let comment_targets =
@@ -150,7 +150,7 @@ let search_documents t ~params ~resource_texts =
   let doc source target revision fields =
     { Search.Document.source; target; revision; fields }
   in
-  let documents =
+  let before_comments =
     [ doc
         (Workspace t.workspace)
         Workspace
@@ -189,21 +189,22 @@ let search_documents t ~params ~resource_texts =
            ; "description", ticket.description
            ; "acceptance_criteria", ticket.acceptance_criteria
            ]))
-    @ Discussion.search_documents ?targets:comment_targets t.discussion
-    @ (Map.data t.handoffs
-       |> List.map ~f:(fun h ->
-         doc
-           (Handoff h.Handoff.ticket)
-           (Ticket h.ticket)
-           h.revision
-           [ "summary", h.summary
-           ; "objective", h.objective
-           ; "completed", h.completed
-           ; "decisions", h.decisions
-           ; "blockers", h.blockers
-           ; "next_steps", h.next_steps
-           ; "evidence", h.evidence
-           ]))
+  in
+  let after_comments =
+    (Map.data t.handoffs
+     |> List.map ~f:(fun h ->
+       doc
+         (Handoff h.Handoff.ticket)
+         (Ticket h.ticket)
+         h.revision
+         [ "summary", h.summary
+         ; "objective", h.objective
+         ; "completed", h.completed
+         ; "decisions", h.decisions
+         ; "blockers", h.blockers
+         ; "next_steps", h.next_steps
+         ; "evidence", h.evidence
+         ]))
     @ Facts.search_documents t.facts
     @ (resources
        |> List.map ~f:(fun r ->
@@ -245,5 +246,19 @@ let search_documents t ~params ~resource_texts =
              current.revision
              [ "text", text ]))
   in
-  List.filter documents ~f:(fun document -> scope document.Search.Document.target)
+  let scoped = List.filter ~f:(fun doc -> scope doc.Search.Document.target) in
+  let before = scoped before_comments
+  and after = scoped after_comments in
+  let comments, comment_count =
+    Discussion.search_candidates
+      t.discussion
+      ~targets:comment_targets
+      ~visible:scope
+      ~text
+      ~include_comments:
+        (Option.for_all kinds ~f:(fun values ->
+           List.mem values "comment" ~equal:String.equal))
+  in
+  (* Preserve the common source ordering so the matcher can skip sorting. *)
+  before @ comments @ after, List.length before + List.length after + comment_count
 ;;

@@ -476,10 +476,16 @@ module Response = struct
   let fit t ~workspace_revision ~max_bytes =
     (* Validate complete constructed views before dropping any page suffix. A
        hidden bad source value is a programming error, even if it would not fit. *)
-    ignore (data t : Jsonaf.t);
+    let complete = data t in
     Json.decode (fun () ->
       if workspace_revision < 0 || max_bytes < 4096 || max_bytes > 1048576
       then Json.fail Invalid_argument "invalid planning capture/budget";
+      let full, full_bytes =
+        Api_response.size_complete_planning_read
+          ~workspace_revision
+          ~data:complete
+          ~max_bytes
+      in
       let attempt ~text_cap ~item_cap =
         let omitted_fields = ref 0
         and omitted_items = ref 0
@@ -583,8 +589,7 @@ module Response = struct
           ~budget:(metadata 0)
       in
       let profiles =
-        [ Int.max_value, 100
-        ; 32768, 100
+        [ 32768, 100
         ; 16384, 100
         ; 8192, 100
         ; 4096, 50
@@ -605,6 +610,6 @@ module Response = struct
           let result, bytes = attempt ~text_cap ~item_cap in
           if bytes <= max_bytes then result else choose rest
       in
-      choose profiles)
+      if full_bytes <= max_bytes then full else choose profiles)
   ;;
 end

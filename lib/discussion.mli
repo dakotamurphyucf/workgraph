@@ -96,3 +96,14 @@ val to_json : t -> Jsonaf.t
 
 (** Current, live documents, optionally restricted to distinct indexed targets. *)
 val search_documents : ?targets:Entity_ref.t list -> t -> Search.Document.t list
+
+(** Scan current live comments in scope. The count includes lexical and kind
+    exclusions. A compact byte-pair signature can only rule out candidates;
+    callers must verify surviving bodies with the exact substring matcher. *)
+val search_candidates
+  :  t
+  -> targets:Entity_ref.t list option
+  -> visible:(Entity_ref.t -> bool)
+  -> text:string
+  -> include_comments:bool
+  -> Search.Document.t list * int

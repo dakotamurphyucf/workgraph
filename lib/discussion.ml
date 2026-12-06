@@ -87,6 +87,21 @@ module Change = struct
   [@@deriving sexp, jsonaf]
 end
 
+(* One immediate word per comment. Collisions only admit extra candidates.
+   ASCII folding matches String.Search_pattern's case-insensitive semantics. *)
+let text_signature text =
+  let folded i = Char.to_int (Char.lowercase text.[i]) in
+  let rec loop i previous bits =
+    if i = String.length text
+    then bits
+    else (
+      let current = folded i in
+      let bit = previous * 31 lxor current mod (Sys.int_size_in_bits - 1) in
+      loop (i + 1) current (bits lor (1 lsl bit)))
+  in
+  if String.is_empty text then 0 else loop 1 (folded 0) 0
+;;
+
 module Entry = struct
   type t =
     { id : Id.Comment.t
@@ -97,14 +112,25 @@ module Entry = struct
     ; author : Id.Actor.t
     ; created_at : string
     ; current : Version.t
+    ; signature : int
     ; previous : Version.t list
     }
+end
+
+module Target_comments = struct
+  type t =
+    { ids : Id.Comment.Set.t
+    ; live_count : int
+    ; signature : int
+    }
+
+  let empty = { ids = Id.Comment.Set.empty; live_count = 0; signature = 0 }
 end
 
 type t =
   { entries : Entry.t Id.Comment.Map.t
   ; serial : int
-  ; by_target : (Entity_ref.t, Id.Comment.Set.t, Entity_ref.comparator_witness) Map.t
+  ; by_target : (Entity_ref.t, Target_comments.t, Entity_ref.comparator_witness) Map.t
   }
 
 let empty =
@@ -181,6 +207,7 @@ let apply t change ~sequence =
       ; author = version.actor
       ; created_at = version.timestamp
       ; current = version
+      ; signature = text_signature version.body
       ; previous = []
       }
     | Revise { id; version } ->
@@ -197,14 +224,26 @@ let apply t change ~sequence =
         (Int.equal version.revision (old.current.revision + 1))
         Conflict
         "comment revision conflict";
-      { old with current = version; previous = old.current :: old.previous }
+      { old with
+        current = version
+      ; signature = text_signature version.body
+      ; previous = old.current :: old.previous
+      }
   in
   let by_target =
-    match change with
-    | Change.Create _ ->
-      Map.update t.by_target entry.target ~f:(fun ids ->
-        Set.add (Option.value ids ~default:Id.Comment.Set.empty) entry.id)
-    | Revise _ -> t.by_target
+    Map.update t.by_target entry.target ~f:(fun group ->
+      let group = Option.value group ~default:Target_comments.empty in
+      let ids, was_live =
+        match change with
+        | Change.Create _ -> Set.add group.ids entry.id, false
+        | Revise _ -> group.ids, not (List.hd_exn entry.previous).tombstone
+      in
+      { ids
+      ; live_count =
+          group.live_count + Bool.to_int (not version.tombstone) - Bool.to_int was_live
+          (* Stale bits after an edit can only produce extra candidates. *)
+      ; signature = group.signature lor entry.signature
+      })
   in
   { entries = Map.set t.entries ~key:entry.id ~data:entry
   ; serial = version.serial
@@ -244,7 +283,7 @@ let history t id =
 let entries_for_target t target =
   match Map.find t.by_target target with
   | None -> []
-  | Some ids -> Set.to_list ids |> List.map ~f:(find t)
+  | Some group -> Set.to_list group.ids |> List.map ~f:(find t)
 ;;
 
 let ids t = Map.to_sequence t.entries |> Sequence.map ~f:fst
@@ -286,18 +325,54 @@ let to_json t =
          ]))
 ;;
 
+let search_document (entry : Entry.t) =
+  { Search.Document.source = Comment entry.id
+  ; target = entry.target
+  ; revision = entry.current.revision
+  ; fields = [ "body", entry.current.body ]
+  }
+;;
+
+let search_candidates t ~targets ~visible ~text ~include_comments =
+  let signature = text_signature text in
+  let documents = ref []
+  and count = ref 0 in
+  let visit (entry : Entry.t) =
+    if (not entry.current.tombstone) && entry.signature land signature = signature
+    then documents := search_document entry :: !documents
+  in
+  let consider target (group : Target_comments.t) =
+    if group.live_count > 0 && visible target
+    then (
+      count := !count + group.live_count;
+      include_comments && group.signature land signature = signature)
+    else false
+  in
+  let visit_group (group : Target_comments.t) =
+    Set.iter group.ids ~f:(fun id -> visit (find t id))
+  in
+  (match targets with
+   | Some targets ->
+     List.iter targets ~f:(fun target ->
+       Option.iter (Map.find t.by_target target) ~f:(fun group ->
+         if consider target group then visit_group group))
+   | None ->
+     let groups =
+       Map.fold t.by_target ~init:[] ~f:(fun ~key ~data acc ->
+         if consider key data then data :: acc else acc)
+     in
+     (* If every group qualifies, one in-order walk avoids per-ID map lookups
+        and gives the matcher already sorted input. *)
+     if List.length groups = Map.length t.by_target
+     then Map.iter t.entries ~f:visit
+     else List.iter groups ~f:visit_group);
+  List.rev !documents, !count
+;;
+
 let search_documents ?targets t =
   (match targets with
    | None -> Map.data t.entries
    | Some targets -> List.concat_map targets ~f:(entries_for_target t))
   |> List.filter_map ~f:(fun entry ->
-    if entry.Entry.current.tombstone
-    then None
-    else
-      Some
-        { Search.Document.source = Comment entry.id
-        ; target = entry.target
-        ; revision = entry.current.revision
-        ; fields = [ "body", entry.current.body ]
-        })
+    if entry.Entry.current.tombstone then None else Some (search_document entry))
 ;;

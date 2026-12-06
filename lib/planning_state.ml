@@ -261,6 +261,7 @@ type t =
   ; projects : Project.t Id.Project.Map.t
   ; milestones : Milestone.t Id.Milestone.Map.t
   ; tickets : Ticket.t Id.Ticket.Map.t
+  ; children_by_parent : Id.Ticket.Set.t Id.Ticket.Map.t
   ; ticket_keys : Id.Ticket.t String.Map.t
   ; ticket_recoveries : Ticket_recovery.t Coordination_id.Recovery.Map.t
   ; discussion : Discussion.t
@@ -345,6 +346,7 @@ let empty ~workspace ~name =
       ; projects = Id.Project.Map.empty
       ; milestones = Id.Milestone.Map.empty
       ; tickets = Id.Ticket.Map.empty
+      ; children_by_parent = Id.Ticket.Map.empty
       ; ticket_keys = String.Map.empty
       ; ticket_recoveries = Coordination_id.Recovery.Map.empty
       ; discussion = Discussion.empty
@@ -888,14 +890,41 @@ let compare_ready a b =
 
 let sort_ready tickets = List.sort tickets ~compare:compare_ready
 
+let put_ticket t (ticket : Ticket.t) =
+  let previous = Option.bind (Map.find t.tickets ticket.id) ~f:(fun old -> old.parent) in
+  let children_by_parent =
+    if Option.equal Id.Ticket.equal previous ticket.parent
+    then t.children_by_parent
+    else (
+      let removed =
+        Option.value_map previous ~default:t.children_by_parent ~f:(fun parent ->
+          Map.change
+            t.children_by_parent
+            parent
+            ~f:
+              (Option.bind ~f:(fun ids ->
+                 let remaining = Set.remove ids ticket.id in
+                 Option.some_if (not (Set.is_empty remaining)) remaining)))
+      in
+      Option.value_map ticket.parent ~default:removed ~f:(fun parent ->
+        Map.update removed parent ~f:(fun ids ->
+          Set.add (Option.value ids ~default:Id.Ticket.Set.empty) ticket.id)))
+  in
+  { t with tickets = Map.set t.tickets ~key:ticket.id ~data:ticket; children_by_parent }
+;;
+
+let children t parent =
+  Option.value_map (Map.find t.children_by_parent parent) ~default:[] ~f:(fun ids ->
+    List.map (Set.to_list ids) ~f:(find_ticket t))
+;;
+
 let unfinished_children t (ticket : Ticket.t) =
-  Map.data t.tickets
+  children t ticket.id
   |> List.filter ~f:(fun child ->
-    Option.value_map child.Ticket.parent ~default:false ~f:(Id.Ticket.equal ticket.id)
-    && not
-         (Hierarchy_policy.Child_completion.satisfied
-            (hierarchy_policy t ticket.id).child_completion
-            ~status:child.status))
+    not
+      (Hierarchy_policy.Child_completion.satisfied
+         (hierarchy_policy t ticket.id).child_completion
+         ~status:child.status))
 ;;
 
 let completion_problem t (ticket : Ticket.t) =

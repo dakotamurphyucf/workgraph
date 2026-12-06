@@ -1,7 +1,7 @@
 (executable
  (name query_bench)
  (modules query_bench)
- (libraries workgraph core eio_main)
+ (libraries workgraph core eio_main mtime digestif)
  (preprocess
   (pps ppx_jane)))
 

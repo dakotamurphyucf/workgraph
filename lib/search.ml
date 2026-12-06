@@ -196,6 +196,13 @@ let typed_matches documents ~text ~kinds ~offset ~limit : Results.t =
           (Option.for_all kinds ~f:(fun kinds ->
              List.mem kinds (Source.kind document.Document.source) ~equal:String.equal))
       then items, total
+      else if total < offset || total - offset >= limit
+      then (
+        let found =
+          List.exists document.fields ~f:(fun (_, field_text) ->
+            Option.is_some (Pattern.index needle ~in_:field_text))
+        in
+        items, total + Bool.to_int found)
       else (
         let matches =
           List.filter_map document.fields ~f:(fun (field, text) ->
@@ -204,8 +211,6 @@ let typed_matches documents ~text ~kinds ~offset ~limit : Results.t =
         in
         if List.is_empty matches
         then items, total
-        else if total < offset || total - offset >= limit
-        then items, total + 1
         else (
           let matches =
             List.map matches ~f:(fun (field, text, position) ->

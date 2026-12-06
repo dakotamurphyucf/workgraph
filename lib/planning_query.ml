@@ -385,7 +385,9 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
       | Search { text; project_id = _; target = _; kinds = _ } ->
         let module Wire = Planning_context_wire.Search in
         let kinds = search_kinds params in
-        let documents = search_documents t ~params ~resource_texts in
+        let documents, sources_scanned =
+          search_documents t ~params ~resource_texts ~text ~kinds
+        in
         let matches =
           Search.typed_matches
             documents
@@ -508,7 +510,7 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
           { results
           ; unindexed_resources = page omitted
           ; index_revision = t.revision
-          ; sources_scanned = List.length documents
+          ; sources_scanned
           ; coverage =
               { current_revisions_only = true
               ; eligible_text_resources = List.length eligible
@@ -660,11 +662,7 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
                         (Agent_run.external_conditions t.agent_runs))
           ; parent =
               Option.map ticket.parent ~f:(fun id -> ticket_view (find_ticket t id))
-          ; children =
-              Map.data t.tickets
-              |> List.filter ~f:(fun child ->
-                Option.exists child.Ticket.parent ~f:(Id.Ticket.equal id))
-              |> map_page ~f:ticket_view
+          ; children = children t id |> map_page ~f:ticket_view
           ; blocker_ticket_ids = blockers t ticket
           ; handoff = Option.map handoff ~f:handoff_view
           ; updates =
@@ -675,15 +673,16 @@ let rich_query ?now_unix_ms t ~resource_texts ~params ~request =
               |> List.rev
               |> List.filter ~f:(fun event ->
                 Json.integer (Json.field event "revision") > after
-                && not
-                     (List.for_all
-                        (Json.list (Json.field event "changes"))
-                        ~f:(fun change ->
-                          match Event.t_of_jsonaf change, handoff with
-                          | Handoff_put value, Some current ->
-                            Id.Ticket.equal value.ticket id
-                            && Int.equal value.revision current.revision
-                          | _ -> false)))
+                && Option.for_all handoff ~f:(fun current ->
+                  not
+                    (List.for_all
+                       (Json.list (Json.field event "changes"))
+                       ~f:(fun change ->
+                         match Event.t_of_jsonaf change with
+                         | Handoff_put value ->
+                           Id.Ticket.equal value.ticket id
+                           && Int.equal value.revision current.revision
+                         | _ -> false))))
               |> map_page ~f:event_summary
           }
       | Ticket_list filter | Ticket_ready { filter; _ } ->
@@ -831,11 +830,9 @@ let query_with_texts ?now_unix_ms t ~resource_texts ~method_ ~params =
          let request =
            Planning_context_api.Query.decode ~method_ ~params:unscoped |> unwrap_domain
          in
-         let result =
-           rich_query ?now_unix_ms t ~resource_texts ~params ~request |> unwrap_domain
-         in
-         Planning_context_api.validate_result ~method_ (Json.field result "data");
-         result))
+         (* Response.fit validates both the complete typed data and any shortened
+            result with the method's codec. The transport checks its envelope. *)
+         rich_query ?now_unix_ms t ~resource_texts ~params ~request |> unwrap_domain))
   | Some _ ->
     Json.decode (fun () ->
       let unscoped =

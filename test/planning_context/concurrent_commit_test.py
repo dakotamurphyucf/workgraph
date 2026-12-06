@@ -324,7 +324,11 @@ class ConcurrentCommitTest(PlanningDaemonTestCase):
                     "changes.read", {"workspace_id": "demo"}, timeout=50,
                 ))
                 self.wait_for_queue_depth(3)
-                self.assertEqual(select.select([writer, closer, reader], [], [], 0)[0], [])
+                search = sockets.enter_context(self.send(
+                    "search.query", {"workspace_id": "demo", "text": "Updated"}, timeout=50,
+                ))
+                self.wait_for_queue_depth(4)
+                self.assertEqual(select.select([writer, closer, reader, search], [], [], 0)[0], [])
             finally:
                 self.release.touch()
             committed = response(writer)
@@ -333,10 +337,14 @@ class ConcurrentCommitTest(PlanningDaemonTestCase):
             self.assertIn("result", closed, closed)
             self.kind(response(reader), "Workspace_closed")
             self.kind(response(feed), "Workspace_closed")
+            self.kind(response(search), "Workspace_closed")
         for method, params in READS:
             self.kind(self.call(method, {"workspace_id": "demo", **params}), "Workspace_closed")
         self.ok("workspace.open", {**IDENTITY, "mutation_id": "reopen"})
         self.assert_committed_revision(committed["result"])
+        found = self.workspace_read("search.query", text="Updated")
+        self.assertEqual(found["meta"]["workspace_revision"], committed["result"]["meta"]["workspace_revision"])
+        self.assertTrue(found["data"]["items"])
 
     def check_feed_window(self, first_method):
         self.seed(action="pause")

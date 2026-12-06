@@ -201,6 +201,7 @@ type t =
   ; projects : Project.t Id.Project.Map.t
   ; milestones : Milestone.t Id.Milestone.Map.t
   ; tickets : Ticket.t Id.Ticket.Map.t
+  ; children_by_parent : Id.Ticket.Set.t Id.Ticket.Map.t
   ; ticket_keys : Id.Ticket.t String.Map.t
   ; ticket_recoveries : Ticket_recovery.t Coordination_id.Recovery.Map.t
   ; discussion : Discussion.t
@@ -327,6 +328,13 @@ val eligibility_reasons
 val ready : ?run:Id.Run.t -> ?now_unix_ms:int64 -> t -> Ticket.t -> bool
 val readiness : ?run:Id.Run.t -> ?now_unix_ms:int64 -> t -> Ticket.t -> Jsonaf.t
 val sort_ready : Ticket.t list -> Ticket.t list
+
+(** Direct children in ticket ID order, from this revision. *)
+val children : t -> Id.Ticket.t -> Ticket.t list
+
+(** Replace the ticket and maintain its reverse parent index during preparation and replay. *)
+val put_ticket : t -> Ticket.t -> t
+
 val unfinished_children : t -> Ticket.t -> Ticket.t list
 
 module Allocation_capture : sig
