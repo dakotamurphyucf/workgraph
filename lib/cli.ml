@@ -9,7 +9,7 @@ let usage =
   workgraph help METHOD [--brief|--full] [--output json|text]
   workgraph schema [METHOD]
   workgraph fields METHOD
-  workgraph serve ABS_REGISTRY ABS_SOCKET
+  workgraph serve ABS_REGISTRY ABS_SOCKET [--promote-waiting-reads]
   workgraph remote-stdio ABS_SSH_PROFILE
   workgraph migrate --from 0.6.2 --source ABS_OLD_ROOT --destination ABS_NEW_ROOT
   workgraph migrate cleanup --stage ABS_STAGE --owner-token TOKEN
@@ -1404,6 +1404,13 @@ let run ~env arguments =
           |> Disk.unwrap
         in
         output (if options.text then render_text value else Json.canonical value);
+        0
+      | [ "serve"; registry; socket; "--promote-waiting-reads" ] ->
+        Service.run_with_read_scheduling
+          ~promote_waiting_reads:true
+          ~env
+          ~registry
+          ~socket;
         0
       | [ "serve"; registry; socket ] ->
         Service.run ~env ~registry ~socket;

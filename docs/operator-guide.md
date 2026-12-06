@@ -187,3 +187,16 @@ format changes and recovery guarantees, the [API reference](api.md#storage-and-o
 for admission limits, and [validation](validation.md) for executed checks and
 platform coverage. There is no checkpoint/compaction feature or actual hardware
 power-loss qualification.
+
+### Queued reads on write-heavy workspaces
+
+To prioritize an old ticket context or list request while a durable write
+is still syncing, start the daemon with the following option.
+
+```sh
+workgraph serve "$REGISTRY" "$SOCKET" --promote-waiting-reads
+```
+
+This opt-in policy improved ticket tail
+latency in Linux VM trials and had mixed results on macOS. Compare ticket and
+write p95 on your host before adopting it. [Behavior and measurements](acceptance/queued-ticket-reads.md)

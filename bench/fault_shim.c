@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 static const char *arm_path, *match_path, *phase_name, *when_name, *action_name;
-static int error_number, exact_path, occurrence;
+static int error_number, exact_path, occurrence, pause_twice;
 static atomic_int fired, hits;
 
 __attribute__((constructor)) static void initialize(void) {
@@ -30,6 +30,7 @@ __attribute__((constructor)) static void initialize(void) {
   phase_name = getenv("WG_FAULT_PHASE");
   when_name = getenv("WG_FAULT_WHEN");
   action_name = getenv("WG_FAULT_ACTION");
+  pause_twice = action_name && !strcmp(action_name, "pause-twice");
   const char *error = getenv("WG_FAULT_ERRNO");
   error_number = error ? atoi(error) : EIO;
   exact_path = getenv("WG_FAULT_EXACT") != NULL;
@@ -57,9 +58,9 @@ static int at_path(int fd, const char *name, char *result) {
   return snprintf(result, PATH_MAX, "%s/%s", base, name) < PATH_MAX;
 }
 
-static void wait_for_release(void) {
+static void wait_for_release(int second) {
   char path[PATH_MAX];
-  if (snprintf(path, sizeof path, "%s.release", arm_path) >= (int)sizeof path)
+  if (snprintf(path, sizeof path, "%s%s.release", arm_path, second ? ".second" : "") >= (int)sizeof path)
     _exit(89);
   const struct timespec interval = { .tv_nsec = 10000000 };
   for (int attempt = 0; attempt < 6000; ++attempt) {
@@ -73,32 +74,34 @@ static void wait_for_release(void) {
 static int inject(const char *phase, const char *path, const char *when) {
   int saved_errno = errno;
   if (!arm_path || !match_path || !phase_name || !when_name ||
-      atomic_load(&fired) || strcmp(phase_name, phase) || strcmp(when_name, when) ||
+      (!pause_twice && atomic_load(&fired)) || strcmp(phase_name, phase) || strcmp(when_name, when) ||
       (exact_path ? strcmp(path, match_path) != 0 : strstr(path, match_path) == NULL) ||
       access(arm_path, F_OK) != 0) {
     errno = saved_errno;
     return 0;
   }
-  if (atomic_fetch_add(&hits, 1) + 1 != occurrence) {
+  int hit = atomic_fetch_add(&hits, 1) + 1;
+  int second = pause_twice && hit == 2 * occurrence;
+  if (hit != occurrence && !second) {
     errno = saved_errno;
     return 0;
   }
   int expected = 0;
-  if (!atomic_compare_exchange_strong(&fired, &expected, 1)) {
+  if (!second && !atomic_compare_exchange_strong(&fired, &expected, 1)) {
     errno = saved_errno;
     return 0;
   }
   char marker[PATH_MAX];
-  if (snprintf(marker, sizeof marker, "%s.fired", arm_path) >= (int)sizeof marker)
+  if (snprintf(marker, sizeof marker, "%s%s.fired", arm_path, second ? ".second" : "") >= (int)sizeof marker)
     _exit(87);
   int fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
   if (fd < 0) _exit(88);
   close(fd);
   if (action_name && !strcmp(action_name, "exit")) _exit(86);
   if (action_name &&
-      (!strcmp(action_name, "pause") || !strcmp(action_name, "pause-error"))) {
-    wait_for_release();
-    if (!strcmp(action_name, "pause")) {
+      (pause_twice || !strcmp(action_name, "pause") || !strcmp(action_name, "pause-error"))) {
+    wait_for_release(second);
+    if (pause_twice || !strcmp(action_name, "pause")) {
       errno = saved_errno;
       return 0;
     }

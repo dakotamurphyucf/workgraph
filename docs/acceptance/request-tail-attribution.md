@@ -122,7 +122,8 @@ estimate.
    updates using the existing transaction API when one caller owns those
    changes. For independent writers, evaluate grouped durability separately
    with per-request ordering, exact receipts, fencing and crash tests. Any
-   improvement depends on preserving the durability contract.
+   improvement depends on preserving the durability contract. See
+   [Batching related planning writes](transaction-batching.md).
 3. **Address connection churn for bursty clients.** Compare staggered arrivals
    against a synchronized burst at the same offered rate. Then trial bounded
    connection reuse for native daemon RPCs. This benchmark's native sockets
@@ -136,3 +137,10 @@ estimate.
 
 The workload definitions and earlier uninstrumented performance comparisons
 are in [Concurrent planning reads](concurrent-planning-reads.md).
+
+## Follow-up results
+
+- [Queued ticket reads](queued-ticket-reads.md) documents the optional daemon switch, ordering tests and comparative tails.
+- [Transaction batching](transaction-batching.md) compares caller-owned batches and explores grouped publication for independent callers.
+- [Native connection churn](native-connection-churn.md) compares synchronized and staggered arrivals, bounded fresh sockets and an experimental reuse protocol.
+- [Planning search dispatch](planning-search-dispatch.md) covers resource selection and the measured effects of moving search out of the queue.

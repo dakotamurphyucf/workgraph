@@ -71,6 +71,7 @@ class ConcurrentCommitTest(unittest.TestCase):
         self.release = self.root / "arm.release"
         self.log = self.root / "daemon.log"
         self.daemon = None
+        self.promote = False
         self.addCleanup(self.stop)
 
     def start(self, action=None):
@@ -91,7 +92,8 @@ class ConcurrentCommitTest(unittest.TestCase):
             )
         with self.log.open("ab") as log:
             self.daemon = subprocess.Popen(
-                [str(EXE), "serve", str(self.root / "registry"), str(self.address)],
+                [str(EXE), "serve", str(self.root / "registry"), str(self.address),
+                 *(["--promote-waiting-reads"] if self.promote else [])],
                 env=env, stdout=log, stderr=log,
             )
         deadline = time.monotonic() + 10
@@ -299,6 +301,58 @@ class ConcurrentCommitTest(unittest.TestCase):
             self.kind(self.call(method, {"workspace_id": "demo", **params}), "Workspace_closed")
         self.ok("workspace.open", {**IDENTITY, "mutation_id": "reopen"})
         self.assert_committed_revision(committed["result"])
+
+    def check_waiting_read(self, promote):
+        self.promote = promote
+        self.seed(action="pause-twice")
+        self.arm.touch()
+        second_release = self.root / "arm.second.release"
+        with ExitStack() as sockets:
+            def send(method, params):
+                return sockets.enter_context(self.send(method, params, timeout=50))
+
+            first = send("transaction.apply", {**IDENTITY, "operations": OPERATIONS})
+            self.wait_for_publish_boundary()
+            # The unrelated scope change forces the readers into FIFO during
+            # the first commit. It finishes before the second commit starts.
+            try:
+                scope = send("workspace.create", {
+                    **IDENTITY, "workspace_id": "other", "mutation_id": "other",
+                    "name": "Other workspace", "root": str(self.root / "other"),
+                })
+                self.wait_for_queue_depth(1)
+                second = send("comment.add", {
+                    **IDENTITY, "mutation_id": "second", "comment_id": "second",
+                    "target": TARGET, "body": "Second comment",
+                })
+                self.wait_for_queue_depth(2)
+                readers = []
+                for offset in range(2):
+                    readers.append(send("ticket.list", {"workspace_id": "demo"}))
+                    self.wait_for_queue_depth(3 + offset)
+                time.sleep(.15)  # Make both reads older than the promotion threshold.
+                self.release.touch()
+                deadline = time.monotonic() + 10
+                while not (self.root / "arm.second.fired").exists():
+                    self.assertLess(time.monotonic(), deadline, "second commit did not park")
+                    time.sleep(.01)
+                self.assertIn("result", response(first))
+                self.assertIn("result", response(scope))
+                if promote:
+                    self.assertEqual(response(readers.pop(0))["result"]["meta"]["workspace_revision"], "2")
+                self.assertEqual(select.select([second, *readers], [], [], .05)[0], [])
+            finally:
+                self.release.touch()
+                second_release.touch()
+            self.assertEqual(response(second)["result"]["meta"]["workspace_revision"], "3")
+            for reader in readers:
+                self.assertEqual(response(reader)["result"]["meta"]["workspace_revision"], "3")
+
+    def test_promotes_only_one_old_read_during_next_commit(self):
+        self.check_waiting_read(promote=True)
+
+    def test_default_fifo_leaves_queued_reads_in_order(self):
+        self.check_waiting_read(promote=False)
 
     def test_reads_complete_before_sync_and_see_new_revision_after_ack(self):
         self.check_interleaving(action="pause")

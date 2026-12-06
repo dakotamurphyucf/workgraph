@@ -1,0 +1,339 @@
+diff --git a/lib/service.ml b/lib/service.ml
+index d28588b..8f4cbdc 100644
+--- a/lib/service.ml
++++ b/lib/service.ml
+@@ -1932 +1932,6 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
+-    let respond flow reserved_bytes =
++    let reuse_method = "workgraph.transport.reuse" in
++    let reuse_limit = 256 in
++    let reuse_request_limit = 32 in
++    let reuse_idle_seconds = 15. in
++    let reuse_connections = ref 0 in
++    let respond flow =
+@@ -2153 +2158,2 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
+-            Framing.write flow response)
++            Framing.write flow response);
++          true
+@@ -2155 +2161 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
+-        | Eio.Time.Timeout | End_of_file -> ()
++        | Eio.Time.Timeout | End_of_file -> false
+@@ -2157,97 +2163,99 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
+-      let rejection_id = ref `Null in
+-      let envelope =
+-        try
+-          let request =
+-            Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 30. (fun () ->
+-              Framing.read_with_reservation flow ~reserve:(fun ~bytes ->
+-                Service_admission.reserve_frame ingress ~bytes;
+-                reserved_bytes := bytes))
+-          in
+-          rejection_id := Option.value (Protocol.server_request_id request) ~default:`Null;
+-          match Json.optional request "id" with
+-          | None -> None
+-          | Some _ ->
+-            Protocol.validate_server_request request |> Disk.unwrap;
+-            Some (request, !rejection_id)
+-        with
+-        | Json.Decode_error error ->
+-          write_response
+-            (Protocol.error_response_json ~id:!rejection_id ~code:Invalid_envelope error);
+-          None
+-        | End_of_file | Eio.Time.Timeout -> None
+-      in
+-      try
+-        match envelope with
+-        | None -> ()
+-        | Some (request, id) ->
+-          let method_ = Json.text (Json.field request "method") in
+-          let result =
+-            match Api_catalog.find method_ with
+-            | None ->
+-              Error (Problem.create Invalid_argument ("unknown method: " ^ method_))
+-            | Some _ ->
+-              let params =
+-                Option.value (Json.optional request "params") ~default:(Json.obj [])
+-              in
+-              let string_field key =
+-                match Json.optional params key with
+-                | Some (`String id) -> Some id
+-                | _ -> None
+-              in
+-              let observer =
+-                List.mem
+-                  [ "changes.wait"; "inbox.wait"; "attention.wait" ]
+-                  method_
+-                  ~equal:String.equal
+-              in
+-              Service_admission.with_request
+-                ingress
+-                ~observer
+-                ~bytes:!reserved_bytes
+-                ~workspace:(string_field "workspace_id")
+-                ~actor:(string_field "actor_id")
+-                ~f:(fun () ->
+-                  if observer
+-                  then
+-                    Eio.Fiber.first
+-                      (fun () ->
+-                         if String.equal method_ "changes.wait"
+-                         then wait_feed request
+-                         else if String.equal method_ "attention.wait"
+-                         then wait_attention request
+-                         else wait_inbox request)
+-                      (fun () ->
+-                         ignore (Eio.Flow.single_read flow (Cstruct.create 1) : int);
+-                         Error
+-                           (Problem.create Invalid_argument "one request per connection"))
+-                  else if String.equal method_ (Api_method.name Daemon_methods.load)
+-                  then
+-                    Json.decode (fun () ->
+-                      Api_method.invoke Daemon_methods.load ~params ~f:(fun () ->
+-                        Ok (Service_admission.snapshot ingress ~now:(now ())))
+-                      |> Disk.unwrap)
+-                  else if
+-                    !publishing_planning_write
+-                    && Int.equal !pending_scope_changes 0
+-                    && reads_published_state method_
+-                  then
+-                    Service_admission.with_dispatch ingress ~f:(fun () ->
+-                      dispatch request)
+-                  else submit request)
+-          in
+-          (* Starting cancellation in the dispatcher can race this connection's
+-             reply. Stop after its bounded write attempt, even if the peer has
+-             disconnected; other admitted work still drains through the barrier. *)
+-          Exn.protect
+-            ~finally:(fun () ->
+-              if
+-                Result.is_ok result
+-                && String.equal
+-                     (Json.text (Json.field request "method"))
+-                     "daemon.shutdown"
+-              then Atomic.set stopping true)
+-            ~f:(fun () ->
+-              let response =
+-                match result with
+-                | Ok result ->
+-                  let method_ = Json.text (Json.field request "method") in
++      let respond_one ~reused =
++        let reserved_bytes = ref 0 in
++        Exn.protect
++          ~finally:(fun () ->
++            Service_admission.release_frame ingress ~bytes:!reserved_bytes)
++          ~f:(fun () ->
++            let rejection_id = ref `Null in
++            let envelope =
++              try
++                let request =
++                  Eio.Time.with_timeout_exn
++                    (Eio.Stdenv.clock env)
++                    (if reused then reuse_idle_seconds else 30.)
++                    (fun () ->
++                       Framing.read_with_reservation flow ~reserve:(fun ~bytes ->
++                         Service_admission.reserve_frame ingress ~bytes;
++                         reserved_bytes := bytes))
++                in
++                rejection_id
++                := Option.value (Protocol.server_request_id request) ~default:`Null;
++                match Json.optional request "id" with
++                | None -> None
++                | Some _ ->
++                  Protocol.validate_server_request request |> Disk.unwrap;
++                  Some (request, !rejection_id)
++              with
++              | Json.Decode_error error ->
++                ignore
++                  (write_response
++                     (Protocol.error_response_json
++                        ~id:!rejection_id
++                        ~code:Invalid_envelope
++                        error)
++                   : bool);
++                None
++              | End_of_file | Eio.Time.Timeout -> None
++            in
++            try
++              match envelope with
++              | None -> `Close
++              | Some (request, id) ->
++                let method_ = Json.text (Json.field request "method") in
++                let observer =
++                  List.mem
++                    [ "changes.wait"; "inbox.wait"; "attention.wait" ]
++                    method_
++                    ~equal:String.equal
++                in
++                let fail kind message =
++                  ignore
++                    (write_response
++                       (Protocol.error_response_json
++                          ~id
++                          ~code:Application_failure
++                          (Problem.create kind message))
++                     : bool);
++                  `Close
++                in
++                if String.equal method_ reuse_method
++                then (
++                  match reused, Json.optional request "params" with
++                  | false, (None | Some (`Object [])) ->
++                    if !reuse_connections >= reuse_limit
++                    then fail Blocked "native reuse connection capacity is full"
++                    else (
++                      let result =
++                        Json.obj
++                          [ ( "max_requests"
++                            , Json.string (Int.to_string reuse_request_limit) )
++                          ; ( "idle_timeout_ms"
++                            , Json.string
++                                (Int.to_string
++                                   (Float.to_int (reuse_idle_seconds *. 1000.))) )
++                          ]
++                      in
++                      let response =
++                        Json.obj
++                          [ "jsonrpc", Json.string "2.0"; "id", id; "result", result ]
++                      in
++                      (* Reserve before writing the handshake response, which can yield. *)
++                      Int.incr reuse_connections;
++                      try
++                        if write_response response
++                        then `Start_reuse
++                        else (
++                          Int.decr reuse_connections;
++                          `Close)
++                      with
++                      | exn ->
++                        Int.decr reuse_connections;
++                        Exn.reraise exn "native reuse handshake")
++                  | true, _ | false, Some _ ->
++                    fail
++                      Invalid_argument
++                      "native reuse needs an empty first-frame handshake")
++                else if reused && observer
++                then
++                  fail Invalid_argument "native reuse does not accept observer requests"
++                else (
+@@ -2255 +2263,53 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
+-                    Api_response.project (Service_response.layout method_) result
++                    match Api_catalog.find method_ with
++                    | None ->
++                      Error
++                        (Problem.create Invalid_argument ("unknown method: " ^ method_))
++                    | Some _ ->
++                      let params =
++                        Option.value
++                          (Json.optional request "params")
++                          ~default:(Json.obj [])
++                      in
++                      let string_field key =
++                        match Json.optional params key with
++                        | Some (`String id) -> Some id
++                        | _ -> None
++                      in
++                      Service_admission.with_request
++                        ingress
++                        ~observer
++                        ~bytes:!reserved_bytes
++                        ~workspace:(string_field "workspace_id")
++                        ~actor:(string_field "actor_id")
++                        ~f:(fun () ->
++                          if observer
++                          then
++                            Eio.Fiber.first
++                              (fun () ->
++                                 if String.equal method_ "changes.wait"
++                                 then wait_feed request
++                                 else if String.equal method_ "attention.wait"
++                                 then wait_attention request
++                                 else wait_inbox request)
++                              (fun () ->
++                                 ignore
++                                   (Eio.Flow.single_read flow (Cstruct.create 1) : int);
++                                 Error
++                                   (Problem.create
++                                      Invalid_argument
++                                      "one request per connection"))
++                          else if
++                            String.equal method_ (Api_method.name Daemon_methods.load)
++                          then
++                            Json.decode (fun () ->
++                              Api_method.invoke Daemon_methods.load ~params ~f:(fun () ->
++                                Ok (Service_admission.snapshot ingress ~now:(now ())))
++                              |> Disk.unwrap)
++                          else if
++                            !publishing_planning_write
++                            && Int.equal !pending_scope_changes 0
++                            && reads_published_state method_
++                          then
++                            Service_admission.with_dispatch ingress ~f:(fun () ->
++                              dispatch request)
++                          else submit request)
+@@ -2257,9 +2317,50 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
+-                  ignore (Api_catalog.validate_response ~method_ result : unit option);
+-                  let result = Api_response.to_json result in
+-                  Json.obj [ "jsonrpc", Json.string "2.0"; "id", id; "result", result ]
+-                | Error error ->
+-                  Protocol.error_response_json ~id ~code:Application_failure error
+-              in
+-              write_response response)
+-      with
+-      | End_of_file | Eio.Time.Timeout -> ()
++                  (* Starting cancellation in the dispatcher can race this connection's
++             reply. Stop after its bounded write attempt, even if the peer has
++             disconnected; other admitted work still drains through the barrier. *)
++                  Exn.protect
++                    ~finally:(fun () ->
++                      if
++                        Result.is_ok result
++                        && String.equal
++                             (Json.text (Json.field request "method"))
++                             "daemon.shutdown"
++                      then Atomic.set stopping true)
++                    ~f:(fun () ->
++                      let response =
++                        match result with
++                        | Ok result ->
++                          let method_ = Json.text (Json.field request "method") in
++                          let result =
++                            Api_response.project (Service_response.layout method_) result
++                          in
++                          ignore
++                            (Api_catalog.validate_response ~method_ result : unit option);
++                          let result = Api_response.to_json result in
++                          Json.obj
++                            [ "jsonrpc", Json.string "2.0"; "id", id; "result", result ]
++                        | Error error ->
++                          Protocol.error_response_json ~id ~code:Application_failure error
++                      in
++                      if
++                        write_response response
++                        && reused
++                        && not (String.equal method_ "daemon.shutdown")
++                      then `Continue
++                      else `Close))
++            with
++            | End_of_file | Eio.Time.Timeout -> `Close)
++      in
++      match respond_one ~reused:false with
++      | `Close | `Continue -> ()
++      | `Start_reuse ->
++        Exn.protect
++          ~finally:(fun () -> Int.decr reuse_connections)
++          ~f:(fun () ->
++            let rec loop remaining =
++              if remaining > 0 && not (Atomic.get stopping)
++              then (
++                match respond_one ~reused:true with
++                | `Continue -> loop (remaining - 1)
++                | `Close | `Start_reuse -> ())
++            in
++            loop reuse_request_limit)
+@@ -2274,6 +2375 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
+-              Service_admission.with_connection ingress ~f:(fun () ->
+-                let reserved_bytes = ref 0 in
+-                Exn.protect
+-                  ~finally:(fun () ->
+-                    Service_admission.release_frame ingress ~bytes:!reserved_bytes)
+-                  ~f:(fun () -> respond flow reserved_bytes))))
++              Service_admission.with_connection ingress ~f:(fun () -> respond flow)))

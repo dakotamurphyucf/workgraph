@@ -39,6 +39,16 @@
     do not stop service; cancellation and unexpected errors propagate. *)
 val run : env:Eio_unix.Stdenv.base -> registry:string -> socket:string -> unit
 
+(** As [run], with optional promotion of one queued ticket.context or
+    ticket.list during a slow planning commit. A pending lifecycle change keeps
+    the request in FIFO order. [run] uses the default FIFO policy. *)
+val run_with_read_scheduling
+  :  promote_waiting_reads:bool
+  -> env:Eio_unix.Stdenv.base
+  -> registry:string
+  -> socket:string
+  -> unit
+
 (** Serve an already prepared listener using the same dispatcher and disk
     workers as [run]. The caller owns the listener's lifetime and endpoint
     permissions. Unlike [run], this does not install process signal handlers.

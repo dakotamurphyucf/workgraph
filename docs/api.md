@@ -196,6 +196,11 @@ name explicit or generated IDs in project/ticket/milestone/resource creation; us
 `"$alias"` in ID fields to reference them (including forward references). Nested
 batches and administration methods are rejected.
 
+When one actor has related changes ready that should succeed together,
+submit them in one transaction to share the durable commit. The
+[batching measurements](acceptance/transaction-batching.md) compare caller
+completion time with separate writes and describe exact retry behavior.
+
 Moving a ticket moves its entire descendant subtree to the destination project;
 children keep their parent links and clear milestone assignments on project
 changes. Project/milestone progress is derived; their explicit status changes only

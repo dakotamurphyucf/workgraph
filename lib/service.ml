@@ -73,6 +73,7 @@ type message =
       Service_admission.queued option
       * Jsonaf.t
       * (Jsonaf.t, Problem.t) Result.t Eio.Promise.u
+  | Queued_ticket_read of (unit -> unit)
   | Export_finished of string * (unit, Problem.t) Result.t
   | History_finished of
       { workspace : string
@@ -101,7 +102,7 @@ type export_work =
   | Export of Export_job.t * Snapshot.t list * Export_run.Control.t
   | Stop_exports
 
-let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
+let serve_with ~env ~registry ~listen ~handle_signals ~on_ready ~promote_waiting_reads =
   let fs = (Eio.Stdenv.fs env :> Eio.Fs.dir_ty Eio.Path.t) in
   let diagnostic text = Platform.write_diagnostic (Eio.Stdenv.stderr env) text in
   Disk.absolute registry;
@@ -122,11 +123,12 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
           in
           loop ())));
     let worker_sw = Eio.Promise.await worker_switch in
-    let worker f =
+    let start_worker_job f =
       let promise, resolver = Eio.Promise.create () in
       Eio.Stream.add jobs (Job (f, resolver));
-      Eio.Promise.await promise
+      promise
     in
+    let worker f = Eio.Promise.await (start_worker_job f) in
     let registry_path = Eio.Path.(fs / registry) in
     let registry_file = Eio.Path.(registry_path / "registry.json") in
     let registry_lock =
@@ -466,6 +468,31 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
        reservation even if the requesting connection goes away. *)
     let pending_scope_changes = ref 0 in
     let publishing_planning_write = ref false in
+    (* The FIFO and this service-domain index refer to the same one-shot read.
+       Only accepted queue entries are indexed. Admission and the stream bound
+       still apply while a caller is waiting to enqueue. *)
+    let waiting_ticket_reads = Doubly_linked.create () in
+    (* Prefer a waiting ticket only when it is at least 100 ms old and the
+       storage worker is still busy after 2 ms. At most one such read runs
+       per commit. Lifecycle reservations are checked again after the wait. *)
+    let await_publication publication =
+      (match Doubly_linked.first waiting_ticket_reads with
+       | Some (enqueued, read)
+         when Int.equal !pending_scope_changes 0
+              && Float.(
+                   Mtime.Span.to_float_ns (Mtime.span enqueued (now ())) >= 100_000_000.)
+         ->
+         Eio.Fiber.first
+           (fun () -> ignore (Eio.Promise.await publication))
+           (fun () ->
+              Eio.Time.Mono.sleep (Eio.Stdenv.mono_clock env) 0.002;
+              if
+                Int.equal !pending_scope_changes 0
+                && not (Eio.Promise.is_resolved publication)
+              then read ())
+       | _ -> ());
+      Eio.Promise.await publication
+    in
     let dispatch request =
       Json.decode (fun () ->
         Protocol.validate_server_request request |> Disk.unwrap;
@@ -1424,8 +1451,11 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
           let value = get_loaded (Json.text (get "workspace_id")) in
           let resources = State.search_resources value.state ~params |> Disk.unwrap in
           let resource_texts =
-            worker (fun () -> Store.extract_search_texts value.store ~resources)
-            |> Disk.unwrap
+            match resources with
+            | [] -> []
+            | _ :: _ ->
+              worker (fun () -> Store.extract_search_texts value.store ~resources)
+              |> Disk.unwrap
           in
           State.query_with_texts
             ~now_unix_ms:observed_unix_ms
@@ -1743,8 +1773,11 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                   Exn.protect
                     ~finally:(fun () -> publishing_planning_write := false)
                     ~f:(fun () ->
-                      worker (fun () ->
-                        Store.commit value.store ~prepared ~key ~request_hash))
+                      let publication =
+                        start_worker_job (fun () ->
+                          Store.commit value.store ~prepared ~key ~request_hash)
+                      in
+                      await_publication publication)
                   |> release_failed_upload
                   |> Disk.unwrap
                 in
@@ -1765,8 +1798,10 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
         let message = Eio.Stream.take requests in
         (match message with
          | Request (Some queued, _, _) -> Service_admission.dequeue ingress queued
-         | Request (None, _, _) | History_finished _ | Export_finished _ -> ());
+         | Request (None, _, _)
+         | Queued_ticket_read _ | History_finished _ | Export_finished _ -> ());
         (match message with
+         | Queued_ticket_read read -> read ()
          | Request (_, request, resolver)
            when List.mem
                   (History_command.query_methods
@@ -1943,6 +1978,38 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
            if scope_change then Int.decr pending_scope_changes;
            Service_admission.dequeue ingress queued;
            Exn.reraise exn "enqueue request");
+        Eio.Promise.await promise
+      in
+      let submit_ticket_read request =
+        let promise, resolver = Eio.Promise.create () in
+        let enqueued = now () in
+        let queued = Service_admission.enqueue ingress ~now:enqueued in
+        let entry = ref None in
+        (* A promoted read leaves a marker in the FIFO. Drop its request and
+           resolver before dispatch so the marker cannot retain either payload. *)
+        let pending = ref (Some (request, resolver)) in
+        let read () =
+          match !pending with
+          | None -> ()
+          | Some (request, resolver) ->
+            pending := None;
+            Option.iter !entry ~f:(Doubly_linked.remove waiting_ticket_reads);
+            entry := None;
+            Service_admission.dequeue ingress queued;
+            let result =
+              Service_admission.with_dispatch ingress ~f:(fun () -> dispatch request)
+            in
+            Eio.Promise.resolve resolver result
+        in
+        (match Eio.Stream.add requests (Queued_ticket_read read) with
+         | () ->
+           if Option.is_some !pending
+           then
+             entry
+             := Some (Doubly_linked.insert_last waiting_ticket_reads (enqueued, read))
+         | exception exn ->
+           Service_admission.dequeue ingress queued;
+           Exn.reraise exn "enqueue ticket read");
         Eio.Promise.await promise
       in
       let poll_query query =
@@ -2233,6 +2300,11 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                   then
                     Service_admission.with_dispatch ingress ~f:(fun () ->
                       dispatch request)
+                  else if
+                    promote_waiting_reads
+                    && (String.equal method_ "ticket.context"
+                        || String.equal method_ "ticket.list")
+                  then submit_ticket_read request
                   else submit request)
           in
           (* Starting cancellation in the dispatcher can race this connection's
@@ -2325,12 +2397,13 @@ let serve ~env ~registry ~listener =
   serve_with
     ~env
     ~registry
+    ~promote_waiting_reads:false
     ~handle_signals:false
     ~listen:(fun _ -> listener)
     ~on_ready:ignore
 ;;
 
-let run ~env ~registry ~socket =
+let run_with_read_scheduling ~promote_waiting_reads ~env ~registry ~socket =
   Platform.validate_socket_path socket |> Disk.unwrap;
   Disk.absolute registry;
   let diagnostic event =
@@ -2350,6 +2423,7 @@ let run ~env ~registry ~socket =
       serve_with
         ~env
         ~registry
+        ~promote_waiting_reads
         ~handle_signals:true
         ~on_ready:(fun () -> diagnostic "ready")
         ~listen:(fun sw ->
@@ -2366,3 +2440,5 @@ let run ~env ~registry ~socket =
     diagnostic ("failed: " ^ Exn.to_string exn);
     Stdlib.Printexc.raise_with_backtrace exn backtrace
 ;;
+
+let run = run_with_read_scheduling ~promote_waiting_reads:false

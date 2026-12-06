@@ -985,6 +985,36 @@ class Integration(unittest.TestCase):
         self.assertTrue(context["data"]["activity_since_handoff"]["items"])
         self.assertLessEqual(len(json.dumps(context, separators=(",", ":"), ensure_ascii=False).encode()), 16384)
 
+    def test_search_metadata_pages_do_not_read_excluded_blobs(self):
+        self.ticket("a", title="Needle first")
+        self.ticket("b", title="Needle second")
+        text = "needle only inside blob"
+        self.assertIn("result", self.mutation("resource.put_text", {
+            "resource_id": "text", "expected_revision": "0", "title": "Resource", "text": text,
+        }))
+        query = {"workspace_id": "demo", "text": "needle", "kinds": ["ticket"], "limit": "1"}
+        first = self.ok("search.query", query)
+        revision = first["meta"]["workspace_revision"]
+        self.assertEqual("1", first["data"]["next_offset"])
+        self.assertEqual("not_requested", first["data"]["unindexed_resources"]["items"][0]["reason"])
+
+        # Removing the fixture blob exposes an unexpected storage read while
+        # keeping the live metadata capture and its page revision intact.
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        (self.root / "workspace" / "blobs" / digest).unlink()
+        second = self.ok("search.query", {**query, "offset": "1", "at_revision": revision})
+        self.assertEqual(revision, second["data"]["index_revision"])
+        self.assertEqual("b", second["data"]["items"][0]["source"]["ticket_id"])
+        self.assertIsNone(second["data"]["next_offset"])
+        scoped = self.ok("search.query", {
+            "workspace_id": "demo", "text": "needle", "target": {"kind": "ticket", "ticket_id": "a"},
+        })
+        self.assertEqual("0", scoped["data"]["coverage"]["eligible_text_resources"])
+        self.assertEqual("a", scoped["data"]["items"][0]["source"]["ticket_id"])
+        self.assertEqual("Corrupt_store", self.kind(self.call("search.query", {
+            **query, "kinds": ["resource_text"],
+        })))
+
     def test_search_discloses_binary_invalid_and_truncated_text(self):
         payload = b"needle" + b"a" * 70000
         self.upload_all("long", payload)
