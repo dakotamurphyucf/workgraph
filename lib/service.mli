@@ -49,6 +49,17 @@ val run_with_read_scheduling
   -> socket:string
   -> unit
 
+(** As [run], with independent controls for queued ticket reads and grouped
+    publication of consecutive planning writes to a single workspace. Only
+    already-waiting work is grouped. Each member has its own durable receipt. *)
+val run_with_scheduling
+  :  group_planning_writes:bool
+  -> promote_waiting_reads:bool
+  -> env:Eio_unix.Stdenv.base
+  -> registry:string
+  -> socket:string
+  -> unit
+
 (** Serve an already prepared listener using the same dispatcher and disk
     workers as [run]. The caller owns the listener's lifetime and endpoint
     permissions. Unlike [run], this does not install process signal handlers.

@@ -128,10 +128,14 @@ let require_directories t =
   | _ -> Json.fail Corrupt_store "history must be real directory"
 ;;
 
-let require_open t =
+let require_unfenced t =
   if t.fenced
   then
-    Json.fail Outcome_unknown "history owner fenced; reopen workspace before proceeding";
+    Json.fail Outcome_unknown "history owner fenced; reopen workspace before proceeding"
+;;
+
+let require_open t =
+  require_unfenced t;
   (match Disk.protect (fun () -> require_directories t) with
    | Ok () -> ()
    | Error error ->
@@ -562,6 +566,12 @@ let open_existing ~fs ~root ~workspace =
 ;;
 
 let last_committed_head t = Capture.head t.current
+
+let cached_capture t =
+  Json.decode (fun () ->
+    require_unfenced t;
+    t.current)
+;;
 
 let capture t =
   Disk.protect (fun () ->

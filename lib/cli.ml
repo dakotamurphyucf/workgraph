@@ -9,7 +9,7 @@ let usage =
   workgraph help METHOD [--brief|--full] [--output json|text]
   workgraph schema [METHOD]
   workgraph fields METHOD
-  workgraph serve ABS_REGISTRY ABS_SOCKET [--promote-waiting-reads]
+  workgraph serve ABS_REGISTRY ABS_SOCKET [--promote-waiting-reads] [--group-planning-writes]
   workgraph remote-stdio ABS_SSH_PROFILE
   workgraph migrate --from 0.6.2 --source ABS_OLD_ROOT --destination ABS_NEW_ROOT
   workgraph migrate cleanup --stage ABS_STAGE --owner-token TOKEN
@@ -1405,15 +1405,21 @@ let run ~env arguments =
         in
         output (if options.text then render_text value else Json.canonical value);
         0
-      | [ "serve"; registry; socket; "--promote-waiting-reads" ] ->
-        Service.run_with_read_scheduling
-          ~promote_waiting_reads:true
+      | "serve" :: registry :: socket :: flags ->
+        let flag name = List.mem flags name ~equal:String.equal in
+        if
+          List.contains_dup flags ~compare:String.compare
+          || List.exists flags ~f:(fun value ->
+            not
+              (String.equal value "--promote-waiting-reads"
+               || String.equal value "--group-planning-writes"))
+        then Json.fail Invalid_argument "unknown or repeated serve option";
+        Service.run_with_scheduling
+          ~group_planning_writes:(flag "--group-planning-writes")
+          ~promote_waiting_reads:(flag "--promote-waiting-reads")
           ~env
           ~registry
           ~socket;
-        0
-      | [ "serve"; registry; socket ] ->
-        Service.run ~env ~registry ~socket;
         0
       | [ "remote-stdio"; profile ] ->
         (match Remote_bridge.run ~env ~profile with

@@ -2,8 +2,11 @@
    LD_PRELOAD plus EIO_BACKEND=posix intercepts actual libc persistence calls.
    An external arm file enables one matching interception before or after the
    syscall. A .fired marker proves the boundary was reached. The pause and
-   pause-error actions wait for a .release file alongside the arm file. This
-   models an in-flight operation, error return, or process exit. */
+   pause-error actions wait for a .release file alongside the arm file. The
+   pause-twice and pause-then-error actions also wait for .second.release at
+   twice the selected occurrence, or at a separately configured second
+   boundary after the first pause is released. This models an in-flight
+   operation, error return, or process exit. */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include <dlfcn.h>
@@ -21,8 +24,10 @@
 #include <unistd.h>
 
 static const char *arm_path, *match_path, *phase_name, *when_name, *action_name;
-static int error_number, exact_path, occurrence, pause_twice;
-static atomic_int fired, hits;
+static const char *second_match_path, *second_phase_name, *second_when_name;
+static int error_number, exact_path, occurrence, pause_twice, fail_second;
+static int second_exact_path, second_occurrence;
+static atomic_int fired, hits, second_armed, second_hits;
 
 __attribute__((constructor)) static void initialize(void) {
   arm_path = getenv("WG_FAULT_ARM");
@@ -30,12 +35,19 @@ __attribute__((constructor)) static void initialize(void) {
   phase_name = getenv("WG_FAULT_PHASE");
   when_name = getenv("WG_FAULT_WHEN");
   action_name = getenv("WG_FAULT_ACTION");
-  pause_twice = action_name && !strcmp(action_name, "pause-twice");
+  fail_second = action_name && !strcmp(action_name, "pause-then-error");
+  pause_twice = fail_second || (action_name && !strcmp(action_name, "pause-twice"));
   const char *error = getenv("WG_FAULT_ERRNO");
   error_number = error ? atoi(error) : EIO;
   exact_path = getenv("WG_FAULT_EXACT") != NULL;
   const char *nth = getenv("WG_FAULT_N");
   occurrence = nth ? atoi(nth) : 1;
+  second_phase_name = getenv("WG_FAULT_SECOND_PHASE");
+  second_match_path = getenv("WG_FAULT_SECOND_MATCH");
+  second_when_name = getenv("WG_FAULT_SECOND_WHEN");
+  second_exact_path = getenv("WG_FAULT_SECOND_EXACT") != NULL;
+  const char *second_nth = getenv("WG_FAULT_SECOND_N");
+  second_occurrence = second_nth ? atoi(second_nth) : 1;
 }
 
 static int fd_path(int fd, char *result) {
@@ -73,16 +85,22 @@ static void wait_for_release(int second) {
 
 static int inject(const char *phase, const char *path, const char *when) {
   int saved_errno = errno;
-  if (!arm_path || !match_path || !phase_name || !when_name ||
-      (!pause_twice && atomic_load(&fired)) || strcmp(phase_name, phase) || strcmp(when_name, when) ||
-      (exact_path ? strcmp(path, match_path) != 0 : strstr(path, match_path) == NULL) ||
+  int explicit_second = second_phase_name && atomic_load(&second_armed);
+  const char *target_phase = explicit_second ? second_phase_name : phase_name;
+  const char *target_path = explicit_second ? second_match_path : match_path;
+  const char *target_when = explicit_second ? second_when_name : when_name;
+  int target_exact = explicit_second ? second_exact_path : exact_path;
+  if (!arm_path || !target_path || !target_phase || !target_when ||
+      (!pause_twice && atomic_load(&fired)) || strcmp(target_phase, phase) || strcmp(target_when, when) ||
+      (target_exact ? strcmp(path, target_path) != 0 : strstr(path, target_path) == NULL) ||
       access(arm_path, F_OK) != 0) {
     errno = saved_errno;
     return 0;
   }
-  int hit = atomic_fetch_add(&hits, 1) + 1;
-  int second = pause_twice && hit == 2 * occurrence;
-  if (hit != occurrence && !second) {
+  int hit = atomic_fetch_add(explicit_second ? &second_hits : &hits, 1) + 1;
+  int second = explicit_second || (pause_twice && !second_phase_name && hit == 2 * occurrence);
+  int target_occurrence = explicit_second ? second_occurrence : (second ? 2 * occurrence : occurrence);
+  if (hit != target_occurrence) {
     errno = saved_errno;
     return 0;
   }
@@ -101,7 +119,8 @@ static int inject(const char *phase, const char *path, const char *when) {
   if (action_name &&
       (pause_twice || !strcmp(action_name, "pause") || !strcmp(action_name, "pause-error"))) {
     wait_for_release(second);
-    if (pause_twice || !strcmp(action_name, "pause")) {
+    if (!second && second_phase_name) atomic_store(&second_armed, 1);
+    if ((pause_twice && !(second && fail_second)) || !strcmp(action_name, "pause")) {
       errno = saved_errno;
       return 0;
     }

@@ -76,6 +76,11 @@ val admission : t -> (Admission.t list, Problem.t) Result.t
     health only; commit/open retain authoritative integrity/admission checks. *)
 val cached_admission : t -> (Admission.t list, Problem.t) Result.t
 
+(** Copy the last committed immutable capture on the persistence owner. Rejects
+    a fenced owner. For planning group preparation only; publication must check
+    the authoritative history with [capture]. *)
+val cached_capture : t -> (Capture.t, Problem.t) Result.t
+
 val capture : t -> (Capture.t, Problem.t) Result.t
 val capture_at : t -> head:string option -> (Capture.t, Problem.t) Result.t
 

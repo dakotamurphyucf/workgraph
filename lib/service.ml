@@ -68,6 +68,18 @@ let changes_workspace_scope = function
   | _ -> false
 ;;
 
+(* These commands are prepared entirely from planning state. Uploads, history,
+   lifecycle operations and other methods delimit groups in dispatcher order. *)
+let can_group_write = function
+  | "comment.add"
+  | "run.register"
+  | "ticket.claim_next"
+  | "ticket.start"
+  | "ticket.progress"
+  | "ticket.finish" -> true
+  | _ -> false
+;;
+
 type message =
   | Request of
       Service_admission.queued option
@@ -102,7 +114,15 @@ type export_work =
   | Export of Export_job.t * Snapshot.t list * Export_run.Control.t
   | Stop_exports
 
-let serve_with ~env ~registry ~listen ~handle_signals ~on_ready ~promote_waiting_reads =
+let serve_with
+      ~env
+      ~registry
+      ~listen
+      ~handle_signals
+      ~on_ready
+      ~promote_waiting_reads
+      ~group_planning_writes
+  =
   let fs = (Eio.Stdenv.fs env :> Eio.Fs.dir_ty Eio.Path.t) in
   let diagnostic text = Platform.write_diagnostic (Eio.Stdenv.stderr env) text in
   Disk.absolute registry;
@@ -493,31 +513,64 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready ~promote_waiting
        | _ -> ());
       Eio.Promise.await publication
     in
+    let validate_request request =
+      Protocol.validate_server_request request |> Disk.unwrap;
+      let method_ = Json.text (Json.field request "method") in
+      let params = Option.value (Json.optional request "params") ~default:(Json.obj []) in
+      if
+        !registry_failed
+        && not
+             (List.mem
+                [ "initialize"; "workspace.list"; "daemon.health"; "daemon.shutdown" ]
+                method_
+                ~equal:String.equal)
+      then Json.fail Outcome_unknown "registry requires daemon restart";
+      Option.iter (Api_catalog.validate_request ~method_ ~params) ~f:Disk.unwrap;
+      method_, params
+    in
+    let mutation_inputs ~method_ params =
+      let identity, parameters = Mutation_request.of_params params |> Disk.unwrap in
+      let key = Mutation_request.key identity in
+      let request_hash = Mutation_request.request_hash identity ~method_ ~parameters in
+      identity, parameters, key, request_hash
+    in
+    let resolve_ids ~method_ params =
+      Id_resolution.resolve ~method_ ~params ~fresh:fresh_domain_id |> Disk.unwrap
+    in
+    let prepare state (identity : Mutation_request.t) command =
+      let time = Eio.Time.now (Eio.Stdenv.clock env) in
+      let timestamp =
+        Time_ns.of_span_since_epoch (Time_ns.Span.of_sec time) |> Time_ns.to_string_utc
+      in
+      State.prepare_submission
+        state
+        ?run:identity.run
+        ~now_unix_ms:(Int64.of_float (time *. 1000.))
+        command
+        ~actor:identity.actor
+        ~timestamp
+    in
+    let publish_state id value state =
+      loaded
+      := Map.set
+           !loaded
+           ~key:id
+           ~data:{ value with state; planning_admission = State.admission state };
+      Eio.Condition.broadcast value.planning_changed
+    in
+    let during_publication f =
+      publishing_planning_write := true;
+      Exn.protect
+        ~finally:(fun () -> publishing_planning_write := false)
+        ~f:(fun () -> await_publication (start_worker_job f))
+    in
     let dispatch request =
       Json.decode (fun () ->
-        Protocol.validate_server_request request |> Disk.unwrap;
-        ignore (Json.field request "id" : Jsonaf.t);
-        let method_ = Json.text (Json.field request "method") in
-        let params =
-          Option.value (Json.optional request "params") ~default:(Json.obj [])
-        in
+        let method_, params = validate_request request in
         let get key = Json.field params key in
         let observed_unix_ms =
           Int64.of_float (Eio.Time.now (Eio.Stdenv.clock env) *. 1000.)
         in
-        (match Json.field request "id" with
-         | `String _ | `Number _ | `Null -> ()
-         | _ -> Json.fail Invalid_argument "invalid request ID");
-        if
-          !registry_failed
-          && not
-               (List.mem
-                  [ "initialize"; "workspace.list"; "daemon.health"; "daemon.shutdown" ]
-                  method_
-                  ~equal:String.equal)
-        then Json.fail Outcome_unknown "registry requires daemon restart";
-        Option.iter (Api_catalog.validate_request ~method_ ~params) ~f:(fun result ->
-          ignore (Disk.unwrap result : unit));
         let administrative_request () =
           Administration_api.Request.decode ~method_ ~params |> Disk.unwrap
         in
@@ -1670,17 +1723,12 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready ~promote_waiting
           State.query ~now_unix_ms:observed_unix_ms value.state ~method_ ~params
           |> Disk.unwrap
         | _ ->
-          let identity, command_params =
-            Mutation_request.of_params params |> Disk.unwrap
+          let identity, command_params, key, request_hash =
+            mutation_inputs ~method_ params
           in
           let id = Id.Workspace.to_string identity.workspace in
           let value = get_loaded id in
           let actor = identity.actor in
-          let run = identity.run in
-          let key = Mutation_request.key identity in
-          let request_hash =
-            Mutation_request.request_hash identity ~method_ ~parameters:command_params
-          in
           let receipt = worker (fun () -> Store.receipt value.store ~key) in
           (match receipt with
            | Some receipt ->
@@ -1689,13 +1737,7 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready ~promote_waiting
                Json.fail Idempotency_conflict "mutation ID reused with different content";
              receipt.response
            | None ->
-             let command_params =
-               Id_resolution.resolve
-                 ~method_
-                 ~params:command_params
-                 ~fresh:fresh_domain_id
-               |> Disk.unwrap
-             in
+             let command_params = resolve_ids ~method_ command_params in
              let command, upload =
                if String.equal method_ "resource.finish_upload"
                then (
@@ -1733,11 +1775,6 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready ~promote_waiting
                  ( Domain_command.decode ~method_ ~params:command_params |> Disk.unwrap
                  , None )
              in
-             let timestamp =
-               Time_ns.of_span_since_epoch
-                 (Time_ns.Span.of_sec (Eio.Time.now (Eio.Stdenv.clock env)))
-               |> Time_ns.to_string_utc
-             in
              let release_failed_upload result =
                (match result with
                 | Error problem
@@ -1748,14 +1785,7 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready ~promote_waiting
                result
              in
              let outcome =
-               State.prepare_submission
-                 value.state
-                 ?run
-                 ~now_unix_ms:
-                   (Int64.of_float (Eio.Time.now (Eio.Stdenv.clock env) *. 1000.))
-                 command
-                 ~actor
-                 ~timestamp
+               prepare value.state identity command
                |> release_failed_upload
                |> Disk.unwrap
              in
@@ -1769,33 +1799,125 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready ~promote_waiting
                   ]
               | Prepared prepared ->
                 let response =
-                  publishing_planning_write := true;
-                  Exn.protect
-                    ~finally:(fun () -> publishing_planning_write := false)
-                    ~f:(fun () ->
-                      let publication =
-                        start_worker_job (fun () ->
-                          Store.commit value.store ~prepared ~key ~request_hash)
-                      in
-                      await_publication publication)
+                  during_publication (fun () ->
+                    Store.commit value.store ~prepared ~key ~request_hash)
                   |> release_failed_upload
                   |> Disk.unwrap
                 in
-                let state = State.candidate prepared in
-                loaded
-                := Map.set
-                     !loaded
-                     ~key:id
-                     ~data:
-                       { value with state; planning_admission = State.admission state };
-                Eio.Condition.broadcast value.planning_changed;
+                publish_state id value (State.candidate prepared);
                 Option.iter upload ~f:(fun id ->
                   worker (fun () -> Store.forget_upload value.store ~id));
                 response)))
     in
     Eio.Fiber.fork_daemon ~sw (fun () ->
+      (* A single dispatcher owns lookahead. The first ineligible message must be
+         the next message dispatched, even if new work arrives during a sync. *)
+      let lookahead = ref None in
+      let peek () =
+        if Option.is_none !lookahead
+        then lookahead := Eio.Stream.take_nonblocking requests;
+        !lookahead
+      in
+      let workspace_for_group request =
+        if not (can_group_write (Json.text (Json.field request "method")))
+        then None
+        else
+          Option.bind (Json.optional request "params") ~f:(fun params ->
+            match Json.optional params "workspace_id" with
+            | Some (`String workspace) -> Some workspace
+            | _ -> None)
+      in
+      let waiting_member workspace =
+        match peek () with
+        | Some (Request (Some queued, request, resolver))
+          when Option.exists (workspace_for_group request) ~f:(String.equal workspace) ->
+          Some (queued, request, resolver)
+        | _ -> None
+      in
+      let resolve_single request resolver =
+        Eio.Promise.resolve resolver (dispatch request)
+      in
+      let group_if_waiting workspace request resolver =
+        if Option.is_none (waiting_member workspace)
+        then resolve_single request resolver
+        else (
+          let start =
+            Json.decode (fun () ->
+              let value = get_loaded workspace in
+              let group =
+                worker (fun () -> Store.begin_commit_group value.store) |> Disk.unwrap
+              in
+              value, group)
+          in
+          match start with
+          | Error _ ->
+            (* The ordinary path also recognizes already committed retry receipts
+               on a fenced store. Preserve its error precedence. *)
+            resolve_single request resolver
+          | Ok (value, group) ->
+            let flush group state replies =
+              if not (List.is_empty replies)
+              then (
+                let result =
+                  during_publication (fun () -> Store.commit_group value.store group)
+                in
+                Result.iter result ~f:(fun () -> publish_state workspace value state);
+                List.iter (List.rev replies) ~f:(fun (resolver, response) ->
+                  Eio.Promise.resolve resolver (Result.map result ~f:(fun () -> response))))
+            in
+            let stage group state request =
+              Json.decode (fun () ->
+                let method_, params = validate_request request in
+                let identity, parameters, key, request_hash =
+                  mutation_inputs ~method_ params
+                in
+                match Store.group_receipt group ~key with
+                | Some _ -> None
+                | None ->
+                  let params = resolve_ids ~method_ parameters in
+                  let command = Domain_command.decode ~method_ ~params |> Disk.unwrap in
+                  (match prepare state identity command |> Disk.unwrap with
+                   | State.Submission.Observed _ -> None
+                   | Prepared prepared ->
+                     (match
+                        Store.add_to_commit_group group ~prepared ~key ~request_hash
+                      with
+                      | Ok (group, response) ->
+                        Some (group, State.candidate prepared, response)
+                      | Error (Transaction_rejected _ | Group_full) -> None)))
+            in
+            (* A duplicate, domain refusal, empty claim or oversized member is
+                decided on its own after the preceding prefix is published. Thus
+                a failed prefix can never leak a speculative response. *)
+            let rec append group state replies request resolver =
+              match stage group state request with
+              | Error _ | Ok None ->
+                flush group state replies;
+                resolve_single request resolver
+              | Ok (Some (group, state, response)) ->
+                let replies = (resolver, response) :: replies in
+                let next =
+                  if Store.commit_group_at_capacity group
+                  then None
+                  else waiting_member workspace
+                in
+                (match next with
+                 | None -> flush group state replies
+                 | Some (queued, request, resolver) ->
+                   lookahead := None;
+                   Service_admission.dequeue ingress queued;
+                   append group state replies request resolver)
+            in
+            append group value.state [] request resolver)
+      in
       let rec loop () =
-        let message = Eio.Stream.take requests in
+        let message =
+          match !lookahead with
+          | Some msg ->
+            lookahead := None;
+            msg
+          | None -> Eio.Stream.take requests
+        in
         (match message with
          | Request (Some queued, _, _) -> Service_admission.dequeue ingress queued
          | Request (None, _, _)
@@ -1912,12 +2034,14 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready ~promote_waiting
            Eio.Promise.resolve resolver result
          | Request (_, request, resolver) ->
            Eio.Cancel.protect (fun () ->
-             let result =
-               Service_admission.with_dispatch ingress ~f:(fun () -> dispatch request)
-             in
-             if changes_workspace_scope (Json.text (Json.field request "method"))
-             then Int.decr pending_scope_changes;
-             Eio.Promise.resolve resolver result)
+             let method_ = Json.text (Json.field request "method") in
+             Service_admission.with_dispatch ingress ~f:(fun () ->
+               match
+                 if group_planning_writes then workspace_for_group request else None
+               with
+               | Some workspace -> group_if_waiting workspace request resolver
+               | None -> resolve_single request resolver);
+             if changes_workspace_scope method_ then Int.decr pending_scope_changes)
          | Export_finished (id, result) ->
            Eio.Cancel.protect (fun () ->
              let job = find_export id in
@@ -2398,12 +2522,19 @@ let serve ~env ~registry ~listener =
     ~env
     ~registry
     ~promote_waiting_reads:false
+    ~group_planning_writes:false
     ~handle_signals:false
     ~listen:(fun _ -> listener)
     ~on_ready:ignore
 ;;
 
-let run_with_read_scheduling ~promote_waiting_reads ~env ~registry ~socket =
+let run_with_scheduling
+      ~group_planning_writes
+      ~promote_waiting_reads
+      ~env
+      ~registry
+      ~socket
+  =
   Platform.validate_socket_path socket |> Disk.unwrap;
   Disk.absolute registry;
   let diagnostic event =
@@ -2424,6 +2555,7 @@ let run_with_read_scheduling ~promote_waiting_reads ~env ~registry ~socket =
         ~env
         ~registry
         ~promote_waiting_reads
+        ~group_planning_writes
         ~handle_signals:true
         ~on_ready:(fun () -> diagnostic "ready")
         ~listen:(fun sw ->
@@ -2441,4 +2573,5 @@ let run_with_read_scheduling ~promote_waiting_reads ~env ~registry ~socket =
     Stdlib.Printexc.raise_with_backtrace exn backtrace
 ;;
 
+let run_with_read_scheduling = run_with_scheduling ~group_planning_writes:false
 let run = run_with_read_scheduling ~promote_waiting_reads:false

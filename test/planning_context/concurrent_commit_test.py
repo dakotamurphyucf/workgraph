@@ -1,6 +1,7 @@
-"""Check the published planning snapshot at a controlled HEAD sync boundary."""
+"""Check planning publication and recovery at controlled filesystem boundaries."""
 
 from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
 import errno
 import json
 import os
@@ -15,10 +16,8 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from daemon_ready import is_listening
+from daemon_ready import is_current_daemon_ready
 
-EXE = Path(sys.argv.pop(1)).resolve()
-SHIM = Path(sys.argv.pop(1)).resolve()
 IDENTITY = {"workspace_id": "demo", "actor_id": "owner", "mutation_id": "change"}
 TARGET = {"kind": "ticket", "id": "task"}
 READS = (
@@ -59,7 +58,16 @@ def response(client):
     return json.loads(exact(struct.unpack(">I", exact(4))[0]))
 
 
-class ConcurrentCommitTest(unittest.TestCase):
+@dataclass(frozen=True)
+class FaultBoundary:
+    phase: str
+    path: Path
+    when: str = "before"
+    occurrence: int = 1
+    exact: bool = True
+
+
+class PlanningDaemonTestCase(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="wg-read-", dir="/tmp")
         self.addCleanup(temporary.cleanup)
@@ -69,12 +77,15 @@ class ConcurrentCommitTest(unittest.TestCase):
         self.arm = self.root / "arm"
         self.fired = self.root / "arm.fired"
         self.release = self.root / "arm.release"
+        self.second_fired = self.root / "arm.second.fired"
+        self.second_release = self.root / "arm.second.release"
         self.log = self.root / "daemon.log"
         self.daemon = None
         self.promote = False
+        self.group = False
         self.addCleanup(self.stop)
 
-    def start(self, action=None):
+    def start(self, action=None, *, second_fault=None):
         env = {**os.environ, "EIO_BACKEND": "posix"}
         if action:
             env.update(
@@ -90,14 +101,25 @@ class ConcurrentCommitTest(unittest.TestCase):
                 # second follows its rename and precedes its durable publish.
                 WG_FAULT_N="2",
             )
+            if second_fault is not None:
+                env.update(
+                    WG_FAULT_SECOND_PHASE=second_fault.phase,
+                    WG_FAULT_SECOND_MATCH=str(second_fault.path),
+                    WG_FAULT_SECOND_WHEN=second_fault.when,
+                    WG_FAULT_SECOND_N=str(second_fault.occurrence),
+                )
+                if second_fault.exact:
+                    env["WG_FAULT_SECOND_EXACT"] = "1"
         with self.log.open("ab") as log:
+            log_offset = log.tell()
             self.daemon = subprocess.Popen(
                 [str(EXE), "serve", str(self.root / "registry"), str(self.address),
-                 *(["--promote-waiting-reads"] if self.promote else [])],
+                 *(["--promote-waiting-reads"] if self.promote else []),
+                 *(["--group-planning-writes"] if self.group else [])],
                 env=env, stdout=log, stderr=log,
             )
         deadline = time.monotonic() + 10
-        while not is_listening(self.address):
+        while not is_current_daemon_ready(self.address, self.log, log_offset):
             self.assertIsNone(self.daemon.poll(), self.log.read_text())
             self.assertLess(time.monotonic(), deadline, self.log.read_text())
             time.sleep(.01)
@@ -129,7 +151,9 @@ class ConcurrentCommitTest(unittest.TestCase):
                 raise AssertionError(f"{method} timed out waiting for its response") from error
 
     def ok(self, method, params):
-        answer = self.call(method, params)
+        return self.result(self.call(method, params))
+
+    def result(self, answer):
         self.assertIn("result", answer, answer)
         return answer["result"]
 
@@ -140,6 +164,44 @@ class ConcurrentCommitTest(unittest.TestCase):
     def workspace_read(self, method, **params):
         return self.ok(method, {"workspace_id": "demo", **params})
 
+    def seed(self, action, **fault):
+        self.start(action, **fault)
+        self.ok("workspace.create", {
+            **IDENTITY, "mutation_id": "workspace", "name": "Read regression",
+            "root": str(self.workspace),
+        })
+        seed = self.ok("transaction.apply", {
+            **IDENTITY, "mutation_id": "seed",
+            "operations": [
+                {"method": "ticket.create", "params": {"ticket_id": "task", "title": "Original"}},
+                {"method": "ticket.create", "params": {"ticket_id": "other", "title": "Other"}},
+            ],
+        })
+        self.assertEqual(seed["meta"]["workspace_revision"], "1")
+
+    def head(self):
+        return json.loads((self.workspace / "HEAD.json").read_text())
+
+    def wait_for_publish_boundary(self, *, second=False, sequence="2"):
+        marker = self.second_fired if second else self.fired
+        deadline = time.monotonic() + 10
+        while not marker.is_file():
+            self.assertIsNone(self.daemon.poll(), self.log.read_text())
+            self.assertLess(time.monotonic(), deadline, f"publication barrier {marker.name} was not reached")
+            time.sleep(.01)
+        self.assertEqual(self.head()["sequence"], sequence)
+
+    def wait_for_queue_depth(self, expected):
+        deadline = time.monotonic() + 10
+        while True:
+            load = self.ok("daemon.load", {})["data"]
+            if int(load["queued_operations"]) == expected:
+                return
+            self.assertLess(time.monotonic(), deadline, load)
+            time.sleep(.01)
+
+
+class ConcurrentCommitTest(PlanningDaemonTestCase):
     def snapshot(self):
         return [self.workspace_read(method, **params) for method, params in READS]
 
@@ -163,39 +225,6 @@ class ConcurrentCommitTest(unittest.TestCase):
         self.assertEqual(set(tickets), set(ticket_ids))
         self.assertEqual(tickets["task"], title)
         self.assertEqual([item["body"] for item in discussion["data"]["items"]], comment_bodies)
-
-    def seed(self, action):
-        self.start(action)
-        self.ok("workspace.create", {
-            **IDENTITY, "mutation_id": "workspace", "name": "Read regression",
-            "root": str(self.workspace),
-        })
-        seed = self.ok("transaction.apply", {
-            **IDENTITY, "mutation_id": "seed",
-            "operations": [
-                {"method": "ticket.create", "params": {"ticket_id": "task", "title": "Original"}},
-                {"method": "ticket.create", "params": {"ticket_id": "other", "title": "Other"}},
-            ],
-        })
-        self.assertEqual(seed["meta"]["workspace_revision"], "1")
-
-    def wait_for_publish_boundary(self):
-        deadline = time.monotonic() + 10
-        while not self.fired.is_file():
-            self.assertIsNone(self.daemon.poll(), self.log.read_text())
-            self.assertLess(time.monotonic(), deadline, "HEAD sync barrier was not reached")
-            time.sleep(.01)
-        head = json.loads((self.workspace / "HEAD.json").read_text())
-        self.assertEqual(head["sequence"], "2")
-
-    def wait_for_queue_depth(self, expected):
-        deadline = time.monotonic() + 10
-        while True:
-            load = self.ok("daemon.load", {})["data"]
-            if int(load["queued_operations"]) == expected:
-                return
-            self.assertLess(time.monotonic(), deadline, load)
-            time.sleep(.01)
 
     def assert_previous_revision_while_parked(self, committed, continuation, page):
         self.assertEqual(self.snapshot(), committed)
@@ -306,7 +335,6 @@ class ConcurrentCommitTest(unittest.TestCase):
         self.promote = promote
         self.seed(action="pause-twice")
         self.arm.touch()
-        second_release = self.root / "arm.second.release"
         with ExitStack() as sockets:
             def send(method, params):
                 return sockets.enter_context(self.send(method, params, timeout=50))
@@ -332,10 +360,7 @@ class ConcurrentCommitTest(unittest.TestCase):
                     self.wait_for_queue_depth(3 + offset)
                 time.sleep(.15)  # Make both reads older than the promotion threshold.
                 self.release.touch()
-                deadline = time.monotonic() + 10
-                while not (self.root / "arm.second.fired").exists():
-                    self.assertLess(time.monotonic(), deadline, "second commit did not park")
-                    time.sleep(.01)
+                self.wait_for_publish_boundary(second=True, sequence="3")
                 self.assertIn("result", response(first))
                 self.assertIn("result", response(scope))
                 if promote:
@@ -343,7 +368,7 @@ class ConcurrentCommitTest(unittest.TestCase):
                 self.assertEqual(select.select([second, *readers], [], [], .05)[0], [])
             finally:
                 self.release.touch()
-                second_release.touch()
+                self.second_release.touch()
             self.assertEqual(response(second)["result"]["meta"]["workspace_revision"], "3")
             for reader in readers:
                 self.assertEqual(response(reader)["result"]["meta"]["workspace_revision"], "3")
@@ -361,5 +386,12 @@ class ConcurrentCommitTest(unittest.TestCase):
         self.check_interleaving(action="pause-error")
 
 
-if __name__ == "__main__":
+def run_daemon_tests():
+    global EXE, SHIM
+    EXE = Path(sys.argv.pop(1)).resolve()
+    SHIM = Path(sys.argv.pop(1)).resolve()
     unittest.main()
+
+
+if __name__ == "__main__":
+    run_daemon_tests()

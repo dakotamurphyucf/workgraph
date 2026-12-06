@@ -8,6 +8,15 @@ val read_with_limit : _ Eio.Path.t -> max_bytes:int -> string
 val write_new : _ Eio.Path.t -> string -> unit
 val replace : _ Eio.Path.t -> string -> unit
 
+(** The persistence owner must serialize all mutations of the directory and
+    keep it pinned against replacement throughout the call. Stage and sync each
+    file, sync the directory, rename each file and sync the directory again.
+    Refuses duplicate basenames, path separators, NUL and the special names [.]
+    and [..] before writing. An empty list syncs the directory, including any
+    installed entries the owner verified and synced separately. A failed call
+    can leave staged or renamed files. *)
+val replace_entries : _ Eio.Path.t -> files:(string * string) list -> unit
+
 (** Sync an existing regular file without replacing or truncating it. The
     persistence owner must hold the writer lock and separately sync its parent
     to adopt a potentially unpublished directory entry. *)

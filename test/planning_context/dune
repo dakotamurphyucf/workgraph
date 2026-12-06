@@ -37,8 +37,14 @@
   (= %{system} linux))
  (deps ../daemon_ready.py)
  (action
-  (run
-   python3
-   %{dep:concurrent_commit_test.py}
-   %{exe:../../bin/main.exe}
-   %{dep:fault_shim.so})))
+  (progn
+   (run
+    python3
+    %{dep:concurrent_commit_test.py}
+    %{exe:../../bin/main.exe}
+    %{dep:fault_shim.so})
+   (run
+    python3
+    %{dep:group_commit_test.py}
+    %{exe:../../bin/main.exe}
+    %{dep:fault_shim.so}))))

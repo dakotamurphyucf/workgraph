@@ -25,6 +25,31 @@ type t =
   ; mutable fenced : bool
   }
 
+type commit_member =
+  { name : string
+  ; bytes : string
+  ; blobs : (string * string) list
+  ; required_blobs : (string * int option) list
+  }
+
+type commit_group =
+  { store_generation : int
+  ; workspace_id : Id.Workspace.t
+  ; base_sequence : int
+  ; base_retained_bytes : int
+  ; history_capture : (Session_store.Capture.t, Problem.t) Result.t
+  ; last_sequence : int
+  ; last_digest : string option
+  ; candidate_receipts : receipt String.Map.t
+  ; members_rev : commit_member list
+  ; member_count : int
+  ; total_bytes : int
+  }
+
+type group_add_error =
+  | Group_full
+  | Transaction_rejected of Problem.t
+
 let next_cache_generation = Atomic.make 0
 let cache_generation t = t.cache_generation
 let root t = t.root
@@ -46,9 +71,13 @@ let lookup_receipt t ~key =
 
 let path t relative = Eio.Path.(t.fs / t.root / relative)
 
-let require_storage_directories t =
+let require_open t =
   if t.closed then Json.fail Workspace_closed "workspace is closed";
-  if t.fenced then Json.fail Outcome_unknown "workspace requires close and recovery";
+  if t.fenced then Json.fail Outcome_unknown "workspace requires close and recovery"
+;;
+
+let require_storage_directories t =
+  require_open t;
   match
     Disk.protect (fun () ->
       List.iter [ ""; "transactions"; "blobs"; ".local" ] ~f:(fun relative ->
@@ -453,132 +482,263 @@ let open_existing ~sw ~fs ~root =
         | Error error -> raise (Json.Decode_error error)))
 ;;
 
-let commit t ~prepared ~key ~request_hash =
-  let attempted_head = ref false in
-  let result =
-    Disk.protect (fun () ->
-      if t.closed then Json.fail Workspace_closed "workspace is closed";
-      if t.fenced then Json.fail Outcome_unknown "workspace requires close and recovery";
-      require_storage_directories t;
-      if not (Id.Workspace.equal t.workspace (State.workspace (State.candidate prepared)))
-      then Json.fail Conflict "prepared transaction belongs to another workspace";
-      if not (String.equal (Disk.read (path t "HEAD.json")) t.head_bytes)
-      then (
-        t.fenced <- true;
-        Json.fail Conflict "workspace head changed externally");
-      if not (String.equal (Disk.read (path t "workspace.json")) t.descriptor_bytes)
-      then (
-        t.fenced <- true;
-        Json.fail Conflict "workspace identity changed externally");
-      if State.revision (State.candidate prepared) <> t.sequence + 1
-      then Json.fail Conflict "stale prepared transaction";
-      if t.sequence >= Admission.Limit.maximum Planning_commits
-      then
-        raise
-          (Json.Decode_error
-             (Admission.refusal
-                Planning_commits
-                ~used:t.sequence
-                ~attempted:(t.sequence + 1)
-                ~kind:Invalid_argument));
-      validate_domain_history
-        (State.candidate prepared)
-        (Session_store.capture t.history |> Disk.unwrap);
-      let sequence = t.sequence + 1 in
-      let response =
-        Json.obj
-          [ "workspace_revision", Json.int sequence
-          ; "durable", `True
-          ; "result", State.result prepared
-          ]
-      in
-      let tx =
-        Json.obj
-          [ "version", Current_format.value Planning_transaction
-          ; ( "workspace_id"
-            , Id.Workspace.jsonaf_of_t (State.workspace (State.candidate prepared)) )
-          ; "sequence", Json.int sequence
-          ; "previous", Option.value_map t.head ~default:`Null ~f:Json.string
-          ; "key", Json.string key
-          ; "request_hash", Json.string request_hash
-          ; "events", State.events prepared
-          ; "response", response
-          ]
-      in
-      ignore (Storage.Transaction.of_json tx |> Disk.unwrap : Storage.Transaction.t);
-      if Map.mem t.receipts key
-      then Json.fail Idempotency_conflict "receipt already committed";
-      let bytes = Json.canonical tx in
-      if String.length bytes > 4 * 1024 * 1024
-      then Json.fail Invalid_argument "transaction exceeds 4 MiB";
-      if
-        t.retained_bytes + String.length bytes
-        > Admission.Limit.maximum Planning_transaction_bytes
-      then
-        raise
-          (Json.Decode_error
-             (Admission.refusal
-                Planning_transaction_bytes
-                ~used:t.retained_bytes
-                ~attempted:(t.retained_bytes + String.length bytes)
-                ~kind:Invalid_argument));
-      (* The current commit can reuse files it has already synchronized. A
-         pre-existing file outside that proof may be an interrupted publication. *)
-      let durable_blobs = ref String.Set.empty in
-      let verify_and_adopt_blob digest ~size_bytes =
-        ignore (verify_blob t ~digest ~size_bytes : int);
-        if not (Set.mem !durable_blobs digest)
-        then (
-          (* A complete-looking orphan can precede a failed installation sync. *)
-          Disk.sync_existing (path t ("blobs/" ^ digest));
-          Platform.sync_directory (path t "blobs");
-          durable_blobs := Set.add !durable_blobs digest)
-      in
-      List.iter (State.blobs prepared) ~f:(fun (digest, bytes) ->
-        let target = path t ("blobs/" ^ digest) in
-        match Eio.Path.kind ~follow:false target with
-        | `Not_found ->
-          Disk.replace target bytes;
-          durable_blobs := Set.add !durable_blobs digest
-        | `Regular_file ->
-          verify_and_adopt_blob digest ~size_bytes:(Some (String.length bytes))
-        | _ -> Json.fail Corrupt_store "invalid blob path");
-      List.iter (State.required_blobs prepared) ~f:(fun (digest, size_bytes) ->
-        verify_and_adopt_blob digest ~size_bytes);
-      let digest = Json.hash bytes in
-      let name = filename sequence digest in
-      let target = path t ("transactions/" ^ name) in
-      (match Eio.Path.kind ~follow:false target with
-       | `Not_found -> Disk.replace target bytes
-       | `Regular_file ->
-         if not (String.equal (Disk.read target) bytes)
-         then Json.fail Corrupt_store "transaction collision";
-         (* The matching file is still outside the committed chain. *)
-         Disk.sync_existing target;
-         Platform.sync_directory (path t "transactions")
-       | _ -> Json.fail Corrupt_store "invalid transaction path");
-      let head_bytes = Json.canonical (head_json sequence (Some digest)) in
-      attempted_head := true;
-      t.fenced <- true;
-      Disk.replace (path t "HEAD.json") head_bytes;
-      t.head <- Some digest;
-      t.head_bytes <- head_bytes;
-      t.sequence <- sequence;
-      t.transactions <- (name, bytes) :: t.transactions;
-      t.retained_bytes <- t.retained_bytes + String.length bytes;
-      t.receipts <- Map.set t.receipts ~key ~data:{ request_hash; response };
-      t.fenced <- false;
-      response)
+let commit_group_from_store t ~history_capture =
+  { store_generation = t.cache_generation
+  ; workspace_id = t.workspace
+  ; base_sequence = t.sequence
+  ; base_retained_bytes = t.retained_bytes
+  ; history_capture
+  ; last_sequence = t.sequence
+  ; last_digest = t.head
+  ; candidate_receipts = t.receipts
+  ; members_rev = []
+  ; member_count = 0
+  ; total_bytes = 0
+  }
+;;
+
+let begin_commit_group t =
+  Json.decode (fun () ->
+    require_open t;
+    commit_group_from_store t ~history_capture:(Session_store.cached_capture t.history))
+;;
+
+let group_receipt group ~key = Map.find group.candidate_receipts key
+let max_transaction_bytes = 4 * 1024 * 1024
+let max_group_bytes = max_transaction_bytes
+let max_group_members = 16
+
+let commit_group_at_capacity group =
+  group.member_count >= max_group_members || group.total_bytes >= max_group_bytes
+;;
+
+let require_prepared_workspace state ~workspace =
+  if not (Id.Workspace.equal workspace (State.workspace state))
+  then Json.fail Conflict "prepared transaction belongs to another workspace"
+;;
+
+let next_prepared_sequence state ~previous =
+  let sequence = previous + 1 in
+  if State.revision state <> sequence then Json.fail Conflict "stale prepared transaction";
+  if previous >= Admission.Limit.maximum Planning_commits
+  then
+    raise
+      (Json.Decode_error
+         (Admission.refusal
+            Planning_commits
+            ~used:previous
+            ~attempted:sequence
+            ~kind:Invalid_argument));
+  sequence
+;;
+
+let encode_member group ~prepared ~sequence ~key ~request_hash =
+  let response =
+    Json.obj
+      [ "workspace_revision", Json.int sequence
+      ; "durable", `True
+      ; "result", State.result prepared
+      ]
   in
-  match result with
-  | Ok response -> Ok response
-  | Error error when !attempted_head ->
+  let tx =
+    Json.obj
+      [ "version", Current_format.value Planning_transaction
+      ; "workspace_id", Id.Workspace.jsonaf_of_t group.workspace_id
+      ; "sequence", Json.int sequence
+      ; "previous", Option.value_map group.last_digest ~default:`Null ~f:Json.string
+      ; "key", Json.string key
+      ; "request_hash", Json.string request_hash
+      ; "events", State.events prepared
+      ; "response", response
+      ]
+  in
+  ignore (Storage.Transaction.of_json tx |> Disk.unwrap : Storage.Transaction.t);
+  if Map.mem group.candidate_receipts key
+  then Json.fail Idempotency_conflict "receipt already committed";
+  let bytes = Json.canonical tx in
+  if String.length bytes > max_transaction_bytes
+  then Json.fail Invalid_argument "transaction exceeds 4 MiB";
+  let used = group.base_retained_bytes + group.total_bytes in
+  let attempted = used + String.length bytes in
+  if attempted > Admission.Limit.maximum Planning_transaction_bytes
+  then
+    raise
+      (Json.Decode_error
+         (Admission.refusal
+            Planning_transaction_bytes
+            ~used
+            ~attempted
+            ~kind:Invalid_argument));
+  bytes, response
+;;
+
+let append_member group ~prepared ~sequence ~key ~request_hash ~bytes ~response =
+  let digest = Json.hash bytes in
+  let member =
+    { name = filename sequence digest
+    ; bytes
+    ; blobs = State.blobs prepared
+    ; required_blobs = State.required_blobs prepared
+    }
+  in
+  { group with
+    last_sequence = sequence
+  ; last_digest = Some digest
+  ; candidate_receipts =
+      Map.set group.candidate_receipts ~key ~data:{ request_hash; response }
+  ; members_rev = member :: group.members_rev
+  ; member_count = group.member_count + 1
+  ; total_bytes = group.total_bytes + String.length bytes
+  }
+;;
+
+let add_to_commit_group group ~prepared ~key ~request_hash =
+  if commit_group_at_capacity group
+  then Error Group_full
+  else (
+    let transaction =
+      Json.decode (fun () ->
+        let state = State.candidate prepared in
+        require_prepared_workspace state ~workspace:group.workspace_id;
+        let sequence = next_prepared_sequence state ~previous:group.last_sequence in
+        validate_domain_history state (Disk.unwrap group.history_capture);
+        let bytes, response =
+          encode_member group ~prepared ~sequence ~key ~request_hash
+        in
+        sequence, bytes, response)
+    in
+    match transaction with
+    | Error problem -> Error (Transaction_rejected problem)
+    | Ok (sequence, bytes, response) ->
+      if group.total_bytes + String.length bytes > max_group_bytes
+      then Error Group_full
+      else (
+        let group =
+          append_member group ~prepared ~sequence ~key ~request_hash ~bytes ~response
+        in
+        Ok (group, response)))
+;;
+
+let require_planning_head t =
+  if not (String.equal (Disk.read (path t "HEAD.json")) t.head_bytes)
+  then (
     t.fenced <- true;
-    Error
-      (Problem.create
-         Outcome_unknown
-         ("recover workspace before retrying: " ^ error.message))
-  | Error error -> Error error
+    Json.fail Conflict "workspace head changed externally");
+  if not (String.equal (Disk.read (path t "workspace.json")) t.descriptor_bytes)
+  then (
+    t.fenced <- true;
+    Json.fail Conflict "workspace identity changed externally")
+;;
+
+let require_matching_history t group =
+  let capture = Session_store.capture t.history |> Disk.unwrap in
+  let expected = Disk.unwrap group.history_capture in
+  if
+    not
+      (Option.equal
+         String.equal
+         (Session_store.Capture.head capture)
+         (Session_store.Capture.head expected))
+  then Json.fail Conflict "history changed after planning group preparation"
+;;
+
+let install_group_blobs t members =
+  (* The current commit can reuse files it has already synchronized. A
+     pre-existing file outside that proof may be an interrupted publication. *)
+  let durable_blobs = ref String.Set.empty in
+  let verify_and_adopt_blob digest ~size_bytes =
+    ignore (verify_blob t ~digest ~size_bytes : int);
+    if not (Set.mem !durable_blobs digest)
+    then (
+      (* A complete-looking orphan can precede a failed installation sync. *)
+      Disk.sync_existing (path t ("blobs/" ^ digest));
+      Platform.sync_directory (path t "blobs");
+      durable_blobs := Set.add !durable_blobs digest)
+  in
+  List.iter members ~f:(fun member ->
+    List.iter member.blobs ~f:(fun (digest, bytes) ->
+      let target = path t ("blobs/" ^ digest) in
+      match Eio.Path.kind ~follow:false target with
+      | `Not_found ->
+        Disk.replace target bytes;
+        durable_blobs := Set.add !durable_blobs digest
+      | `Regular_file ->
+        verify_and_adopt_blob digest ~size_bytes:(Some (String.length bytes))
+      | _ -> Json.fail Corrupt_store "invalid blob path");
+    List.iter member.required_blobs ~f:(fun (digest, size_bytes) ->
+      verify_and_adopt_blob digest ~size_bytes))
+;;
+
+let install_group_transactions t members =
+  let directory = path t "transactions" in
+  let files =
+    List.filter_map members ~f:(fun { name; bytes; _ } ->
+      let target = Eio.Path.(directory / name) in
+      match Eio.Path.kind ~follow:false target with
+      | `Not_found -> Some (name, bytes)
+      | `Regular_file ->
+        if not (String.equal (Disk.read target) bytes)
+        then Json.fail Corrupt_store "transaction collision";
+        (* An orphan is outside the committed chain, even with matching bytes. *)
+        Disk.sync_existing target;
+        None
+      | _ -> Json.fail Corrupt_store "invalid transaction path")
+  in
+  Disk.replace_entries directory ~files
+;;
+
+let install_commit_group t group members =
+  install_group_blobs t members;
+  install_group_transactions t members;
+  let head_bytes = Json.canonical (head_json group.last_sequence group.last_digest) in
+  let transactions =
+    List.fold members ~init:t.transactions ~f:(fun transactions member ->
+      (member.name, member.bytes) :: transactions)
+  in
+  t.fenced <- true;
+  (match Disk.protect (fun () -> Disk.replace (path t "HEAD.json") head_bytes) with
+   | Ok () -> ()
+   | Error error ->
+     Json.fail Outcome_unknown ("recover workspace before retrying: " ^ error.message));
+  t.head <- group.last_digest;
+  t.head_bytes <- head_bytes;
+  t.sequence <- group.last_sequence;
+  t.transactions <- transactions;
+  t.retained_bytes <- group.base_retained_bytes + group.total_bytes;
+  t.receipts <- group.candidate_receipts;
+  t.fenced <- false
+;;
+
+let commit_group t group =
+  Disk.protect (fun () ->
+    require_open t;
+    if group.store_generation <> t.cache_generation || group.base_sequence <> t.sequence
+    then Json.fail Conflict "stale prepared transaction group";
+    match List.rev group.members_rev with
+    | [] -> ()
+    | _ :: _ as members ->
+      require_storage_directories t;
+      require_planning_head t;
+      require_matching_history t group;
+      install_commit_group t group members)
+;;
+
+let commit t ~prepared ~key ~request_hash =
+  Disk.protect (fun () ->
+    require_storage_directories t;
+    let state = State.candidate prepared in
+    require_prepared_workspace state ~workspace:t.workspace;
+    require_planning_head t;
+    let sequence = next_prepared_sequence state ~previous:t.sequence in
+    let history = Session_store.capture t.history |> Disk.unwrap in
+    validate_domain_history state history;
+    let group = commit_group_from_store t ~history_capture:(Ok history) in
+    let bytes, response = encode_member group ~prepared ~sequence ~key ~request_hash in
+    let group =
+      append_member group ~prepared ~sequence ~key ~request_hash ~bytes ~response
+    in
+    install_commit_group t group group.members_rev;
+    response)
 ;;
 
 let with_history t ~f =

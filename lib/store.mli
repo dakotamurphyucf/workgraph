@@ -49,6 +49,45 @@ val has_ancestor : t -> digest:string -> bool
 val receipt : t -> key:string -> receipt option
 val lookup_receipt : t -> key:string -> (receipt option, Problem.t) Result.t
 
+type commit_group
+
+type group_add_error =
+  | Group_full
+  | Transaction_rejected of Problem.t
+
+(** Copy the current publication cursor, receipts and immutable history capture
+    on the persistence owner. The dispatcher can use the result during serial
+    preparation without accessing the opened store. *)
+val begin_commit_group : t -> (commit_group, Problem.t) Result.t
+
+(** Includes receipts for members already added to the group. Receipt responses
+    for those members remain provisional until [commit_group] succeeds. *)
+val group_receipt : commit_group -> key:string -> receipt option
+
+(** Whether the group has already reached either bound. Adding a member may
+    still exceed the byte bound when this returns [false]. *)
+val commit_group_at_capacity : commit_group -> bool
+
+(** The immutable group accepts at most 16 transactions and 4 MiB of canonical
+    transaction files. [prepared] must follow the exact preceding candidate, or
+    the starting state for an empty group. Validates and encodes the individual
+    transaction with its actual predecessor. The returned response is provisional.
+    A [Group_full] candidate may be prepared again against the published state
+    in a subsequent group. *)
+val add_to_commit_group
+  :  commit_group
+  -> prepared:State.prepared
+  -> key:string
+  -> request_hash:string
+  -> (commit_group * Jsonaf.t, group_add_error) Result.t
+
+(** On the persistence owner, require the original open store and publication
+    cursor. Sync every member file, including matching orphans, and publish one
+    durable HEAD for the full group. Empty groups do no I/O. Cancellation
+    propagates. Once HEAD publication begins, an interrupted attempt fences the
+    store until close and recovery. *)
+val commit_group : t -> commit_group -> (unit, Problem.t) Result.t
+
 (** [prepared] must come from this store's latest recovered/published state.
     Rejects a different workspace/revision, invalid receipt identity, or duplicate
     receipt before publication. The dispatcher owns pairing the exact immutable
