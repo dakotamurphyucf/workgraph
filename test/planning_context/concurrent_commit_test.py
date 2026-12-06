@@ -281,6 +281,8 @@ class ConcurrentCommitTest(PlanningDaemonTestCase):
             self.kind(original_answer, "Outcome_unknown")
             self.kind(retry_answer, "Outcome_unknown")
             self.assertEqual(self.snapshot(), committed)
+            feed = self.workspace_read("changes.read", after="1")["data"]
+            self.assertEqual((feed["through"], feed["items"]), ("1", []))
             self.kind(self.call("workspace.receipt", IDENTITY), "Outcome_unknown")
             self.kind(self.call("ticket.create", {
                 **IDENTITY, "mutation_id": "while-fenced",
@@ -318,6 +320,10 @@ class ConcurrentCommitTest(PlanningDaemonTestCase):
                     "ticket.context", {"workspace_id": "demo", "ticket_id": "task"}, timeout=50,
                 ))
                 self.wait_for_queue_depth(2)
+                feed = sockets.enter_context(self.send(
+                    "changes.read", {"workspace_id": "demo"}, timeout=50,
+                ))
+                self.wait_for_queue_depth(3)
                 self.assertEqual(select.select([writer, closer, reader], [], [], 0)[0], [])
             finally:
                 self.release.touch()
@@ -326,10 +332,85 @@ class ConcurrentCommitTest(PlanningDaemonTestCase):
             closed = response(closer)
             self.assertIn("result", closed, closed)
             self.kind(response(reader), "Workspace_closed")
+            self.kind(response(feed), "Workspace_closed")
         for method, params in READS:
             self.kind(self.call(method, {"workspace_id": "demo", **params}), "Workspace_closed")
         self.ok("workspace.open", {**IDENTITY, "mutation_id": "reopen"})
         self.assert_committed_revision(committed["result"])
+
+    def check_feed_window(self, first_method):
+        self.seed(action="pause")
+        first_params = {"workspace_id": "demo", "after": "0", "limit": "1"}
+        self.arm.touch()
+        with ExitStack() as sockets:
+            def send(method, params):
+                return sockets.enter_context(self.send(method, params, timeout=50))
+
+            writer = send("transaction.apply", {**IDENTITY, "operations": OPERATIONS})
+            self.wait_for_publish_boundary()
+            try:
+                if first_method == "changes.wait":
+                    first_params.update(source="planning", timeout_ms="25000")
+                page = self.ok(first_method, first_params)["data"]
+                self.assertEqual([x["revision"] for x in page["items"]], ["1"])
+                second_method = "changes.wait" if first_method == "changes.read" else "changes.read"
+                params = {"workspace_id": "demo", "cursor": page["cursor"], "limit": "1"}
+                if second_method == "changes.wait":
+                    params["timeout_ms"] = "25000"
+                observer = send(second_method, params)
+                self.wait_for_queue_depth(1)
+                history = send("changes.read", {"workspace_id": "demo", "source": "history"})
+                self.wait_for_queue_depth(2)
+                self.assertEqual(select.select([writer, observer, history], [], [], .05)[0], [])
+            finally:
+                self.release.touch()
+            self.assertEqual(self.result(response(writer))["meta"]["workspace_revision"], "2")
+            data = self.result(response(observer))["data"]
+            self.assertEqual([x["revision"] for x in data["items"]], ["2"])
+            self.assertEqual(self.result(response(history))["data"]["source"], "history")
+
+    def test_direct_feed_uses_one_publication_slot(self):
+        self.check_feed_window("changes.read")
+
+    def test_wait_feed_uses_same_publication_slot(self):
+        self.check_feed_window("changes.wait")
+
+    def test_canceled_wait_releases_reservation_and_excess_read_keeps_fifo(self):
+        self.seed(action="pause-twice")
+        self.arm.touch()
+        with ExitStack() as sockets:
+            def send(method, params):
+                return sockets.enter_context(self.send(method, params, timeout=50))
+
+            first = send("transaction.apply", {**IDENTITY, "operations": OPERATIONS})
+            self.wait_for_publish_boundary()
+            try:
+                self.assertEqual(self.workspace_read("changes.read")["data"]["through"], "1")
+                second = send("comment.add", {
+                    **IDENTITY, "mutation_id": "second", "target": TARGET, "body": "Next",
+                })
+                self.wait_for_queue_depth(1)
+                with self.send("changes.wait", {
+                    "workspace_id": "demo", "after": "1", "timeout_ms": "25000",
+                }):
+                    self.wait_for_queue_depth(2)
+                self.wait_for_queue_depth(1)
+                feed = send("changes.read", {"workspace_id": "demo", "after": "1"})
+                self.wait_for_queue_depth(2)
+                excess = send("changes.read", {"workspace_id": "demo", "after": "1"})
+                self.wait_for_queue_depth(3)
+                # Let the feed pacing interval expire before releasing the first commit.
+                self.assertEqual(select.select([feed, excess], [], [], .05)[0], [])
+                self.release.touch()
+                self.wait_for_publish_boundary(second=True, sequence="3")
+                self.assertEqual(self.result(response(first))["meta"]["workspace_revision"], "2")
+                self.assertEqual(self.result(response(feed))["data"]["through"], "2")
+                self.assertEqual(select.select([second, excess], [], [], .05)[0], [])
+            finally:
+                self.release.touch()
+                self.second_release.touch()
+            self.assertEqual(self.result(response(second))["meta"]["workspace_revision"], "3")
+            self.assertEqual(self.result(response(excess))["data"]["through"], "3")
 
     def check_waiting_read(self, promote):
         self.promote = promote

@@ -37,8 +37,15 @@ acknowledged revision or a later one in the same open workspace. For queries tha
 `at_revision`, use the revision returned by the first page to continue it.
 
 A queued workspace close, reopen, registration change or restore takes
-precedence over a later read. Search that reads stored content, receipt
-lookups and observer polls continue through their existing dispatch paths.
+precedence over a later read. Planning `changes.read` and the short reads inside planning `changes.wait`
+share one scheduling reservation across connections. It reads the last
+published planning state, either during a disk commit or between dispatcher
+turns. With other requests queued, the dispatcher normally spaces reserved
+reads at least 25 ms apart so a single page can cover several writes. It
+services a reservation before going idle or crossing a workspace lifecycle
+boundary. The interval is a batching policy, and response latency can exceed it.
+Excess reads use normal admission. History feeds, receipt lookups and
+searches that need stored content keep their disk-backed dispatch paths.
 If publication returns `Outcome_unknown`, the last published view remains
 readable. After closing and reopening the workspace or restarting the daemon, inspect
 the receipt using the original write identity.

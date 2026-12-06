@@ -115,8 +115,34 @@ already queued for one workspace. Eligible methods are `comment.add`,
 `run.register`, `ticket.claim_next`, `ticket.start`, `ticket.progress`, and
 `ticket.finish`. Each committed request keeps its own revision, receipt and
 exact retry identity. Keep saving each durable request before sending it.
-Ordinary daemon startup publishes writes one at a time. Compare the switch
-with that default on your host if sustained write traffic warrants it.
+Ordinary daemon startup publishes writes one at a time. We recommend grouping
+for high-concurrency deployments with bursts of claims, progress updates or
+finishes. Grouping starts with writes already waiting, so a single writer does
+not wait for a batch to fill.
+
+Planning feed readers (`changes.read` and `changes.wait`) share one reserved
+opportunity to read the last durable revision while other work is queued. This
+is enabled in both publication modes. Follow the returned cursor to catch up
+across pages. A page can include many writes. During a burst the daemon
+normally spaces reserved reads at least 25 ms apart, which reduces how often
+a monitoring client needs to refresh. An idle daemon serves the feed immediately.
+
+### macOS connection refusals during a launch burst
+
+If many clients open fresh local connections at once and see pre-send
+`ECONNREFUSED`, check `sysctl -n kern.ipc.somaxconn`. This system-wide setting
+caps the queue of connections waiting for the daemon to accept them. Workgraph
+requests 1,280 slots. On the tested Mac the default was 128. In eight matched
+1,000-agent runs, raising the ceiling to 1,280 eliminated pre-send retries.
+Ordinary desktop use needs no tuning.
+
+For a temporary comparison, record the original value, run
+`sudo sysctl -w kern.ipc.somaxconn=1280`, and start a fresh daemon listener.
+Restore the recorded value with `sudo sysctl -w kern.ipc.somaxconn=ORIGINAL`,
+substituting the number you recorded. A running listener keeps its existing
+queue limit until restarted. This setting affects connection admission.
+Once a request reaches the daemon, write throughput and read latency still
+depend on the workload and storage.
 
 ### `workspace.create`
 

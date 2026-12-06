@@ -12,7 +12,8 @@ handoff and resource metadata queries this way. It uses the existing request
 admission limits, query validation, response format and revision checks. The
 capture lives only for the query. There is no queue of retained workspace
 snapshots. Writes, receipts, storage-backed search, history joins and observer
-polls follow their existing paths.
+polls followed their existing paths in this comparison. For subsequent planning
+feed scheduling, see [observer latency](observer-latency.md).
 
 A workspace lifecycle operation reserves its place before enqueueing. While a
 close, reopen, registration change, restore or shutdown is pending, reads go

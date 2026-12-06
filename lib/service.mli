@@ -20,9 +20,10 @@
     most recently published state at execution. An overlapping read may see the
     previous revision, and a read started after acknowledgement sees that write
     or a later revision within the same open workspace generation. Pending
-    workspace lifecycle operations retain FIFO
-    dispatch. Observer polls, receipts and storage-backed reads retain their
-    existing dispatch paths.
+    workspace lifecycle operations retain FIFO dispatch. One planning change-feed read
+    (direct or inside changes.wait) may reserve service between dispatcher turns
+    or during planning publication. Both paths share the per-turn allowance.
+    History feeds continue through the storage owner.
     daemon.load samples ingress on its owning domain even while dispatch is
     waiting on disk.
     Admission canonicalizes workspace/restore
@@ -41,7 +42,7 @@ val run : env:Eio_unix.Stdenv.base -> registry:string -> socket:string -> unit
 
 (** As [run], with optional promotion of one queued ticket.context or
     ticket.list during a slow planning commit. A pending lifecycle change keeps
-    the request in FIFO order. [run] uses the default FIFO policy. *)
+    the request in FIFO order. [run] leaves queued ticket reads in FIFO order. *)
 val run_with_read_scheduling
   :  promote_waiting_reads:bool
   -> env:Eio_unix.Stdenv.base

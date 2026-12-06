@@ -1289,6 +1289,12 @@ rollover, not silent pruning or an automatic migration.
 
 ## Limits and operational care
 
+For deployments where many agents claim or update tickets together, start the
+daemon with `workgraph serve "$REGISTRY" "$SOCKET" --group-planning-writes`.
+It shares disk publication across waiting writes while preserving each writer's
+durable acknowledgement. Ordinary local use can keep the default.
+See [high-concurrency operation and Mac connection backlogs](skills/workgraph/references/administration.md#group-queued-planning-writes).
+
 - The daemon is local and cooperative. Actor identity, capability declarations,
   reservations and reported run state do not authenticate users or prove liveness.
 - Current daemon reads support current schemas only. Use the explicit supported

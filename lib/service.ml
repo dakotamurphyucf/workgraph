@@ -492,10 +492,39 @@ let serve_with
        Only accepted queue entries are indexed. Admission and the stream bound
        still apply while a caller is waiting to enqueue. *)
     let waiting_ticket_reads = Doubly_linked.create () in
+    (* One observer may reserve the next dispatcher turn independently of the
+       bounded request stream. A saturated stream can have hundreds of fibers
+       waiting even to insert their FIFO marker. *)
+    let reserved_feed = ref None in
+    let serving_request = ref false in
+    let feed_slot_available = ref false in
+    (* With queued work, coalesce wakeups into short batches. An idle daemon
+       or a scope barrier drains the reservation before the dispatcher parks
+       or changes workspace generation. No timer or polling fiber is needed. *)
+    let last_feed_service = ref None in
+    let feed_due () =
+      Eio.Stream.is_empty requests
+      || Option.value_map !last_feed_service ~default:true ~f:(fun last ->
+        Float.(Mtime.Span.to_float_ns (Mtime.span last (now ())) >= 25_000_000.))
+    in
+    let consume_feed_slot () =
+      feed_slot_available := false;
+      last_feed_service := Some (now ())
+    in
+    let serve_reserved_feed () =
+      match !reserved_feed with
+      | None -> ()
+      | Some read ->
+        reserved_feed := None;
+        consume_feed_slot ();
+        read ()
+    in
     (* Prefer a waiting ticket only when it is at least 100 ms old and the
        storage worker is still busy after 2 ms. At most one such read runs
        per commit. Lifecycle reservations are checked again after the wait. *)
     let await_publication publication =
+      if !feed_slot_available && Int.equal !pending_scope_changes 0 && feed_due ()
+      then serve_reserved_feed ();
       (match Doubly_linked.first waiting_ticket_reads with
        | Some (enqueued, read)
          when Int.equal !pending_scope_changes 0
@@ -1911,6 +1940,14 @@ let serve_with
             append group value.state [] request resolver)
       in
       let rec loop () =
+        serving_request := false;
+        feed_slot_available := true;
+        (* A reservation precedes any lifecycle request accepted after it.
+           Consult the published state before taking the next FIFO message. *)
+        if
+          Option.is_some !reserved_feed
+          && ((not (Int.equal !pending_scope_changes 0)) || feed_due ())
+        then serve_reserved_feed ();
         let message =
           match !lookahead with
           | Some msg ->
@@ -1918,6 +1955,7 @@ let serve_with
             msg
           | None -> Eio.Stream.take requests
         in
+        serving_request := true;
         (match message with
          | Request (Some queued, _, _) -> Service_admission.dequeue ingress queued
          | Request (None, _, _)
@@ -2136,8 +2174,41 @@ let serve_with
            Exn.reraise exn "enqueue ticket read");
         Eio.Promise.await promise
       in
-      let poll_query query =
-        Service_admission.poll ingress ~f:(fun () -> submit query |> Disk.unwrap)
+      let submit_feed_read request =
+        if (not !serving_request) || not (Int.equal !pending_scope_changes 0)
+        then submit request
+        else if
+          !publishing_planning_write
+          && !feed_slot_available
+          && Option.is_none !reserved_feed
+          && feed_due ()
+        then (
+          consume_feed_slot ();
+          Service_admission.with_dispatch ingress ~f:(fun () -> dispatch request))
+        else if Option.is_some !reserved_feed
+        then submit request
+        else (
+          let promise, resolve = Eio.Promise.create () in
+          let queued = Service_admission.enqueue ingress ~now:(now ()) in
+          reserved_feed
+          := Some
+               (fun () ->
+                 Service_admission.dequeue ingress queued;
+                 Eio.Promise.resolve
+                   resolve
+                   (Service_admission.with_dispatch ingress ~f:(fun () ->
+                      dispatch request)));
+          Exn.protect
+            ~f:(fun () -> Eio.Promise.await promise)
+            ~finally:(fun () ->
+              if not (Eio.Promise.is_resolved promise)
+              then (
+                reserved_feed := None;
+                Service_admission.dequeue ingress queued)))
+      in
+      let poll_query ?(planning_feed = false) query =
+        Service_admission.poll ingress ~f:(fun () ->
+          (if planning_feed then submit_feed_read query else submit query) |> Disk.unwrap)
       in
       let wait_on_workspace workspace ~condition ~poll =
         let original = get_loaded workspace in
@@ -2178,7 +2249,14 @@ let serve_with
                 ; "params", Disk.unwrap (Change_feed_api.Request.read_params !current)
                 ]
             in
-            let result = poll_query query in
+            let result =
+              poll_query
+                ~planning_feed:
+                  (Change_feed_api.Source.equal
+                     (Change_feed_api.Request.source decoded)
+                     Planning)
+                query
+            in
             latest := Some result;
             let needs_larger_budget =
               match Json.field result "needs_larger_budget" with
@@ -2424,6 +2502,16 @@ let serve_with
                   then
                     Service_admission.with_dispatch ingress ~f:(fun () ->
                       dispatch request)
+                  else if
+                    String.equal method_ "changes.read"
+                    &&
+                    match params with
+                    | `Object _ ->
+                      (match Json.optional params "source" with
+                       | None | Some (`String "planning") -> true
+                       | _ -> false)
+                    | _ -> false
+                  then submit_feed_read request
                   else if
                     promote_waiting_reads
                     && (String.equal method_ "ticket.context"
