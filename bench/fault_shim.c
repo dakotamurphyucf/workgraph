@@ -1,8 +1,9 @@
 /* Linux-only qualification shim, never linked into the application.
    LD_PRELOAD plus EIO_BACKEND=posix intercepts actual libc persistence calls.
-   An external arm file enables exactly one matching failure, before or after
-   the syscall. A marker proves the intended boundary was exercised. This models
-   error returns/process exit, not power loss or device-cache guarantees. */
+   An external arm file enables one matching interception before or after the
+   syscall. A .fired marker proves the boundary was reached. The pause and
+   pause-error actions wait for a .release file alongside the arm file. This
+   models an in-flight operation, error return, or process exit. */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include <dlfcn.h>
@@ -16,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *arm_path, *match_path, *phase_name, *when_name, *action_name;
@@ -55,6 +57,19 @@ static int at_path(int fd, const char *name, char *result) {
   return snprintf(result, PATH_MAX, "%s/%s", base, name) < PATH_MAX;
 }
 
+static void wait_for_release(void) {
+  char path[PATH_MAX];
+  if (snprintf(path, sizeof path, "%s.release", arm_path) >= (int)sizeof path)
+    _exit(89);
+  const struct timespec interval = { .tv_nsec = 10000000 };
+  for (int attempt = 0; attempt < 6000; ++attempt) {
+    if (access(path, F_OK) == 0) return;
+    if (errno != ENOENT) break;
+    nanosleep(&interval, NULL);
+  }
+  _exit(89);
+}
+
 static int inject(const char *phase, const char *path, const char *when) {
   int saved_errno = errno;
   if (!arm_path || !match_path || !phase_name || !when_name ||
@@ -80,6 +95,14 @@ static int inject(const char *phase, const char *path, const char *when) {
   if (fd < 0) _exit(88);
   close(fd);
   if (action_name && !strcmp(action_name, "exit")) _exit(86);
+  if (action_name &&
+      (!strcmp(action_name, "pause") || !strcmp(action_name, "pause-error"))) {
+    wait_for_release();
+    if (!strcmp(action_name, "pause")) {
+      errno = saved_errno;
+      return 0;
+    }
+  }
   errno = error_number;
   return 1;
 }

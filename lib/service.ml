@@ -25,6 +25,49 @@ type history_lane =
   | Fast
   | Slow
 
+(* Only methods evaluated entirely from the published State.t belong here.
+   Disk-backed reads and joins must go through their owning dispatcher. *)
+let reads_published_state = function
+  | "workspace.get"
+  | "workspace.overview"
+  | "actor.list"
+  | "label.list"
+  | "status.list"
+  | "project.list"
+  | "project.get"
+  | "project.brief"
+  | "milestone.list"
+  | "milestone.get"
+  | "ticket.list"
+  | "ticket.ready"
+  | "ticket.resolve"
+  | "ticket.context"
+  | "ticket.blockers"
+  | "ticket.readiness"
+  | "comment.list"
+  | "comment.get"
+  | "comment.history"
+  | "handoff.get"
+  | "handoff.history"
+  | "activity.since"
+  | "resource.list"
+  | "resource.history"
+  | "resource.get" -> true
+  | _ -> false
+;;
+
+let changes_workspace_scope = function
+  | "workspace.create"
+  | "workspace.register"
+  | "workspace.open"
+  | "workspace.close"
+  | "workspace.unregister"
+  | "workspace.restore"
+  | "daemon.restore_all"
+  | "daemon.shutdown" -> true
+  | _ -> false
+;;
+
 type message =
   | Request of
       Service_admission.queued option
@@ -419,6 +462,10 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
          | Comment -> "comment_"
          | Resource -> "resource_")
     in
+    (* Reserve before enqueue can yield. After acceptance the dispatcher owns the
+       reservation even if the requesting connection goes away. *)
+    let pending_scope_changes = ref 0 in
+    let publishing_planning_write = ref false in
     let dispatch request =
       Json.decode (fun () ->
         Protocol.validate_server_request request |> Disk.unwrap;
@@ -452,6 +499,10 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
           value
         in
         match method_ with
+        | method_ when reads_published_state method_ ->
+          let value = get_loaded (Json.text (get "workspace_id")) in
+          State.query ~now_unix_ms:observed_unix_ms value.state ~method_ ~params
+          |> Disk.unwrap
         | method_ when String.equal method_ (Api_method.name Daemon_methods.shutdown) ->
           Api_method.invoke Daemon_methods.shutdown ~params ~f:(fun () -> Ok true)
           |> Disk.unwrap
@@ -1588,34 +1639,6 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
           let value = get_loaded (Json.text (get "workspace_id")) in
           State.query ~now_unix_ms:observed_unix_ms value.state ~method_ ~params
           |> Disk.unwrap
-        | "workspace.get"
-        | "workspace.overview"
-        | "actor.list"
-        | "label.list"
-        | "status.list"
-        | "project.list"
-        | "project.get"
-        | "project.brief"
-        | "milestone.list"
-        | "milestone.get"
-        | "ticket.list"
-        | "ticket.ready"
-        | "ticket.resolve"
-        | "ticket.context"
-        | "ticket.blockers"
-        | "ticket.readiness"
-        | "comment.list"
-        | "comment.get"
-        | "comment.history"
-        | "handoff.get"
-        | "handoff.history"
-        | "activity.since"
-        | "resource.list"
-        | "resource.history"
-        | "resource.get" ->
-          let value = get_loaded (Json.text (get "workspace_id")) in
-          State.query ~now_unix_ms:observed_unix_ms value.state ~method_ ~params
-          |> Disk.unwrap
         | _ ->
           let identity, command_params =
             Mutation_request.of_params params |> Disk.unwrap
@@ -1716,7 +1739,12 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                   ]
               | Prepared prepared ->
                 let response =
-                  worker (fun () -> Store.commit value.store ~prepared ~key ~request_hash)
+                  publishing_planning_write := true;
+                  Exn.protect
+                    ~finally:(fun () -> publishing_planning_write := false)
+                    ~f:(fun () ->
+                      worker (fun () ->
+                        Store.commit value.store ~prepared ~key ~request_hash))
                   |> release_failed_upload
                   |> Disk.unwrap
                 in
@@ -1852,6 +1880,8 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
              let result =
                Service_admission.with_dispatch ingress ~f:(fun () -> dispatch request)
              in
+             if changes_workspace_scope (Json.text (Json.field request "method"))
+             then Int.decr pending_scope_changes;
              Eio.Promise.resolve resolver result)
          | Export_finished (id, result) ->
            Eio.Cancel.protect (fun () ->
@@ -1903,9 +1933,14 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
       let submit request =
         let promise, resolver = Eio.Promise.create () in
         let queued = Service_admission.enqueue ingress ~now:(now ()) in
+        let scope_change =
+          changes_workspace_scope (Json.text (Json.field request "method"))
+        in
+        if scope_change then Int.incr pending_scope_changes;
         (match Eio.Stream.add requests (Request (Some queued, request, resolver)) with
          | () -> ()
          | exception exn ->
+           if scope_change then Int.decr pending_scope_changes;
            Service_admission.dequeue ingress queued;
            Exn.reraise exn "enqueue request");
         Eio.Promise.await promise
@@ -2191,6 +2226,13 @@ let serve_with ~env ~registry ~listen ~handle_signals ~on_ready =
                       Api_method.invoke Daemon_methods.load ~params ~f:(fun () ->
                         Ok (Service_admission.snapshot ingress ~now:(now ())))
                       |> Disk.unwrap)
+                  else if
+                    !publishing_planning_write
+                    && Int.equal !pending_scope_changes 0
+                    && reads_published_state method_
+                  then
+                    Service_admission.with_dispatch ingress ~f:(fun () ->
+                      dispatch request)
                   else submit request)
           in
           (* Starting cancellation in the dispatcher can race this connection's

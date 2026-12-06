@@ -27,6 +27,22 @@ implementation or compatibility branch.
 | Heartbeats | A private `.local` advisory cache, coalesced across the workspace | Responses distinguish the latest observation from the persisted observation. Close/shutdown flush the cache when possible. It is excluded from portable history and cannot grant ownership |
 | Exports and restores | Immutable planning revision plus history HEAD, complete verified inventory, fresh staging root, synced publication | Retries retain the original capture vector. Both domain and history ancestry participate in one-writer Git handoffs. Fenced owners can still close for recovery |
 
+### Reading during a planning write
+
+If one client updates a ticket while another opens it, `ticket.context`,
+`ticket.list` and `comment.list` can answer from the last published planning
+revision while the write is syncing to disk. The planning data in one response
+comes from that revision. A read started after the write succeeds sees the
+acknowledged revision or a later one in the same open workspace. For queries that accept
+`at_revision`, use the revision returned by the first page to continue it.
+
+A queued workspace close, reopen, registration change or restore takes
+precedence over a later read. Search that reads stored content, receipt
+lookups and observer polls continue through their existing dispatch paths.
+If publication returns `Outcome_unknown`, the last published view remains
+readable. After closing and reopening the workspace or restarting the daemon, inspect
+the receipt using the original write identity.
+
 A review decision refers to an exact submission, manifest, contract, and policy.
 Later evidence cannot reuse an earlier approval. Rejection creates actionable
 communication; changing declared inputs creates reconciliation records. Completed

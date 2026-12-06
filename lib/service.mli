@@ -15,6 +15,14 @@
     observers and the short reads they issue have separate capacity limits.
     Planning and history wakeups use workspace-local conditions. The dispatcher
     publishes state and signals its observers only after durable commit.
+    Selected pure planning reads (including ticket.context, ticket.list and comment.list)
+    may run on the service domain while a write waits for disk. They capture the
+    most recently published state at execution. An overlapping read may see the
+    previous revision, and a read started after acknowledgement sees that write
+    or a later revision within the same open workspace generation. Pending
+    workspace lifecycle operations retain FIFO
+    dispatch. Observer polls, receipts and storage-backed reads retain their
+    existing dispatch paths.
     daemon.load samples ingress on its owning domain even while dispatch is
     waiting on disk.
     Admission canonicalizes workspace/restore

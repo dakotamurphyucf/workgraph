@@ -13,3 +13,32 @@
   ../../skills/workgraph/scripts/history-adapter.py)
  (action
   (run python3 %{dep:socket_test.py} %{exe:../../bin/main.exe})))
+
+(rule
+ (enabled_if
+  (= %{system} linux))
+ (targets fault_shim.so)
+ (action
+  (run
+   cc
+   -shared
+   -fPIC
+   -O2
+   -Wall
+   -Wextra
+   -o
+   %{targets}
+   %{dep:../../bench/fault_shim.c}
+   -ldl)))
+
+(rule
+ (alias runtest)
+ (enabled_if
+  (= %{system} linux))
+ (deps ../daemon_ready.py)
+ (action
+  (run
+   python3
+   %{dep:concurrent_commit_test.py}
+   %{exe:../../bin/main.exe}
+   %{dep:fault_shim.so})))
