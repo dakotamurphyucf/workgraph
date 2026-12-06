@@ -320,6 +320,13 @@ Results are in `result.data.results` in input order, each with `method` and its
 normal `data`; template expansion has one outer result with tagged internal results.
 External tools and file edits are never rolled back by this transaction.
 
+Use one transaction for related changes one caller already has ready, such as
+creating a ticket and recording its prerequisite. Keep work that depends on an
+intervening read, an external action, or a separate acknowledgement in separate
+requests. Independent actors and runs each keep their own mutation identity and
+saved request. If an acknowledgement is lost, retry the entire saved
+transaction with its original identity. [CLI and wire contract](cli-contract.md)
+
 A creation can bind an `as` alias. Use `"$alias"` only in supported typed ID positions,
 including nested declared references. Aliases are type-checked; text stays literal.
 Forward IDs resolve but do not bypass operations requiring an entity to already

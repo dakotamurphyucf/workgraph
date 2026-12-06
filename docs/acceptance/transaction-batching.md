@@ -82,9 +82,9 @@ operations. The measurements do not estimate savings for a full agent workflow.
 
 ## Independent requests
 
-The service currently prepares each real write against the last published
-state, commits it and then publishes the new in-memory state. Each successful
-request has its own sequence, chained file, mutation key, request hash and
+With default single-write publication, the service prepares each write against
+the last published state, commits it and publishes the new in-memory state.
+Each successful request has its own sequence, chained file, mutation key, request hash and
 stored response. The store syncs the transaction payload and its directory
 entries before it can replace and sync the workspace's HEAD. Recovery walks
 from HEAD and reconstructs each receipt from its transaction.
@@ -133,8 +133,6 @@ After a third interruption with HEAD renamed and no final directory sync,
 the daemon reopened with all 16 receipts present and exact retries succeeded.
 These probes used an intact filesystem to check replay and ordering.
 
-The prototype establishes storage-format feasibility and measures storage
-installation time. Live grouping requires a dispatcher and store change with
-multi-request fault injection, uncertainty fencing, exact receipt handling and
-read and lifecycle barrier tests. Keep serving independent requests through
-the current commit path until that behavior is qualified.
+The prototype established storage-format feasibility and measured storage
+installation time. The live implementation uses a separate opt-in and has its
+own [grouped planning publication measurements](grouped-planning-writes.md).

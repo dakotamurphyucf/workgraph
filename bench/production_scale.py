@@ -63,6 +63,8 @@ def options():
     parser.add_argument("--rpc-timeout", type=float, default=60, help="Seconds per client RPC.")
     parser.add_argument("--connect-retries", type=int, default=0,
                         help="Transient connect retries per RPC with bounded backoff and jitter.")
+    parser.add_argument("--group-planning-writes", action="store_true",
+                        help="Opt in to grouped publication on the measured daemon.")
     args = parser.parse_args()
     if not args.directory.is_absolute():
         parser.error("output directory must be absolute")
@@ -284,17 +286,21 @@ def hardware():
 
 
 class Daemon:
-    def __init__(self, args, rpc, root, log):
+    def __init__(self, args, rpc, root, log, *, group_planning_writes=False):
         self.args = args
         self.rpc = rpc
         self.root = root
         self.log = log
+        self.group_planning_writes = group_planning_writes
         self.process = None
 
     async def start(self):
         began = time.perf_counter()
+        command = [str(self.args.executable), "serve", str(self.root / "registry"), self.rpc.address]
+        if self.group_planning_writes:
+            command.append("--group-planning-writes")
         self.process = subprocess.Popen(
-            [str(self.args.executable), "serve", str(self.root / "registry"), self.rpc.address],
+            command,
             stdout=self.log, stderr=self.log,
         )
         while milliseconds(began) < self.args.rpc_timeout * 1000:
@@ -732,7 +738,7 @@ async def run_scenario(name, args, report, has_daemon_load):
     with tempfile.TemporaryDirectory(prefix="wg-scale-") as socket_dir, (root / "daemon.log").open("wb") as log:
         address = str(Path(socket_dir) / "s")
         rpc = RpcClient(address, args.rpc_timeout, args.connect_retries, report, name)
-        daemon = Daemon(args, rpc, root, log)
+        daemon = Daemon(args, rpc, root, log, group_planning_writes=args.group_planning_writes)
         try:
             _, ready_ms = await daemon.start()
             report.emit("empty_start", scenario=name, ready_ms=ready_ms, rss_bytes=daemon.rss_bytes())

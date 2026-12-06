@@ -137,6 +137,11 @@ Use [participant discovery](references/coordination.md#discover-participants) fo
 registered and observed writers. Neither observation age nor an expired lease
 proves a process stopped. The harness owns launch backoff and source isolation.
 
+Spread agent starts across a short window when releasing a large cohort. Evenly
+spaced starts spread the initial registration and claim connections. Measure
+connection retries and assignment and completion times on the target host. Keep
+the exact saved request for any mutation that may already have been sent.
+
 Keep fact summaries below about 3 KiB: the 4096 canonical-byte cap covers the whole
 replacement value, including later verdict fields. Put full findings, shared input
 and verification evidence in pinned [resources](references/resources.md). JSON null

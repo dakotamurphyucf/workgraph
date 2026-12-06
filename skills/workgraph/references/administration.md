@@ -102,6 +102,22 @@ If registry_requires_restart is true, restart the daemon before non-diagnostic o
 
 Gracefully drains admitted operations and active export cancellation/results. Reconnect by restarting the same daemon configuration; do not delete stored data.
 
+### Group queued planning writes
+
+Enable grouped publication when starting the daemon with absolute paths.
+
+```sh
+workgraph serve "$REGISTRY" "$SOCKET" --group-planning-writes
+```
+
+The daemon can share a disk publication across consecutive eligible writes
+already queued for one workspace. Eligible methods are `comment.add`,
+`run.register`, `ticket.claim_next`, `ticket.start`, `ticket.progress`, and
+`ticket.finish`. Each committed request keeps its own revision, receipt and
+exact retry identity. Keep saving each durable request before sending it.
+Ordinary daemon startup publishes writes one at a time. Compare the switch
+with that default on your host if sustained write traffic warrants it.
+
 ### `workspace.create`
 
 [Request and result contract](api/workspace.create.md).

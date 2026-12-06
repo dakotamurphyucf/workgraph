@@ -141,6 +141,7 @@ are in [Concurrent planning reads](concurrent-planning-reads.md).
 ## Follow-up results
 
 - [Queued ticket reads](queued-ticket-reads.md) documents the optional daemon switch, ordering tests and comparative tails.
-- [Transaction batching](transaction-batching.md) compares caller-owned batches and explores grouped publication for independent callers.
+- [Transaction batching](transaction-batching.md) compares caller-owned batches and includes an offline grouped publication probe.
+- [Grouped planning publication](grouped-planning-writes.md) measures the live daemon's opt-in path for independent callers.
 - [Native connection churn](native-connection-churn.md) compares synchronized and staggered arrivals, bounded fresh sockets and an experimental reuse protocol.
 - [Planning search dispatch](planning-search-dispatch.md) covers resource selection and the measured effects of moving search out of the queue.

@@ -200,3 +200,11 @@ workgraph serve "$REGISTRY" "$SOCKET" --promote-waiting-reads
 This opt-in policy improved ticket tail
 latency in Linux VM trials and had mixed results on macOS. Compare ticket and
 write p95 on your host before adopting it. [Behavior and measurements](acceptance/queued-ticket-reads.md)
+
+### Grouped writes on busy workspaces
+
+Start the daemon with `--group-planning-writes` after the registry and socket
+arguments to share publication work across queued writes to one workspace.
+Each committed request keeps its own revision, receipt and exact retry identity.
+Compare elapsed time and request tails with the default on your host.
+[Behavior and measurements](acceptance/grouped-planning-writes.md)
