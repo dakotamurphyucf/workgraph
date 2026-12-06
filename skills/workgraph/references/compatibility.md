@@ -1,6 +1,6 @@
 # Match binaries, APIs and stored formats
 
-Workgraph 0.9.0 uses
+Workgraph 0.10.0 uses
 application API 0.7, workspace/export format 8, history batch format 2 and saved
 upload plan 2. Registry and planning transaction/event formats are 5. Planning
 and history heads are 1. Each representation has its own identifier.

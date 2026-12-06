@@ -38,7 +38,7 @@ uncertain storage outcome until recovery can establish the durable state.
   state alone cannot establish that request's outcome.
 
 Read [format compatibility](compatibility.md) before moving data between binaries.
-The 0.9.0 daemon upgrades a format-6 workspace on first open. Back up the stopped
+The 0.10.0 daemon upgrades a format-6 workspace on first open. Back up the stopped
 registry and all registered roots before cutover. To convert the released 0.6.2
 workspace representation, stop the old owner and use the offline converter into a
 fresh root, then register it in a fresh registry. Resolve uncertain requests with

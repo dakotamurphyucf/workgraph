@@ -1,20 +1,22 @@
 # Install and operate Workgraph
 
-Workgraph 0.9.0 uses application API 0.7, registry format 5, workspace/export
+Workgraph 0.10.0 uses application API 0.7, registry format 5, workspace/export
 format 8 and history batch format 2. Before upgrading, resolve uncertain writes
 with the old executable and back up the stopped registry and all registered roots.
 The new daemon upgrades a format-6 workspace on first open. The released 0.6.2
 workspace representation uses the offline converter. Install the matching
-client/daemon and complete [agent skill](agent-skill.md). [Upgrade procedure](migration.md) · [Release notes](releases/v0.9.0.md)
+client/daemon and complete [agent skill](agent-skill.md). [Upgrade procedure](migration.md) · [Release notes](releases/v0.10.0.md)
 
 Workgraph is a standalone early preview. It needs no hosted service, model
 key, or account. The daemon and CLI are the same executable. All paths supplied
 to it are absolute, and workspace/export destination parents must already exist.
 
+To grant network access in v0.10.0, follow [HTTPS deployment and client setup](remote-https.md). The same executable runs the gateway as a second process beside the daemon.
+
 ## Install locally
 
 For a source build, install opam, a C toolchain, make/pkg-config, and Python 3,
-Git and jq for the test suite. If opam is new, initialize it without creating a
+Git, OpenSSL and jq for the test suite. If opam is new, initialize it without creating a
 default compiler:
 `opam init --bare --no-setup`. From an extracted source directory, provision a
 dedicated switch without changing the global default:
@@ -46,14 +48,14 @@ collects these automatically. Check the tool's `--help` for supported labels and
 does not qualify a binary. Native bundles contain `bin/workgraph`; verify their
 checksums and use a binary matching the target OS, architecture and runtime.
 
-## Bootstrap v0.9.0 preview
+## Bootstrap v0.10.0 preview
 
 <a id="candidate-bootstrap"></a>
 
 Install a [matching package](../README.md#published-packages-and-matching-documentation)
 or build from source as above. These bootstrap commands create fresh private
 sibling roots, registry, socket, contexts and journals. `WG` must name the matching
-0.9.0 executable. To keep an existing installation, follow the [upgrade guide](migration.md).
+0.10.0 executable. To keep an existing installation, follow the [upgrade guide](migration.md).
 
 ```sh
 WG="$PWD/_build/default/bin/main.exe"

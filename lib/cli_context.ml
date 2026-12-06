@@ -13,7 +13,7 @@ let endpoint t = t.endpoint
 let socket t =
   match t.endpoint with
   | Unix_socket socket -> socket
-  | Ssh _ -> Json.fail Invalid_argument "remote context has no local socket"
+  | Ssh _ | Https _ -> Json.fail Invalid_argument "remote context has no local socket"
 ;;
 
 let request_directory t = t.request_directory
@@ -26,6 +26,8 @@ let of_json value =
         [ "socket"
         ; "ssh"
         ; "ssh_config"
+        ; "url"
+        ; "token_file"
         ; "workspace_id"
         ; "actor_id"
         ; "run_id"
@@ -34,16 +36,25 @@ let of_json value =
     let ssh = Json.optional value "ssh" in
     let socket = Json.optional value "socket" in
     let config = Option.map (Json.optional value "ssh_config") ~f:Json.text in
+    let url = Json.optional value "url" in
+    let token_file = Option.map (Json.optional value "token_file") ~f:Json.text in
     let endpoint =
-      match socket, ssh, config with
+      match socket, ssh, url with
       | Some value, None, None ->
         let socket = Json.text value in
         Platform.validate_socket_path socket |> Disk.unwrap;
         Client.Unix_socket socket
-      | None, Some value, config ->
+      | None, Some value, None ->
         Ssh (Ssh_endpoint.of_string ?config (Json.text value) |> Disk.unwrap)
-      | _ -> Json.fail Invalid_argument "context requires exactly one of socket or ssh"
+      | None, None, Some value ->
+        Https (Http_endpoint.of_string ?token_file (Json.text value) |> Disk.unwrap)
+      | _ ->
+        Json.fail Invalid_argument "context requires exactly one of socket, ssh or url"
     in
+    if Option.is_some config && Option.is_none ssh
+    then Json.fail Invalid_argument "context ssh_config requires ssh";
+    if Option.is_some token_file && Option.is_none url
+    then Json.fail Invalid_argument "context token_file requires url";
     let workspace_id =
       Json.field value "workspace_id"
       |> Id.Workspace.t_of_jsonaf
@@ -78,6 +89,11 @@ let to_json t =
       :: Option.to_list
            (Option.map (Ssh_endpoint.config ssh) ~f:(fun path ->
               "ssh_config", Json.string path))
+    | Https endpoint ->
+      ("url", Json.string (Http_endpoint.to_string endpoint))
+      :: Option.to_list
+           (Option.map (Http_endpoint.token_file endpoint) ~f:(fun path ->
+              "token_file", Json.string path))
   in
   Json.obj
     (endpoint

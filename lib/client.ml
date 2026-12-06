@@ -5,6 +5,7 @@ type t = { execute : Protocol.Request.t -> (Protocol.response, Problem.t) Result
 type endpoint =
   | Unix_socket of string
   | Ssh of Ssh_endpoint.t
+  | Https of Http_endpoint.t
 
 let create_exchange ~clock ~timeout_seconds ~connection_failure ~exchange =
   Json.decode (fun () ->
@@ -32,10 +33,12 @@ let create_exchange ~clock ~timeout_seconds ~connection_failure ~exchange =
               (Eio.Time.Timeout.seconds clock timeout_seconds)
               (fun () ->
                  Eio.Switch.run (fun sw ->
-                   let response =
-                     exchange ~sw request ~on_attempt:(fun () -> attempted := true)
-                   in
-                   Protocol.decode_response request response |> Disk.unwrap)))
+                   exchange
+                     ~sw
+                     request
+                     ~on_attempt:(fun () -> attempted := true)
+                     ~decode:(fun response ->
+                       Protocol.decode_response request response |> Disk.unwrap))))
         with
         | Ok response -> Ok response
         | Error error
@@ -63,7 +66,7 @@ let create_local ~net ~clock ~socket ~timeout_seconds ~recognized_socket =
            "cannot connect to Workgraph socket %S; start the daemon or check the socket \
             path and permissions"
            socket)
-      ~exchange:(fun ~sw:_ request ~on_attempt ->
+      ~exchange:(fun ~sw:_ request ~on_attempt ~decode ->
         let recognized = lazy (recognized_socket ()) in
         let rec attempt remaining delay =
           let result =
@@ -82,7 +85,7 @@ let create_local ~net ~clock ~socket ~timeout_seconds ~recognized_socket =
               Option.map (connect ()) ~f:(fun flow ->
                 on_attempt ();
                 Framing.write flow (Protocol.Request.to_json request);
-                Framing.read flow))
+                decode (Framing.read flow)))
           in
           match result with
           | Some response -> response
@@ -101,7 +104,7 @@ let create ~net ~clock ~socket ~timeout_seconds =
   create_local ~net ~clock ~socket ~timeout_seconds ~recognized_socket:(fun () -> false)
 ;;
 
-let connect ~env endpoint ~timeout_seconds =
+let connect ?sw ~env endpoint ~timeout_seconds =
   let clock = Eio.Stdenv.mono_clock env in
   match endpoint with
   | Unix_socket socket ->
@@ -121,7 +124,7 @@ let connect ~env endpoint ~timeout_seconds =
            "cannot verify Workgraph SSH endpoint %S; check SSH authentication, host key \
             and server authority"
            (Ssh_endpoint.to_string endpoint))
-      ~exchange:(fun ~sw request ~on_attempt ->
+      ~exchange:(fun ~sw request ~on_attempt ~decode ->
         let manager = Eio.Stdenv.process_mgr env in
         let child_input, write_request = Eio.Process.pipe ~sw manager in
         let read_response, child_output = Eio.Process.pipe ~sw manager in
@@ -146,7 +149,23 @@ let connect ~env endpoint ~timeout_seconds =
         on_attempt ();
         Framing.write write_request (Protocol.Request.to_json request);
         Eio.Resource.close write_request;
-        Framing.read read_response)
+        decode (Framing.read read_response))
+  | Https endpoint ->
+    Result.bind (Http_endpoint.prepare endpoint ?sw ~env ()) ~f:(fun connection ->
+      create_exchange
+        ~clock
+        ~timeout_seconds
+        ~connection_failure:
+          (sprintf
+             "cannot verify Workgraph HTTPS endpoint %S; check reachability and TLS trust"
+             (Http_endpoint.to_string endpoint))
+        ~exchange:(fun ~sw request ~on_attempt ~decode ->
+          Http_endpoint.exchange
+            connection
+            ~sw
+            (Protocol.Request.to_json request)
+            ~on_attempt
+            ~decode))
 ;;
 
 let execute t request = t.execute request

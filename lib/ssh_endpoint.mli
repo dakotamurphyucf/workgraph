@@ -9,7 +9,7 @@ val arguments : t -> string list
 val greeting : t -> Jsonaf.t
 
 module Authority : sig
-  type t
+  type t = Remote_authority.t
 
   val of_string : string -> (t, Problem.t) result
   val command : t -> string

@@ -7,6 +7,7 @@ The embedded native record describes inspection; runtime qualification is separa
 import argparse
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -15,14 +16,27 @@ import unicodedata
 
 
 DIGEST = re.compile(r"[0-9a-f]{64}")
+MACOS_GMP_VERSION = "6.3.0"
+MACOS_GMP_SHA256 = "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898"
+MACOS_GMP_URL = f"https://ftp.gnu.org/gnu/gmp/gmp-{MACOS_GMP_VERSION}.tar.xz"
+MACOS_GMP_LIBRARY = "lib/libgmp.10.dylib"
+MACOS_GMP_LOAD = "@loader_path/../" + MACOS_GMP_LIBRARY
+MACOS_GMP_SOURCE = f"third-party-source/gmp-{MACOS_GMP_VERSION}.tar.xz"
 NATIVE_SOURCE_FILES = frozenset({
     "README.md", "AGENTS.md", "skills/workgraph/SKILL.md", "engineering-standards.md", "LICENSE",
     "tools/check_skill.py", "tools/generate_api_reference.py", "tools/generate_discovery_reference.py", "skills/workgraph/scripts/wgx.sh",
     "skills/workgraph/scripts/wgx_dashboard.py",
     "skills/workgraph/scripts/input-cache.py",
     "tools/installed_smoke.py", "packaging/macos/inspect.py", "packaging/verify.py",
-    "docs/migration.md", "docs/history-reliability.md", "docs/remote-cli.md",
+    "docs/migration.md", "docs/history-reliability.md", "docs/remote-cli.md", "docs/remote-https.md",
 })
+
+
+def required_native_source_files(version):
+    # The HTTPS guide first shipped with 0.10. Preserve verification of older archives.
+    if re.fullmatch(r"0\.[0-9](?:\.[0-9]+)+", version):
+        return NATIVE_SOURCE_FILES - {"docs/remote-https.md"}
+    return NATIVE_SOURCE_FILES
 
 
 def sha(data):
@@ -82,6 +96,49 @@ def validate_notices(files):
     actual = {name for name in files if name.startswith(prefix)}
     if actual != declared:
         raise ValueError("Dependency notice files disagree with inventory")
+
+
+def gmp_notices(source):
+    """Return the pinned GMP release's attribution and license texts."""
+    if sha(source) != MACOS_GMP_SHA256:
+        raise ValueError("Bundled GMP source checksum mismatch")
+    with tarfile.open(fileobj=io.BytesIO(source), mode="r:xz") as archive:
+        return {name: archive.extractfile(f"gmp-{MACOS_GMP_VERSION}/{name}").read()
+                for name in ("AUTHORS", "COPYING", "COPYING.LESSERv3", "COPYINGv2", "COPYINGv3")}
+
+
+def validate_native_runtime(platform, files, *inspections):
+    """The only admitted private load is the exact manifested GMP runtime and source."""
+    for inspection in inspections:
+        dependencies = inspection.get("dependencies", [])
+        if not isinstance(dependencies, list) or any(not isinstance(name, str) for name in dependencies):
+            raise ValueError("Invalid native inspection dependencies")
+        if platform == "macos-arm64" and any(
+                name != MACOS_GMP_LOAD and not name.startswith(("/usr/lib/", "/System/Library/"))
+                for name in dependencies):
+            raise ValueError("Unsupported dependency in macOS native inspection")
+        linked = MACOS_GMP_LOAD in dependencies
+        library = inspection.get("bundled_gmp")
+        if linked != (library is not None):
+            raise ValueError("Native inspection GMP evidence disagrees with linked dependencies")
+        if linked and (platform != "macos-arm64" or not isinstance(library, dict)
+                or library.get("path") != MACOS_GMP_LIBRARY
+                or library.get("sha256") != sha(files.get(MACOS_GMP_LIBRARY, b""))):
+            raise ValueError("Bundled GMP library disagrees with the native inspection")
+    if not any(inspection.get("bundled_gmp") for inspection in inspections):
+        return set()
+    if not files.get(MACOS_GMP_LIBRARY) or MACOS_GMP_SOURCE not in files:
+        raise ValueError("Missing bundled GMP library or corresponding source")
+    notices = gmp_notices(files[MACOS_GMP_SOURCE])
+    prefix = f"THIRD_PARTY_NOTICES/gmp/{MACOS_GMP_VERSION}/source/"
+    if any(files.get(prefix + name) != data for name, data in notices.items()):
+        raise ValueError("Bundled GMP notices disagree with pinned source")
+    inventory = decode(files["THIRD_PARTY_NOTICES/INVENTORY.json"])
+    gmp = [entry for entry in inventory["packages"] if entry["name"] == "gmp"]
+    provenance = {"path": MACOS_GMP_SOURCE, "url": MACOS_GMP_URL, "sha256": MACOS_GMP_SHA256}
+    if len(gmp) != 1 or gmp[0]["version"] != MACOS_GMP_VERSION or gmp[0].get("source") != provenance:
+        raise ValueError("Bundled GMP provenance disagrees with pinned source")
+    return {MACOS_GMP_LIBRARY, MACOS_GMP_SOURCE}
 
 
 @dataclass(frozen=True)
@@ -167,22 +224,13 @@ def verify_pair(source, native):
         return verify_ui_pair(source, native)
     if source.manifest["kind"] != "source" or native.manifest["kind"] != "native":
         raise ValueError("Expected source and native archives")
-    if not NATIVE_SOURCE_FILES.issubset(source.files):
+    if not required_native_source_files(source.manifest["version"]).issubset(source.files):
         raise ValueError("Source package lacks required offline native guides/tools")
     for field in ("version", "source_identity"):
         if source.manifest[field] != native.manifest[field]:
             raise ValueError("Source/native mismatch: " + field)
     expected = {name for name in source.files
                 if name in NATIVE_SOURCE_FILES or name.startswith(("docs/", "skills/"))}
-    extras = {name for name in native.files
-              if name not in expected and name not in {"bin/workgraph", "QUALIFICATION.json"}
-              and not name.startswith("THIRD_PARTY_NOTICES/")}
-    if extras or not expected.issubset(native.files):
-        raise ValueError("Native package source file inventory is incomplete or unexpected")
-    for name in expected:
-        if source.files[name] != native.files[name]:
-            raise ValueError("Native/source content mismatch: " + name)
-    validate_notices(native.files)
     record = decode(native.files["QUALIFICATION.json"])
     if (record["schema"] != 1 or record["status"] != "inspection-only"
             or record["platform"] != native.manifest["platform"]
@@ -190,6 +238,17 @@ def verify_pair(source, native):
             or record["executable_sha256"] != sha(native.files["bin/workgraph"])
             or not isinstance(record["inspection"], dict)):
         raise ValueError("Native inspection record disagrees with executable/source/target")
+    runtime = validate_native_runtime(native.manifest["platform"], native.files, record["inspection"])
+    if runtime and record["inspection"].get("sha256") != record["executable_sha256"]:
+        raise ValueError("Native Mach-O inspection does not bind the exact executable")
+    additions = {"bin/workgraph", "QUALIFICATION.json"} | runtime
+    actual = {name for name in native.files if not name.startswith("THIRD_PARTY_NOTICES/")}
+    if actual != expected | additions:
+        raise ValueError("Native package source file inventory is incomplete or unexpected")
+    for name in expected:
+        if source.files[name] != native.files[name]:
+            raise ValueError("Native/source content mismatch: " + name)
+    validate_notices(native.files)
     return {"status": "passed", "files": len(native.files),
             "source_identity": native.manifest["source_identity"],
             "executable_sha256": record["executable_sha256"]}

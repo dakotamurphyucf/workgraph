@@ -14,6 +14,7 @@ switch=${WORKGRAPH_OPAM_SWITCH:-default}
 optional_ui=${WORKGRAPH_PACKAGE_UI:-false}
 case "$optional_ui" in true|false) ;; *) echo 'WORKGRAPH_PACKAGE_UI must be true or false' >&2; exit 2 ;; esac
 notice_options=()
+stage_ui=()
 ui_options=()
 if [ "$optional_ui" = true ]; then
   test -n "${WORKGRAPH_UI_INPUTS:-}"
@@ -33,11 +34,7 @@ if [ "$optional_ui" = true ]; then
   ./dev-ui frontend > "$output/evidence/ui-frontend.log" 2>&1
   ./dev-ui native > "$output/evidence/ui-native-build.log" 2>&1
   WORKGRAPH_UI_BUILD=true ./dev build @fmt @runtest @install > "$output/evidence/ui-enabled-gate.log" 2>&1
-  python3 packaging/macos/inspect.py _build/default/ui/companion/bin/main.exe "$output/evidence/ui-native.json" bin/workgraph-ui
-  ui_options=(--ui-binary "$root/_build/default/ui/companion/bin/main.exe"
-              --ui-manifest "$root/ui/tools/embedded/manifest.json"
-              --ui-notices "$root/ui/tools/embedded/frontend-notices.txt"
-              --ui-qualification "$output/evidence/ui-native.json")
+  stage_ui=(--ui "$root/_build/default/ui/companion/bin/main.exe")
   cp "$WORKGRAPH_UI_INPUTS/provision.json" "$WORKGRAPH_UI_INPUTS/cohttp/upstream.json" "$output/evidence/"
 fi
 if [ "$optional_ui" = true ]; then
@@ -53,9 +50,20 @@ import sys
 path = Path(sys.argv[1])
 path.write_text(path.read_text().replace('supplied by AlmaLinux packages', 'supplied by macOS'))
 PY
-python3 packaging/macos/inspect.py _build/default/bin/main.exe "$output/evidence/native.json"
-python3 tools/package.py "$output/archives" --binary "$root/_build/default/bin/main.exe" \
-  --platform macos-arm64 --notices "$output/notices" --qualification "$output/evidence/native.json" \
+native="$output/native"
+python3 packaging/macos/bundle_gmp.py "$native" "$root/_build/default/bin/main.exe" \
+  ${stage_ui[@]+"${stage_ui[@]}"} > "$output/evidence/gmp-build.log" 2>&1
+if [ "$optional_ui" = true ]; then
+  python3 packaging/macos/inspect.py "$native/bin/workgraph-ui" "$output/evidence/ui-native.json" bin/workgraph-ui
+  ui_options=(--ui-binary "$native/bin/workgraph-ui"
+              --ui-manifest "$root/ui/tools/embedded/manifest.json"
+              --ui-notices "$root/ui/tools/embedded/frontend-notices.txt"
+              --ui-qualification "$output/evidence/ui-native.json")
+fi
+python3 packaging/macos/inspect.py "$native/bin/workgraph" "$output/evidence/native.json"
+python3 tools/package.py "$output/archives" --binary "$native/bin/workgraph" \
+  --platform macos-arm64 --macos-runtime "$native" --notices "$output/notices" \
+  --qualification "$output/evidence/native.json" \
   ${ui_options[@]+"${ui_options[@]}"} > "$output/evidence/package.json"
 packaging/macos/qualify.sh "$output/archives" "$output/evidence/runtime"
 python3 - "$output" <<'PYQUALIFICATION'

@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packaging"))
@@ -87,6 +88,63 @@ class PackageQualification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hash mismatch"):
             verify.verify_installation(native, installed)
 
+    def test_legacy_native_package_without_https_guide_remains_verifiable(self):
+        self.source_files.pop("docs/remote-https.md")
+        self.native_files.pop("docs/remote-https.md")
+        identity = verify.sha(verify.encode({name: verify.sha(data)
+                                            for name, (data, _) in self.source_files.items()}))
+        self.source_metadata["source_identity"] = self.native_metadata["source_identity"] = identity
+        record, mode = self.native_files["QUALIFICATION.json"]
+        record = verify.decode(record)
+        record["source_identity"] = identity
+        self.native_files["QUALIFICATION.json"] = (verify.encode(record), mode)
+        self.write_archives()
+        self.assertEqual(verify.verify_pair(*self.pair())["status"], "passed")
+
+    def test_macos_runtime_matches_exact_inspection_and_source_notices(self):
+        source = io.BytesIO()
+        with tarfile.open(fileobj=source, mode="w:xz") as archive:
+            for name in ("AUTHORS", "COPYING", "COPYING.LESSERv3", "COPYINGv2", "COPYINGv3"):
+                data = (name + "\n").encode()
+                member = tarfile.TarInfo(f"gmp-{verify.MACOS_GMP_VERSION}/{name}")
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        runtime = self.directory / "runtime"
+        for name, data in ((verify.MACOS_GMP_LIBRARY, b"macOS dylib fixture"),
+                           (verify.MACOS_GMP_SOURCE, source.getvalue())):
+            path = runtime / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(data)
+        notice_prefix = "THIRD_PARTY_NOTICES/"
+        notices = {name: entry for name, entry in self.native_files.items()
+                   if name.startswith(notice_prefix)}
+        fixture_digest = verify.sha(source.getvalue())
+        with patch.object(verify, "MACOS_GMP_SHA256", fixture_digest), \
+                patch.object(package, "MACOS_GMP_SHA256", fixture_digest):
+            runtime_files = package.package_gmp(runtime, notices)
+            self.native_files.update(runtime_files)
+            self.native_files.update(notices)
+            record, mode = self.native_files["QUALIFICATION.json"]
+            record = verify.decode(record)
+            record["inspection"] = {
+                "dependencies": [verify.MACOS_GMP_LOAD, "/usr/lib/libSystem.B.dylib"],
+                "sha256": record["executable_sha256"],
+                "bundled_gmp": {"path": verify.MACOS_GMP_LIBRARY,
+                                "sha256": verify.sha(runtime_files[verify.MACOS_GMP_LIBRARY][0])},
+            }
+            self.native_files["QUALIFICATION.json"] = (verify.encode(record), mode)
+            self.write_archives()
+            self.assertEqual(verify.verify_pair(*self.pair())["status"], "passed")
+            for target, message in ((verify.MACOS_GMP_LIBRARY, "library disagrees"),
+                                    (verify.MACOS_GMP_SOURCE, "source checksum mismatch")):
+                with self.subTest(file=target):
+                    original = self.native_files[target]
+                    self.native_files[target] = (b"changed after native inspection", original[1])
+                    self.write_archives()
+                    with self.assertRaisesRegex(ValueError, message):
+                        verify.verify_pair(*self.pair())
+                    self.native_files[target] = original
+
     def test_native_package_keeps_offline_documentation_links(self):
         # Stage source files explicitly: Dune's build tree can contain compiled
         # outputs and is not itself the source tree the packager should consume.
@@ -110,13 +168,13 @@ class PackageQualification(unittest.TestCase):
                 path.write_bytes(data)
         output = self.directory / "packages"
         subprocess.run([sys.executable, str(project / "tools/package.py"), str(output),
-                        "--binary", str(executable), "--platform", "macos-arm64",
+                        "--binary", str(executable), "--platform", "linux-aarch64",
                         "--notices", str(notices)], check=True, capture_output=True, timeout=30)
         source = verify.read_archive(next(output.glob("*-source.tar.gz")))
-        native = verify.read_archive(next(output.glob("*-macos-arm64.tar.gz")))
+        native = verify.read_archive(next(output.glob("*-linux-aarch64.tar.gz")))
         verify.verify_pair(source, native)
         self.assertEqual(native.files["AGENTS.md"], (ROOT / "AGENTS.md").read_bytes())
-        for name in ["docs/migration.md", "docs/history-reliability.md",
+        for name in ["docs/migration.md", "docs/history-reliability.md", "docs/remote-https.md",
                      "skills/workgraph/references/migration.md"]:
             self.assertEqual(native.files[name], (ROOT / name).read_bytes())
         self.assertEqual(native.files["skills/workgraph/scripts/wgx.sh"], (ROOT / "skills/workgraph/scripts/wgx.sh").read_bytes())

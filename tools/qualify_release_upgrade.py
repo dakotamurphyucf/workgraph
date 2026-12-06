@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify a 0.9.0 candidate against a verified, released 0.8.3 executable.
+"""Qualify the current candidate against a verified, released 0.8.3 executable.
 
 Use --seed-only with --fixture to retain an untouched released registry,
 workspaces, exports, and saved requests for independent investigation.
@@ -15,9 +15,13 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
+from source_version import source_version
 
 WORKSPACE = "upgrade"
 CLOSED = "closed"
@@ -445,7 +449,8 @@ def main():
     binaries = {old: digest(old)}
     if args.candidate:
         new = args.candidate.resolve(strict=True)
-        equal(subprocess.check_output([new, "--version"], text=True, timeout=10).strip(), "0.9.0")
+        equal(subprocess.check_output([new, "--version"], text=True, timeout=10).strip(),
+              source_version(Path(__file__).resolve().parents[1]))
         binaries[new] = digest(new)
     for binary, checksum in binaries.items():
         print(f"Executable {binary} SHA-256 {checksum}", flush=True)

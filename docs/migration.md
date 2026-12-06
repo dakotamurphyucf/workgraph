@@ -1,18 +1,20 @@
 # Upgrade an existing Workgraph installation
 
-Workgraph 0.9.0 writes workspace and export format 8. Application API 0.7,
+Workgraph 0.10.0 writes workspace and export format 8. Application API 0.7,
 registry format 5, planning transaction format 5 and history batch format 2
 retain their identifiers. Check the `version` field in `workspace.json` to
 choose the upgrade path.
 
 | Source | Upgrade path | History pins |
 | --- | --- | --- |
-| Format 6 live root, including 0.8.3 | Start 0.9.0 with the existing registry and root paths. Each registered workspace upgrades on its first successful open. | The existing heads, timestamps, receipts and read pins are preserved. |
+| Format 6 live root, including 0.8.3 | Start 0.10.0 with the existing registry and root paths. Each registered workspace upgrades on its first successful open. | The existing heads, timestamps, receipts and read pins are preserved. |
 | Format 6 live root that must stay available to the old binary | Use `workgraph migrate --from workspace-6` to create a format-8 copy in a separate root. | The existing heads, timestamps, receipts and read pins are preserved. |
 | Format 5 live root from Workgraph 0.6.2 | Use `workgraph migrate --from 0.6.2` to create a format-8 copy in a separate root. | The helper adds nullable timestamps and reports the replacement history pins. |
 
 Format 7 was an internal history-only candidate. Its test roots and exports
 require the matching candidate executable.
+
+An existing v0.9.0 workspace already uses format 8. Install v0.10.0 and reopen the same registry and roots. Adding a network gateway is optional and requires separate operator configuration.
 
 ## Prepare and rehearse a format-6 upgrade
 
@@ -49,10 +51,10 @@ absolute executable path and the existing socket:
 "$OLD_WG" daemon shutdown "$SOCKET"
 ```
 
-## Start 0.9.0 with the existing registry
+## Start 0.10.0 with the existing registry
 
 Install the matching core CLI/daemon and replace the complete bundled agent skill.
-If using the optional browser companion, install the paired 0.9.0 companion and
+If using the optional browser companion, install the paired 0.10.0 companion and
 keep its private state directory. Start the new daemon using the existing absolute
 registry and socket paths. Restore the previous foreground or service-manager
 launch configuration with the matching executable and select the history policy
@@ -87,8 +89,8 @@ workspace IDs. Update any hard-coded executable paths, remote launchers and
 agent skill locations to the new package.
 
 If first open fails, preserve the root and inspect its error before retrying. If
-publication was interrupted, restart with 0.9.0 to let it verify the authoritative
-descriptor and recover. To roll back, pause clients, stop 0.9.0 and preserve a
+publication was interrupted, restart with 0.10.0 to let it verify the authoritative
+descriptor and recover. To roll back, pause clients, stop 0.10.0 and preserve a
 separate stopped copy of its data for inspection and any later reconciliation.
 Restore the **pre-upgrade** registry and workspace backups to their original paths,
 restore the matching old executable and companion, and verify with the old daemon
@@ -99,7 +101,7 @@ after the backup are outside that rollback and need separate reconciliation.
 
 A stopped registry backup preserves registrations and local administrative
 receipts. An export captures workspace data and can be restored into fresh roots.
-The 0.9.0 daemon can verify a format-6 workspace export and restore it into a
+The 0.10.0 daemon can verify a format-6 workspace export and restore it into a
 fresh format-8 root. It can also restore a complete, consistent format-6
 workspace-set export to fresh roots. Restore verifies manifest hashes, replays
 canonical state and preserves the source export bytes. A partial workspace-set

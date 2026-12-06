@@ -1,6 +1,6 @@
 # Workgraph on AlmaLinux 10 in WSL: install and quick start
 
-This walkthrough installs **Workgraph v0.9.0 preview** inside **AlmaLinux 10
+This walkthrough installs **Workgraph v0.10.0 preview** inside **AlmaLinux 10
 x86_64/AMD64** userspace on WSL. It uses application API **0.7**,
 workspace/export format **8** and history batch format **2**. Run the commands in
 your AlmaLinux shell as your normal user. The RPM runs without OCaml, opam or
@@ -10,42 +10,42 @@ The standard AlmaLinux 10 AMD64 image requires an x86-64-v3-capable CPU. Keep
 the registry, all workspace roots and the socket on the distribution's Linux
 filesystem under your Linux home. Container qualification covers AlmaLinux
 userspace on its host kernel. Check the separately reported WSL scope.
-[Release qualification](releases/v0.9.0.md#verification-and-platform-scope)
+[Release qualification](releases/v0.10.0.md#verification-and-platform-scope)
 
 ## Preserve an older setup before upgrading
 
 Follow the [upgrade procedure](migration.md) before replacing an existing RPM.
 Keep the old executable and finish uncertain requests before shutdown. Back up
 the stopped registry, every registered workspace root, contexts, request
-journals and exports on the Linux filesystem. Start the matching 0.9.0 daemon
+journals and exports on the Linux filesystem. Start the matching 0.10.0 daemon
 using the existing registry and socket paths. A format-6 workspace upgrades on
 first open. A released 0.6.2 workspace needs the offline converter. Restart the
-optional companion from the paired 0.9.0 package if used.
+optional companion from the paired 0.10.0 package if used.
 
 For a first installation, continue below and create a fresh workspace.
 
-## Install v0.9.0
+## Install v0.10.0
 
 When published, download the RPM and checksums from the
-[v0.9.0 release](https://github.com/dakotamurphyucf/workgraph/releases/tag/v0.9.0):
+[v0.10.0 release](https://github.com/dakotamurphyucf/workgraph/releases/tag/v0.10.0):
 
 ```bash
 set -euo pipefail
 command -v curl >/dev/null || sudo dnf install -y curl-minimal
 sudo dnf install -y jq python3
 
-mkdir -p "$HOME/Downloads/workgraph-0.9.0"
-cd "$HOME/Downloads/workgraph-0.9.0" || exit
+mkdir -p "$HOME/Downloads/workgraph-0.10.0"
+cd "$HOME/Downloads/workgraph-0.10.0" || exit
 
-RELEASE="https://github.com/dakotamurphyucf/workgraph/releases/download/v0.9.0"
+RELEASE="https://github.com/dakotamurphyucf/workgraph/releases/download/v0.10.0"
 
-curl -fLO "$RELEASE/workgraph-0.9.0-1.el10.x86_64.rpm"
+curl -fLO "$RELEASE/workgraph-0.10.0-1.el10.x86_64.rpm"
 curl -fLO "$RELEASE/SHA256SUMS"
 
-awk '$2 == "workgraph-0.9.0-1.el10.x86_64.rpm" { print; count++ }
+awk '$2 == "workgraph-0.10.0-1.el10.x86_64.rpm" { print; count++ }
      END { if (count != 1) exit 1 }' SHA256SUMS > rpm.SHA256SUMS &&
   sha256sum --check rpm.SHA256SUMS &&
-  sudo dnf install -y ./workgraph-0.9.0-1.el10.x86_64.rpm
+  sudo dnf install -y ./workgraph-0.10.0-1.el10.x86_64.rpm
 
 hash -r
 command -v workgraph
@@ -57,7 +57,7 @@ version:
 
 ```text
 /usr/bin/workgraph
-0.9.0
+0.10.0
 ```
 
 The executable uses standard AlmaLinux system libraries. `jq` supports the shell examples and optional WGX viewer. WGX
@@ -194,7 +194,7 @@ For example, after copying it to your harness's configured skills directory, its
 entry point might be `$HOME/.agents/skills/workgraph/SKILL.md`. The folder includes
 its own references, API schemas and scripts.
 
-The v0.9.0 RPM installs the full folder at
+The v0.10.0 RPM installs the full folder at
 `/usr/share/doc/workgraph/skills/workgraph/`. Copy that folder into your harness
 using the skill installation instructions above. Keep old skill copies separately;
 do not merge them into the current folder.

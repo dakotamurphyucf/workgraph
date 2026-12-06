@@ -7,6 +7,7 @@ License:        MIT
 URL:            https://github.com/dakotamurphyucf/workgraph
 Source0:        workgraph-%{version}-almalinux-10-x86_64.tar.gz
 ExclusiveArch:  x86_64
+Requires:       ca-certificates
 
 # This RPM installs the native archive built and tested by build.sh. Preserve the
 # executable and example-script bytes so both packages match the same manifest.

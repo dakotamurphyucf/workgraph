@@ -1,6 +1,6 @@
 # API and runtime reference
 
-This guide describes Workgraph 0.9.0 and application API 0.7. New workspace and
+This guide describes Workgraph 0.10.0 and application API 0.7. New workspace and
 export data uses format 8. Registry and planning transaction/event formats are 5,
 and history batch format is 2. Use the matching executable, skill and guides.
 The first successful open upgrades a format-6 workspace. The released 0.6.2 format
@@ -21,6 +21,8 @@ The [planning operating-contract map](preview-0.6-contracts.md) connects new can
 eligibility, participant discovery, task/activity reads, question composition,
 upload recovery and advisory contention to their focused guides. Exact method
 shapes and continuation guards come from the generated current executable catalog.
+
+An HTTPS application sends the same JSON-RPC envelope as a POST body. The gateway supports full administrator or scoped credentials and can run behind a TLS-terminating proxy. [Network access and examples](remote-https.md)
 
 This reference documents the current CLI, planning API, client, resource transfers,
 exports and storage contracts. Start with the [README](../README.md) for installation
@@ -403,7 +405,7 @@ acknowledgement reports `Outcome_unknown` once transmission might have started.
 After transmission, the CLI leaves the retry decision to the caller. Use `registry receipt` or `workspace receipt`
 to inspect a known mutation, then retry the same request when appropriate.
 
-The OCaml library exposes `Client.connect` for local and SSH endpoints, `Client.create` for local sockets, `execute`/`invoke`, typed `mutate` for
+The OCaml library exposes `Client.connect` for Unix, HTTPS and SSH endpoints, `Client.create` for local sockets, `execute`/`invoke`, typed `mutate` for
 all public `Domain_command.t` operations, typed `administrate` for workspace
 lifecycle, and typed `query` selectors with workspace-revision/budget envelopes.
 `Wire_command.encode` preserves omitted patches versus nullable clears and rejects

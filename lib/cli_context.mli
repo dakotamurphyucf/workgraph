@@ -3,7 +3,9 @@ open Core
 (** Explicit agent-local defaults. No current ticket or process-global actor.
     Paths must be absolute; identities are validated on decoding. Actor/run may
     both be omitted for observer defaults. A run requires an actor; this is
-    convenience, never authorization or a security boundary. *)
+    convenience, never authorization or a security boundary. An HTTPS context
+    selects its [url] and may specify [token_file], a path to a private
+    credential file. *)
 type t
 
 val of_json : Jsonaf.t -> (t, Problem.t) Result.t
@@ -11,7 +13,7 @@ val to_json : t -> Jsonaf.t
 val endpoint : t -> Client.endpoint
 
 (** Access a local context's socket. Remote contexts raise
-    [Json.Decode_error Invalid_argument]; use [endpoint] for both transports. *)
+    [Json.Decode_error Invalid_argument]; use [endpoint] for any transport. *)
 val socket : t -> string
 
 val request_directory : t -> string option

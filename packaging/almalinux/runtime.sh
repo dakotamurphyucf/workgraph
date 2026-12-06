@@ -88,6 +88,26 @@ chown -R workgraph:workgraph "$evidence"
 runuser -u workgraph -- env -i HOME=/home/workgraph PATH=/usr/bin:/bin \
   python3 "$installation/tools/installed_smoke.py" "$executable" "$evidence/installed" \
   > "$evidence/installed-smoke.json"
+# Exercise both the packaged TLS endpoint and TLS termination with the same
+# socket fixtures used at build time, sourced from the verified source bundle.
+https_fixtures=/opt/workgraph-https-tests
+python3 - "$source_archive" "$https_fixtures" <<'PYHTTPS'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, '/opt')
+from verify import read_archive
+
+source, destination = map(Path, sys.argv[1:])
+bundle = read_archive(source)
+for name in ('test/daemon_ready.py', 'test/remote/http_test.py'):
+    target = destination / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(bundle.files[name])
+PYHTTPS
+runuser -u workgraph -- env -i HOME=/home/workgraph PATH=/usr/bin:/bin \
+  python3 "$https_fixtures/test/remote/http_test.py" "$executable" --verbose \
+  > "$evidence/installed-https.log" 2>&1
 runuser -u workgraph -- env -i HOME=/home/workgraph PATH=/usr/bin:/bin \
   python3 "$installation/skills/workgraph/scripts/history-recovery-demo.py" "$executable" \
   --directory "$evidence/history" > "$evidence/history-smoke.json"
@@ -133,7 +153,7 @@ import json, sys
 from pathlib import Path
 evidence = Path(sys.argv[1])
 result = {'status': 'passed', 'kind': sys.argv[2], 'checks': ['no-toolchain', 'portable-agent-skill',
-    'installed-cli-git-export-restore', 'history-adapter-retry-search-payload']}
+    'installed-cli-git-export-restore', 'installed-https', 'history-adapter-retry-search-payload']}
 ui = evidence / 'ui-runtime/result.json'
 if ui.is_file():
     result['optional_ui'] = {'result_path': 'ui-runtime/result.json', 'result': json.loads(ui.read_bytes())}

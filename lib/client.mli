@@ -3,15 +3,19 @@ type t
 type endpoint =
   | Unix_socket of string
   | Ssh of Ssh_endpoint.t
+  | Https of Http_endpoint.t
 
-(** Select the local Unix socket or a restricted OpenSSH channel. The same
-    monotonic deadline covers connection establishment, authority verification
-    and a single exchange. An SSH failure before verification is definite.
+(** Select a local Unix socket, restricted OpenSSH channel or HTTPS RPC endpoint.
+    The same monotonic deadline covers peer verification, connection establishment
+    and a single exchange. A transport failure before transmission is definite.
     Overload on a recognized Unix socket may trigger short connection backoff
     before transmitting. Failures after transmission may be uncertain for
-    writes. *)
+    writes. With [sw], an HTTPS client can reuse one connection for sequential
+    calls on the switch's domain. The switch owns the connection and closes it
+    at scope exit. *)
 val connect
-  :  env:Eio_unix.Stdenv.base
+  :  ?sw:Eio.Switch.t
+  -> env:Eio_unix.Stdenv.base
   -> endpoint
   -> timeout_seconds:float
   -> (t, Problem.t) result
