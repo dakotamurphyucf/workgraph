@@ -215,9 +215,9 @@ five-second ramp. Pacing eliminated all connection retries in both paced runs
 Use `--arrival-window-ms 5000` with the hot workflow above to reproduce the
 arrival pattern. Keep the default zero to measure a simultaneous burst.
 
-The next high-value experiment is reducing how long unrelated reads wait
-behind durable writes. An immutable read capture needs a well-defined revision
-and bounded retention under backlog. Grouped writes need independent crash
+The follow-up [concurrent planning reads experiment](concurrent-planning-reads.md)
+measures how long unrelated reads wait behind durable writes and how the change
+affects throughput and tail latency. Grouped writes need independent crash
 and exact-retry qualification before changing publication or acknowledgement.
 
 ### Further reduction in claim and finish work
