@@ -74,6 +74,23 @@ We also tried serving the observer on every available dispatcher turn. With indi
 
 The additional monitoring work has a cost. The individual-publication launches took 33–59% longer in these comparisons. During the individual launch with a second workspace searching, the slowest search took 8.44 seconds versus 3.88 seconds for the control. These are host measurements with one observer. They do not establish a throughput limit or isolation between workspaces.
 
+## Investigating the slow progress writes
+
+During paced work in the first grouped candidate trial with the second workspace idle, progress-write p95 reached 2.73 seconds. The raw timestamps narrow this to a short burst of unacknowledged writes. All 279 writes that took a second or more were offered between 11.43 and 14.86 seconds into the paced phase. Between seconds 11 and 15, clients offered 317 writes and received 74 acknowledgements. Outstanding progress writes peaked at 297, then 498 acknowledgements arrived between seconds 15 and 17. Ticket probes continued to return during the slowdown. The original run recorded client start and receipt times but did not time individual sync calls.
+
+We repeated the same 1,000-agent workload four times on the same Linux VM, alternating builds in candidate, control, control, candidate order. Both binaries used grouped publication. The diagnostic harness recorded per-request connection and send times and timed libc `fsync` and `fdatasync` with the monotonic clock, logging calls that took at least 10 ms. This measured syscall elapsed time includes scheduling. The binaries, storage settings and durability contract were unchanged.
+
+| Trial | Progress writes | Progress p95 | Slowest progress write | Peak outstanding progress writes | Pre-send retries on progress |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Candidate 1 | 2,000 | 26.3 ms | 41.4 ms | 16 | 0 |
+| Control 1 | 2,000 | 27.6 ms | 45.9 ms | 19 | 0 |
+| Control 2 | 2,000 | 25.2 ms | 32.5 ms | 16 | 0 |
+| Candidate 2 | 2,000 | 25.8 ms | 44.9 ms | 19 | 0 |
+
+Across these runs, the slowest 5% of progress writes averaged 0.3–0.4 ms through sending the request. Only one traced sync crossed 10 ms in the paced phases, taking 13.2 ms on the control. These runs did not reproduce the original stall.
+
+For a causal cross-check, a test-only shim paused exactly one sync by 2.5 seconds, starting 11.4 seconds into paced work. On both binaries, exactly 149 writes took over one second. The control reached 215 outstanding writes and a 1.45-second p95, while the candidate reached 216 and a 1.46-second p95. Both completed all 2,000 progress writes without retries. On each build all of the slowest 100 writes overlapped the injected sync and averaged about 0.4 ms through sending. One delayed durable publication is sufficient to produce this pattern on either build. The cause of the original pause remains unverified. Timing queue wait and durable sync on a naturally occurring slow run would distinguish storage latency from a delayed worker or another serialized operation.
+
 ## Reproduce
 
 Run the following on Linux with Python 3.11 or newer. Each run needs a fresh output directory. The command writes the raw timestamps and the derived summary to that directory and removes its two disposable workspaces at shutdown.
