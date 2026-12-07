@@ -35,7 +35,7 @@ binaries on local Unix sockets:
 ```sh
 python3 tools/qualify_release_upgrade.py \
   --released /absolute/0.8.3/bin/workgraph \
-  --candidate /absolute/0.9.0/bin/workgraph
+  --candidate /absolute/0.10.0/bin/workgraph
 ```
 
 The macOS ARM64 candidate run used the published executable with SHA-256

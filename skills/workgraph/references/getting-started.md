@@ -30,7 +30,7 @@ setup and `"$WG" help ticket.start` for offline method help.
 ## Set up a fresh local example
 
 Skip this section when you already have a working context. Use the supplied
-0.9.0 executable, which implements application API 0.7. For existing data,
+0.10.0 executable, which implements application API 0.7. For existing data,
 resolve uncertain requests with the old executable and back up the stopped
 registry and workspace roots first. Format-6 workspaces upgrade on first open.
 The released 0.6.2 workspace format uses offline conversion into a new root.

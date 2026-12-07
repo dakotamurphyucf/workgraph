@@ -5,11 +5,11 @@ description: Use Workgraph through its CLI to discover features, plan local work
 
 # Workgraph
 
-This source skill targets the Workgraph **0.9.0 package**, whose daemon
+This source skill targets the Workgraph **0.10.0 package**, whose daemon
 application API remains **0.7**. Use the matching supplied executable on macOS or
 Linux; the API number alone does not establish package compatibility. State operations
-also need a Unix socket service, reachable locally or through a configured SSH
-endpoint. Discovery and help work offline. Shell examples use POSIX shell and
+need a running service. Use a Unix socket locally or a configured SSH endpoint.
+Builds with `--url` in CLI help also support HTTPS with a supplied token file. Discovery and help work offline. Shell examples use POSIX shell and
 `jq` where shown. A format-6 workspace upgrades on first open. Back up the stopped
 registry and registered roots before starting the new daemon. The released 0.6.2
 workspace format uses the offline helper. Resolve uncertain old requests with

@@ -362,8 +362,8 @@ No automatic idle expiry; inspect upload.list and explicitly abort abandoned wor
       "retry [local helper]\n\
        Usage: workgraph retry [ABS_SOCKET] ABS_SAVED_REQUEST\n\
        [--timeout SECONDS] [--output json|text]\n\
-       --context, --socket or --ssh may select transport. Retry preserves saved method, \
-       params,\n\
+       --context, --socket, --ssh or --url may select transport. Retry preserves saved \
+       method, params,\n\
        mutation identity and attribution; parameter overrides and --self reject.\n\
        Understands saved resource upload plans. Never reruns an evidence command."
   | "serve" ->
@@ -406,7 +406,8 @@ skills/workgraph/references/administration.md.|}
     Some
       "call [local helper]\n\
        Usage: workgraph call [ABS_SOCKET] METHOD PARAMS_JSON\n\
-       PARAMS_JSON is one object. Use --context, --socket or --ssh to select the endpoint.\n\
+       PARAMS_JSON is one object. Use --context, --socket, --ssh or --url to select the \
+       endpoint.\n\
        Named parameter flags cannot be merged into the raw object. Read help METHOD\n\
        for the exact schema and skills/workgraph/references/cli-contract.md for retry \
        rules."

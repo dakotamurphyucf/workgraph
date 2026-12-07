@@ -44,7 +44,7 @@ and a custom application can display progress. You can open the same workspace t
 answer a question, change the plan, or review the results. Everyone works from a
 shared record of what was done, why decisions were made, and what remains.
 
-Workgraph can run on your own machine or on a shared host. Remote CLI clients use authenticated OpenSSH connections with workspace, actor and method grants. See the [remote setup guide](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/remote-cli.md).
+Workgraph can run on your own machine or on a shared host. Workgraph supports HTTPS for remote applications, scripts and the CLI, either directly or behind a TLS-terminating proxy. Give each client full administrator access or a credential scoped to one workspace, actor and set of methods. OpenSSH also supports restricted access. [HTTPS setup](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/remote-https.md) · [SSH setup](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/remote-cli.md)
 
 Workgraph stores its data in folders you choose, with no hosted account or
 separate database to install. One executable provides the CLI and a background
@@ -58,7 +58,7 @@ context management, and code execution. Workgraph provides the durable records
 and coordination rules those workflows use. It is built with OCaml/Core/Eio and
 is [MIT licensed](LICENSE.txt).
 
-Workgraph 0.9.0 uses API **0.7**, workspace/export format **8** and history batch
+Workgraph 0.10.0 uses API **0.7**, workspace/export format **8** and history batch
 format **2**. The daemon upgrades format-6 workspaces on first open and preserves
 their committed planning and history pins. Back up the stopped registry and all
 registered workspace roots before starting the new daemon. The released 0.6.2
@@ -71,7 +71,7 @@ and links to focused instructions, API schemas and runnable helpers. The bundled
 [orchestrator overview](README.md) retains this complete team
 guide, including worker prompts and independent review workflows.
 See [skill installation](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/agent-skill.md) for copying the full folder into a
-harness. Version 0.9.0 packaging includes the full skill folder; the standalone
+harness. Version 0.10.0 packaging includes the full skill folder; the standalone
 skill archive is described in the release notes. [Guide coverage](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/guide-coverage.md) maps the
 complete supplied team guide to this README, including corrected examples and
 all maintained script sources [inline below](#complete-maintained-scripts).
@@ -287,12 +287,12 @@ gain permission to act as another worker.
 
 ## Install and set up
 
-For clients on other machines, see [Remote CLI over OpenSSH](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/remote-cli.md).
+Use [HTTPS](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/remote-https.md) for remote CLI clients and applications. Give provisioning systems instance administration or give workers a workspace-scoped credential. The gateway can serve TLS itself or run behind a TLS-terminating proxy. [Restricted OpenSSH access](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/remote-cli.md) is also available.
 
 ### Published packages and matching documentation
 
-The commands below target **v0.9.0 preview** and its matching bundled docs.
-Until that version appears on the releases page, use the [source build](#build-the-current-checkout-from-source) to try this candidate.
+The commands below target **v0.10.0 preview** and its matching bundled docs.
+
 Check the release qualification evidence for the exact artifacts and platform scope.
 For an existing installation, complete the [upgrade steps](#upgrade-from-an-older-preview)
 before replacing its executable or RPM.
@@ -304,10 +304,10 @@ under your own machine policy.
 # AlmaLinux 10 x86_64, including AlmaLinux under WSL
 set -euo pipefail
 sudo dnf install -y jq python3 curl-minimal
-mkdir -p "$HOME/Downloads/workgraph-0.9.0"
-cd "$HOME/Downloads/workgraph-0.9.0"
-RELEASE=https://github.com/dakotamurphyucf/workgraph/releases/download/v0.9.0
-FILE=workgraph-0.9.0-1.el10.x86_64.rpm
+mkdir -p "$HOME/Downloads/workgraph-0.10.0"
+cd "$HOME/Downloads/workgraph-0.10.0"
+RELEASE=https://github.com/dakotamurphyucf/workgraph/releases/download/v0.10.0
+FILE=workgraph-0.10.0-1.el10.x86_64.rpm
 curl -fLO "$RELEASE/$FILE"
 curl -fLO "$RELEASE/SHA256SUMS"
 awk -v name="$FILE" '$2 == name {print; count++} END {if (count != 1) exit 1}' SHA256SUMS > selected.sha256
@@ -322,18 +322,18 @@ shell examples and helper; install it through your usual package manager.
 
 ```bash
 set -euo pipefail
-mkdir -p "$HOME/Downloads/workgraph-0.9.0"
-cd "$HOME/Downloads/workgraph-0.9.0"
-RELEASE=https://github.com/dakotamurphyucf/workgraph/releases/download/v0.9.0
-FILE=workgraph-0.9.0-macos-arm64.tar.gz
+mkdir -p "$HOME/Downloads/workgraph-0.10.0"
+cd "$HOME/Downloads/workgraph-0.10.0"
+RELEASE=https://github.com/dakotamurphyucf/workgraph/releases/download/v0.10.0
+FILE=workgraph-0.10.0-macos-arm64.tar.gz
 curl -fLO "$RELEASE/$FILE"
 curl -fLO "$RELEASE/SHA256SUMS"
 awk -v name="$FILE" '$2 == name {print; count++} END {if (count != 1) exit 1}' SHA256SUMS > selected.sha256
 shasum -a 256 --check selected.sha256
-mkdir -p "$HOME/.local/opt/workgraph-0.9.0"
-tar -xzf "$FILE" -C "$HOME/.local/opt/workgraph-0.9.0"
+mkdir -p "$HOME/.local/opt/workgraph-0.10.0"
+tar -xzf "$FILE" -C "$HOME/.local/opt/workgraph-0.10.0"
 # Keep the versioned archive and docs together; select its executable explicitly.
-export PATH="$HOME/.local/opt/workgraph-0.9.0/workgraph-0.9.0-macos-arm64/bin:$PATH"
+export PATH="$HOME/.local/opt/workgraph-0.10.0/workgraph-0.10.0-macos-arm64/bin:$PATH"
 hash -r
 workgraph --version
 ```
@@ -360,7 +360,7 @@ saved requests, stop launchers and shut down gracefully. Back up the stopped
 registry and every registered workspace root, including closed workspaces. Keep
 contexts, request journals, exports and any external archive alongside the backup.
 
-For an existing format-6 installation, start 0.9.0 with the existing registry and
+For an existing format-6 installation, start 0.10.0 with the existing registry and
 socket. A workspace upgrades when first opened. Check the daemon's health and each
 workspace before resuming writers. Keep the old executable and pre-upgrade backup
 for rollback. Install the matching skill and optional companion if used.
@@ -1355,7 +1355,7 @@ See [high-concurrency operation and Mac connection backlogs](references/administ
 - [macOS](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/macos-install.md), [AlmaLinux/WSL](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/wsl-quickstart.md), [gated review](references/gated-review-workflow.md)
 - [Coordination runner](scripts/coordination-runner.py), [coordination shell](scripts/coordination-workflow.sh), [notifications](scripts/notification-watcher.py), [history adapter](scripts/history-adapter.py), [Codex hooks](scripts/codex-hooks)
 - [Generated API reference](references/api/index.md), offline `workgraph help METHOD`, `workgraph help METHOD --full`
-- [v0.9.0 release and upgrade notes](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/releases/v0.9.0.md), [repository](https://github.com/dakotamurphyucf/workgraph), [published releases](https://github.com/dakotamurphyucf/workgraph/releases), [coverage audit](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/guide-coverage.md)
+- [v0.10.0 release and upgrade notes](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/releases/v0.10.0.md), [repository](https://github.com/dakotamurphyucf/workgraph), [published releases](https://github.com/dakotamurphyucf/workgraph/releases), [coverage audit](https://github.com/dakotamurphyucf/workgraph/blob/main/docs/guide-coverage.md)
 
 ## Complete maintained scripts
 

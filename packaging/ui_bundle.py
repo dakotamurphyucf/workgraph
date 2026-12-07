@@ -4,7 +4,10 @@ import json
 import posixpath
 import re
 
-from verify import DIGEST, NATIVE_SOURCE_FILES, decode, encode, safe_name, sha, validate_notices
+from verify import (
+    DIGEST, NATIVE_SOURCE_FILES, decode, encode, required_native_source_files, safe_name,
+    sha, validate_native_runtime, validate_notices,
+)
 
 UI_SOURCE_FILES = frozenset({"packaging/ui_bundle.py", "packaging/ui_bundle.pyi",
                              "packaging/ui_smoke.py", "ui/frontend/package-lock.json"})
@@ -150,7 +153,8 @@ def ui_files(inputs, *, source, version, source_identity, core_binary, inspectio
 def verify_ui_pair(source, native):
     if source.manifest["kind"] != "source" or native.manifest["kind"] != "ui-native":
         raise ValueError("Expected source and UI-native archives")
-    if not (NATIVE_SOURCE_FILES | UI_SOURCE_FILES).issubset(source.files):
+    required = required_native_source_files(source.manifest["version"]) | UI_SOURCE_FILES
+    if not required.issubset(source.files):
         raise ValueError("UI source package lacks required offline tools/lock")
     for field in ("version", "source_identity"):
         if source.manifest[field] != native.manifest[field]:
@@ -159,13 +163,6 @@ def verify_ui_pair(source, native):
                 or name.startswith(("docs/", "skills/"))}
     additions = {"bin/workgraph", "bin/workgraph-ui", "QUALIFICATION.json", "ui-package/QUALIFICATION.json",
                  "ui-package/asset-manifest.json", "ui-package/frontend-notices.txt"}
-    actual = {name for name in native.files if not name.startswith("THIRD_PARTY_NOTICES/")}
-    if actual != expected | additions:
-        raise ValueError("UI package source file inventory is incomplete or unexpected")
-    for name in expected:
-        if source.files[name] != native.files[name]:
-            raise ValueError("ui-package/source content mismatch: " + name)
-    validate_notices(native.files)
     inputs = UiInputs(native.files["bin/workgraph-ui"], native.files["ui-package/asset-manifest.json"],
                       native.files["ui-package/frontend-notices.txt"])
     record = decode(native.files["ui-package/QUALIFICATION.json"])
@@ -180,8 +177,22 @@ def verify_ui_pair(source, native):
     if core.get("schema") != 1 or core.get("status") != "inspection-only" \
             or core.get("platform") != native.manifest["platform"] \
             or core.get("source_identity") != native.manifest["source_identity"] \
-            or core.get("executable_sha256") != sha(native.files["bin/workgraph"]):
+            or core.get("executable_sha256") != sha(native.files["bin/workgraph"]) \
+            or not isinstance(core.get("inspection"), dict):
         raise ValueError("Paired core inspection disagrees with source/executable")
+    runtime = validate_native_runtime(native.manifest["platform"], native.files,
+                                      core["inspection"], record["inspection"])
+    if runtime and (core["inspection"].get("sha256") != record["core_sha256"]
+                    or record["inspection"].get("sha256") != record["ui_sha256"]):
+        raise ValueError("Paired Mach-O inspection does not bind both exact executables")
+    additions |= runtime
+    actual = {name for name in native.files if not name.startswith("THIRD_PARTY_NOTICES/")}
+    if actual != expected | additions:
+        raise ValueError("UI package source file inventory is incomplete or unexpected")
+    for name in expected:
+        if source.files[name] != native.files[name]:
+            raise ValueError("ui-package/source content mismatch: " + name)
+    validate_notices(native.files)
     return {"status": "passed", "kind": "ui-native", "files": len(native.files),
             "source_identity": source.manifest["source_identity"],
             "core_sha256": record["core_sha256"], "ui_sha256": record["ui_sha256"],

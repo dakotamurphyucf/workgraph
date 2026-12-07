@@ -3,6 +3,7 @@
 
 Usage: python3 tools/package.py NEW_ABSOLUTE_DIRECTORY
        [--binary ABS_EXECUTABLE --platform PLATFORM --notices DIRECTORY]
+       [--macos-runtime STAGING_DIRECTORY --qualification FILE]
        [--ui-binary ABS_EXECUTABLE --ui-manifest FILE --ui-notices FILE]
 Only explicit source directories are included, never _build, local data or notes.
 """
@@ -16,7 +17,9 @@ import tarfile
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "packaging"))
-from verify import NATIVE_SOURCE_FILES, decode, validate_notices
+from verify import (MACOS_GMP_LIBRARY, MACOS_GMP_SOURCE, MACOS_GMP_SHA256, MACOS_GMP_URL,
+                    MACOS_GMP_VERSION, NATIVE_SOURCE_FILES, decode, gmp_notices,
+                    validate_native_runtime, validate_notices)
 from source_inputs import collect
 from source_version import source_version
 from ui_bundle import UI_SOURCE_FILES, UiInputs, ui_files
@@ -46,6 +49,39 @@ def archive(destination, root_name, files, metadata):
     return sha(destination.read_bytes())
 
 
+def package_gmp(runtime, notices):
+    """Add only the shared library, pinned source archive and upstream notices."""
+    files = {}
+    for relative in (MACOS_GMP_LIBRARY, MACOS_GMP_SOURCE):
+        path = runtime / relative
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Missing regular macOS runtime file: " + relative)
+        files[relative] = (path.read_bytes(), 0o644)
+    archive = files[MACOS_GMP_SOURCE][0]
+    licenses = {}
+    prefix = "THIRD_PARTY_NOTICES/"
+    for name, data in gmp_notices(archive).items():
+        relative = "source/" + name
+        licenses[relative] = sha(data)
+        notices[f"{prefix}gmp/{MACOS_GMP_VERSION}/{relative}"] = (data, 0o644)
+    inventory = decode(notices[prefix + "INVENTORY.json"][0])
+    inventory["packages"].append({
+        "name": "gmp", "version": MACOS_GMP_VERSION, "declared_license_opam": None,
+        "source_url_opam": None, "source_checksums_opam": None, "license_files": licenses,
+        "scope": "Bundled macOS shared library used by the TLS cryptography stack",
+        "license": "LGPL-3.0-or-later OR GPL-2.0-or-later",
+        "source": {"path": MACOS_GMP_SOURCE, "url": MACOS_GMP_URL, "sha256": MACOS_GMP_SHA256},
+    })
+    notices[prefix + "INVENTORY.json"] = (encode(inventory), 0o644)
+    readme = notices[prefix + "README.md"][0] + b"\n## Bundled macOS GMP\n\n"
+    readme += (f"Workgraph uses GNU GMP {MACOS_GMP_VERSION} under the LGPL-3.0-or-later terms. "
+               f"The matching source archive is `{MACOS_GMP_SOURCE}`. "
+               "The shared library can be replaced with a compatible, ad-hoc signed build. "
+               "The upstream notices and license texts are in the gmp/ directory.\n").encode()
+    notices[prefix + "README.md"] = (readme, 0o644)
+    return files
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
@@ -55,6 +91,8 @@ def main():
                         help="dependency license texts and inventory for this binary's toolchain")
     parser.add_argument("--qualification", type=Path,
                         help="JSON native inspection record embedded in the archive")
+    parser.add_argument("--macos-runtime", type=Path,
+                        help="macOS staging tree with the relocatable dylib and pinned source")
     parser.add_argument("--ui-binary", type=Path)
     parser.add_argument("--ui-manifest", type=Path)
     parser.add_argument("--ui-notices", type=Path)
@@ -71,6 +109,10 @@ def main():
         parser.error("--binary and --platform must be provided together")
     if bool(args.binary) != bool(args.notices):
         parser.error("native packages require --notices; source-only packages must omit it")
+    if (args.platform == "macos-arm64") != bool(args.macos_runtime):
+        parser.error("macOS native packages require --macos-runtime")
+    if args.macos_runtime and (not args.qualification or (args.ui_binary and not args.ui_qualification)):
+        parser.error("macOS native packages require inspection of every executable")
     if not args.destination.is_absolute():
         parser.error("destination must be absolute and fresh")
     root = Path(__file__).resolve().parent.parent
@@ -92,17 +134,33 @@ def main():
                 parser.error("notices must contain only regular files and directories")
         if not notices:
             parser.error("--notices must contain dependency license texts and inventory")
+    runtime = package_gmp(args.macos_runtime, notices) if args.macos_runtime else {}
+    if args.notices:
         validate_notices({name: data for name, (data, _) in notices.items()})
     ui_additions = None
+    ui_inspection = None
     if args.ui_binary:
-        inspection = decode(args.ui_qualification.read_bytes()) if args.ui_qualification else {}
-        if not isinstance(inspection, dict):
+        ui_inspection = decode(args.ui_qualification.read_bytes()) if args.ui_qualification else {}
+        if not isinstance(ui_inspection, dict):
             parser.error("--ui-qualification must be a JSON object")
         ui_additions = ui_files(UiInputs(args.ui_binary.read_bytes(), args.ui_manifest.read_bytes(),
                                         args.ui_notices.read_bytes()),
                                 source={name: data for name, (data, _) in files.items()},
                                 version=version, source_identity=source_identity,
-                                core_binary=binary, inspection=inspection)
+                                core_binary=binary, inspection=ui_inspection)
+    inspection = decode(args.qualification.read_bytes()) if args.qualification else {}
+    if not isinstance(inspection, dict):
+        parser.error("--qualification inspection record must be a JSON object")
+    if runtime:
+        runtime_files = {name: data for name, (data, _) in (runtime | notices).items()}
+        if validate_native_runtime(args.platform, runtime_files, inspection) != set(runtime):
+            parser.error("macOS core inspection must require the staged GMP runtime")
+        if inspection.get("sha256") != sha(binary):
+            parser.error("macOS core inspection must match the exact executable")
+        if ui_inspection is not None:
+            validate_native_runtime(args.platform, runtime_files, ui_inspection)
+            if ui_inspection.get("sha256") != sha(ui_additions["bin/workgraph-ui"][0]):
+                parser.error("macOS UI inspection must match the exact executable")
     args.destination.mkdir(mode=0o700)
     checksums = {}
     stem = "workgraph-" + version
@@ -116,9 +174,7 @@ def main():
                         or name.startswith(("docs/", "skills/"))}
         native_files["bin/workgraph"] = (binary, 0o755)
         native_files.update(notices)
-        inspection = decode(args.qualification.read_bytes()) if args.qualification else {}
-        if not isinstance(inspection, dict):
-            parser.error("--qualification inspection record must be a JSON object")
+        native_files.update(runtime)
         record = {"schema": 1, "status": "inspection-only", "platform": args.platform,
                   "source_identity": source_identity, "executable_sha256": sha(binary),
                   "inspection": inspection,

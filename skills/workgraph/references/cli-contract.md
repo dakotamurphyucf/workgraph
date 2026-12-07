@@ -8,7 +8,7 @@ messages used by direct clients; ordinary CLI users can skip the transport secti
 Return to [the capability guide](../SKILL.md) to choose another reference.
 Unless a result is explicitly shown as a complete envelope, it describes `result.data`;
 receipt, query and capture metadata are in `result.meta`. These are the current preview
-contracts for the 0.9.0 package candidate/application API 0.7. See the release notes for available downloads and qualification scope. Normal daemon reads accept current formats;
+contracts for the 0.10.0 package candidate/application API 0.7. See the release notes for available downloads and qualification scope. Normal daemon reads accept current formats;
 [offline migration](migration.md) converts only the supported 0.6.2 workspace
 representation into a new root. Resolve uncertain requests with the old executable
 first; use a fresh registry, socket, context and request journals after conversion.
@@ -274,6 +274,14 @@ Example request:
 ```json
 {"jsonrpc":"2.0","workgraph_api":"0.7","id":"read-1","method":"ticket.context","params":{"workspace_id":"demo","ticket_id":"task"}}
 ```
+
+For HTTPS-enabled builds, supply `--url https://HOST/rpc/AUTHORITY` and set
+`WORKGRAPH_TOKEN_FILE` to an absolute client-local private token file. Context
+files accept `url` and optional `token_file` in place of `socket`. A full
+administrator can call registry and workspace methods; restricted credentials
+can call the workspace and methods their profile grants. Resource files for
+upload and download belong to the client. Registry, export and restore paths
+belong to the server. Direct HTTPS requires version 0.10.0 or later.
 
 The same CLI commands accept an SSH endpoint from `--ssh SSH_ALIAS/AUTHORITY`
 or a context file's `ssh` field. See `docs/remote-cli.md` in the native or source

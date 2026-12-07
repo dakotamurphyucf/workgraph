@@ -12,6 +12,7 @@ let usage =
   workgraph serve ABS_REGISTRY ABS_SOCKET [--promote-waiting-reads] [--individual-planning-writes | --group-planning-writes]
     [--planning-group-max-writes N] [--planning-group-max-transaction-bytes BYTES]
     [--planning-group-max-bytes BYTES] [--search-workers 1|2] [--history-durability buffered|durable]
+  workgraph serve-http ABS_CONFIG
   workgraph remote-stdio ABS_SSH_PROFILE
   workgraph migrate --from (workspace-6|0.6.2) --source ABS_OLD_ROOT --destination ABS_NEW_ROOT
   workgraph migrate cleanup --stage ABS_STAGE --owner-token TOKEN
@@ -44,6 +45,7 @@ Agent-local defaults:
   --socket ABS_SOCKET           Override context or positional socket
   --ssh SSH_ALIAS/AUTHORITY     Use an authenticated OpenSSH endpoint
   --ssh-config ABS_FILE         Use an explicit local OpenSSH config with --ssh
+  --url HTTPS_RPC_URL           Use https://HOST[:port]/rpc/AUTHORITY
   --self                        Select context actor recipient or current run explicitly
   --request-directory ABS_DIR   Journal durable writes before transmission
 
@@ -64,6 +66,7 @@ Context defaults never select a current ticket. Explicit fields override default
 Reissuing generates a new identity when journaling; retry preserves the saved
 operation. Only the explicit reservation wait helper creates bounded fresh attempts
 after definite contention. Ordinary requests never retry or create a workspace.
+HTTPS uses WORKGRAPH_TOKEN_FILE or context token_file and honors SSL_CERT_FILE.
 |}
 ;;
 
@@ -502,7 +505,7 @@ module Output_mode = struct
   ;;
 end
 
-let run ~env arguments =
+let run_scoped ~sw ~env arguments =
   let fs = (Eio.Stdenv.fs env :> Eio.Fs.dir_ty Eio.Path.t) in
   let output text = Platform.write_string (Eio.Stdenv.stdout env) (text ^ "\n") in
   let diagnostic text = Platform.write_string (Eio.Stdenv.stderr env) (text ^ "\n") in
@@ -569,7 +572,8 @@ let run ~env arguments =
       else None
     in
     let client =
-      Client.connect ~env endpoint ~timeout_seconds:options.timeout_seconds |> Disk.unwrap
+      Client.connect ~sw ~env endpoint ~timeout_seconds:options.timeout_seconds
+      |> Disk.unwrap
     in
     let request =
       Cli_mutation_identity.ensure
@@ -857,7 +861,7 @@ let run ~env arguments =
           Template_publication.of_params (Json.obj options.fields) |> Disk.unwrap
         in
         let client =
-          Client.connect ~env endpoint ~timeout_seconds:options.timeout_seconds
+          Client.connect ~sw ~env endpoint ~timeout_seconds:options.timeout_seconds
           |> Disk.unwrap
         in
         let prepared =
@@ -890,13 +894,17 @@ let run ~env arguments =
           select (Some path) endpoint ssh_config reversed rest
         | "--socket" :: path :: rest ->
           if Option.is_some endpoint
-          then Json.fail Invalid_argument "supply only one of --socket and --ssh";
+          then Json.fail Invalid_argument "supply only one of --socket, --ssh or --url";
           Disk.absolute path;
           select context_file (Some (`Socket path)) ssh_config reversed rest
         | "--ssh" :: value :: rest ->
           if Option.is_some endpoint
-          then Json.fail Invalid_argument "supply only one of --socket and --ssh";
+          then Json.fail Invalid_argument "supply only one of --socket, --ssh or --url";
           select context_file (Some (`Ssh value)) ssh_config reversed rest
+        | "--url" :: value :: rest ->
+          if Option.is_some endpoint
+          then Json.fail Invalid_argument "supply only one of --socket, --ssh or --url";
+          select context_file (Some (`Https value)) ssh_config reversed rest
         | "--ssh-config" :: path :: rest ->
           if Option.is_some ssh_config
           then Json.fail Invalid_argument "duplicate SSH config";
@@ -927,8 +935,10 @@ let run ~env arguments =
         | Some (`Socket path), None -> Some (Unix_socket path)
         | Some (`Ssh value), config ->
           Some (Ssh (Ssh_endpoint.of_string ?config value |> Disk.unwrap))
+        | Some (`Https value), None ->
+          Some (Https (Http_endpoint.of_string value |> Disk.unwrap))
         | None, None -> None
-        | (None | Some (`Socket _)), Some _ ->
+        | (None | Some (`Socket _ | `Https _)), Some _ ->
           Json.fail Invalid_argument "--ssh-config requires --ssh"
       in
       let arguments = normalize_help arguments in
@@ -978,8 +988,10 @@ let run ~env arguments =
       in
       let positional_socket path =
         match endpoint_override with
-        | Some (Ssh _) ->
-          Json.fail Invalid_argument "positional Unix socket cannot be used with --ssh"
+        | Some (Ssh _ | Https _) ->
+          Json.fail
+            Invalid_argument
+            "positional Unix socket cannot be used with --ssh or --url"
         | Some (Unix_socket _ as endpoint) -> endpoint
         | None -> Unix_socket path
       in
@@ -991,7 +1003,9 @@ let run ~env arguments =
           (match default_endpoint with
            | Some endpoint -> endpoint, rest
            | None ->
-             Json.fail Invalid_argument "supply an absolute socket, --context or --ssh")
+             Json.fail
+               Invalid_argument
+               "supply an absolute socket, --context, --ssh or --url")
       in
       match arguments with
       | "request.wait" :: rest | "request" :: "wait" :: rest ->
@@ -1351,7 +1365,7 @@ let run ~env arguments =
           |> Disk.unwrap;
           diagnostic ("saved_request: " ^ destination));
         let client =
-          Client.connect ~env endpoint ~timeout_seconds:options.timeout_seconds
+          Client.connect ~sw ~env endpoint ~timeout_seconds:options.timeout_seconds
           |> Disk.unwrap
         in
         let result =
@@ -1512,7 +1526,7 @@ let run ~env arguments =
         let socket =
           match default_endpoint with
           | Some (Unix_socket socket) -> socket
-          | Some (Ssh _) ->
+          | Some (Ssh _ | Https _) ->
             Json.fail
               Invalid_argument
               "init uses a local Unix socket; use a remote context file"
@@ -1552,6 +1566,9 @@ let run ~env arguments =
           ~registry
           ~socket;
         0
+      | [ "serve-http"; config ] ->
+        Remote_http_server.run ~env ~config |> Disk.unwrap;
+        0
       | [ "remote-stdio"; profile ] ->
         (match Remote_bridge.run ~env ~profile with
          | Ok () -> 0
@@ -1590,7 +1607,9 @@ let run ~env arguments =
             (match default_endpoint with
              | Some endpoint -> endpoint, rest
              | None ->
-               Json.fail Invalid_argument "retry requires a socket, --context or --ssh")
+               Json.fail
+                 Invalid_argument
+                 "retry requires a socket, --context, --ssh or --url")
         in
         let file, rest =
           match rest with
@@ -1645,7 +1664,7 @@ let run ~env arguments =
               | Some _ | None -> ()));
           let plan = Transfer.Upload_plan.prepare ~fs ~params |> Disk.unwrap in
           let client =
-            Client.connect ~env endpoint ~timeout_seconds:options.timeout_seconds
+            Client.connect ~sw ~env endpoint ~timeout_seconds:options.timeout_seconds
             |> Disk.unwrap
           in
           let result = Transfer.abort_upload plan ~client |> Disk.unwrap in
@@ -1679,8 +1698,8 @@ let run ~env arguments =
               | _, None ->
                 Json.fail
                   Invalid_argument
-                  "supply --context ABS_FILE, --socket ABS_SOCKET or --ssh \
-                   SSH_ALIAS/AUTHORITY"
+                  "supply --context ABS_FILE, --socket ABS_SOCKET, --ssh \
+                   SSH_ALIAS/AUTHORITY or --url HTTPS_RPC_URL"
             in
             endpoint, method_ :: tail
           | _ -> with_endpoint rest
@@ -1707,3 +1726,5 @@ let run ~env arguments =
      | Text | Bytes -> diagnostic (Json.canonical (Problem.to_json error)));
     1
 ;;
+
+let run ~env arguments = Eio.Switch.run (fun sw -> run_scoped ~sw ~env arguments)

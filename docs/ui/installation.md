@@ -1,6 +1,6 @@
 # Optional installation and connections
 
-Install the optional **0.9.0** browser UI alongside the matching Workgraph daemon.
+Install the optional **0.10.0** browser UI alongside the matching Workgraph daemon.
 The [core installation guide](../../README.md#install-and-set-up) remains available
 for CLI-only use.
 
@@ -13,8 +13,8 @@ guides. In a new download directory:
 
 ```sh
 platform=macos-arm64  # On AlmaLinux: almalinux-10-x86_64
-release=https://github.com/dakotamurphyucf/workgraph/releases/download/v0.9.0
-archive="workgraph-ui-0.9.0-$platform.tar.gz"
+release=https://github.com/dakotamurphyucf/workgraph/releases/download/v0.10.0
+archive="workgraph-ui-0.10.0-$platform.tar.gz"
 curl -fLO "$release/$archive"
 curl -fLO "$release/SHA256SUMS"
 awk -v name="$archive" '$2 == name { print; found++ } END { if (found != 1) exit 1 }' \
@@ -23,7 +23,7 @@ awk -v name="$archive" '$2 == name { print; found++ } END { if (found != 1) exit
 shasum -a 256 -c selected.sha256
 mkdir -p "$HOME/.local/opt"
 tar -xzf "$archive" -C "$HOME/.local/opt"
-installation="$HOME/.local/opt/workgraph-ui-0.9.0-$platform"
+installation="$HOME/.local/opt/workgraph-ui-0.10.0-$platform"
 "$installation/bin/workgraph-ui" --state-root "$HOME/.local/state/workgraph-ui"
 ```
 
@@ -37,8 +37,8 @@ On AlmaLinux, you can instead download the matching core and UI RPMs, verify
 both against `SHA256SUMS`, then install them together:
 
 ```sh
-sudo dnf install ./workgraph-0.9.0-1.el10.x86_64.rpm \
-  ./workgraph-ui-0.9.0-1.el10.x86_64.rpm
+sudo dnf install ./workgraph-0.10.0-1.el10.x86_64.rpm \
+  ./workgraph-ui-0.10.0-1.el10.x86_64.rpm
 workgraph-ui --state-root "$HOME/.local/state/workgraph-ui" --no-open
 ```
 
@@ -52,7 +52,7 @@ not Developer ID signed or notarized; Gatekeeper may require explicit approval.
 Resolve uncertain operations with the old core and companion. Stop the companion
 and daemon, then follow the [backup and upgrade procedure](../migration.md) for
 the registry and every registered root. Back up the companion's private state
-directory too. Install both 0.9.0 executables together. Start the daemon with
+directory too. Install both 0.10.0 executables together. Start the daemon with
 its existing registry and socket. It upgrades format-6 workspaces when opened.
 The released 0.6.2 format uses the offline converter.
 
@@ -71,7 +71,7 @@ requires neither Node.js nor opam. Source-build instructions are also provided b
 
 Do not infer that a core-only install contains a UI or that an empty optional
 install manifest is a successful UI build. Do not mix companion and daemon
-versions. Install core and UI from the same **0.9.0** release. Application API
+versions. Install core and UI from the same **0.10.0** release. Application API
 **0.7** alone is insufficient to establish matching package semantics.
 
 ## Connect deliberately

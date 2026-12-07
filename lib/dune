@@ -27,6 +27,15 @@
   core_unix
   eio
   eio.unix
+  http
+  tls
+  tls-eio
+  mirage-crypto-rng
+  mirage-crypto-rng.unix
+  domain-name
+  ipaddr
+  x509
+  ca-certs
   jsonaf
   jsonaf.kernel
   angstrom

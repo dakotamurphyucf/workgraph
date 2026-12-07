@@ -53,6 +53,8 @@ jobs:
           packaging/provision-ui.sh "$PWD/scratch/ui-provision" macos-arm64
       - name: Build, package and qualify installed executable
         run: |
+          brew install m4
+          export M4="$(brew --prefix m4)/bin/m4"
           if [ "$WORKGRAPH_PACKAGE_UI" = true ]; then
             source "$PWD/scratch/ui-provision/environment.sh"
             export WORKGRAPH_UI_INPUTS="$PWD/scratch/ui-provision"

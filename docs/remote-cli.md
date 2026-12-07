@@ -5,6 +5,8 @@ socket. Remote CLI clients connect to OpenSSH. Each SSH channel runs one forced
 Workgraph bridge command and forwards one framed request to the Unix socket.
 The daemon's socket, registry, and workspace roots remain on the daemon host.
 
+Use [HTTPS](remote-https.md) for direct remote API access or reverse-proxy deployments. SSH remains available for installations using restricted keys and forced commands.
+
 ## Server setup
 
 Install matching Workgraph builds on the daemon and client machines. Configure

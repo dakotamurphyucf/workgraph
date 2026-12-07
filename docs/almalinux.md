@@ -1,17 +1,17 @@
 # AlmaLinux 10 on x86_64, including WSL
 
-Workgraph 0.9.0 uses application API 0.7, workspace/export format 8 and
+Workgraph 0.10.0 uses application API 0.7, workspace/export format 8 and
 history batch format 2. Before replacing the old package, follow the [upgrade
 procedure](migration.md) to settle uncertain writes and back up your stopped
-registry and all registered workspace roots. The 0.9.0 daemon upgrades a format-6
+registry and all registered workspace roots. The 0.10.0 daemon upgrades a format-6
 workspace on first open. The released 0.6.2 representation uses the offline
 converter. Install the matching [agent skill](agent-skill.md) and optional UI
-if used. [Release notes and verification scope](releases/v0.9.0.md)
+if used. [Release notes and verification scope](releases/v0.10.0.md)
 
-## Install v0.9.0 preview
+## Install v0.10.0 preview
 
 When published, download the matching packages and qualification evidence from the
-[v0.9.0 release](https://github.com/dakotamurphyucf/workgraph/releases/tag/v0.9.0).
+[v0.10.0 release](https://github.com/dakotamurphyucf/workgraph/releases/tag/v0.10.0).
 For a candidate checkout, use the [source build](../README.md#build-the-current-checkout-from-source)
 or the local packaging procedure below.
 
@@ -40,20 +40,24 @@ Use the `almalinux-10-x86_64` download and verify its published SHA256 checksum.
 For the RPM:
 
 ```sh
-sudo dnf install ./workgraph-0.9.0-1.el10.x86_64.rpm
+sudo dnf install ./workgraph-0.10.0-1.el10.x86_64.rpm
 workgraph --version
 ```
 
 For the tarball:
 
 ```sh
-tar -xzf workgraph-0.9.0-almalinux-10-x86_64.tar.gz
-export PATH="$PWD/workgraph-0.9.0-almalinux-10-x86_64/bin:$PATH"
+tar -xzf workgraph-0.10.0-almalinux-10-x86_64.tar.gz
+export PATH="$PWD/workgraph-0.10.0-almalinux-10-x86_64/bin:$PATH"
 workgraph --version
 ```
 
+TLS-enabled builds use `libgmp.so.10` from AlmaLinux's `gmp` package. Install it
+with `sudo dnf install gmp` when deploying a tarball on a minimal host. The RPM
+dependency resolver installs the matching library during `dnf install`.
+
 Keep the extracted archive directory together so the agent guide and its references
-remain available. The version must print `0.9.0`. The executable links to the
+remain available. The version must print `0.10.0`. The executable links to the
 AlmaLinux system libraries recorded in the release's `linked-libraries.txt`; an OCaml runtime or
 opam installation is unnecessary. Git is needed only for Git handoffs, and
 Python 3.10+ is needed for the WGX dashboard/dependency tree and supplied Python
@@ -108,10 +112,10 @@ under the Linux home filesystem:
 
 ```sh
 sudo dnf install git python3
-tar -xzf workgraph-0.9.0-source.tar.gz
-python3 workgraph-0.9.0/tools/installed_smoke.py "$(command -v workgraph)" \
+tar -xzf workgraph-0.10.0-source.tar.gz
+python3 workgraph-0.10.0/tools/installed_smoke.py "$(command -v workgraph)" \
   "$HOME/.local/state/workgraph-0.9/wsl-qualification"
-python3 workgraph-0.9.0/skills/workgraph/scripts/history-recovery-demo.py "$(command -v workgraph)" \
+python3 workgraph-0.10.0/skills/workgraph/scripts/history-recovery-demo.py "$(command -v workgraph)" \
   --directory "$HOME/.local/state/workgraph-0.9/wsl-history-qualification"
 ```
 

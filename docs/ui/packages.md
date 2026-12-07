@@ -31,7 +31,8 @@ and timestamps. `SHA256SUMS` records the complete archive hashes.
 Provision a fresh toolchain under an absolute path that you own. This does not
 change your default opam switch or shell profile. Provisioning downloads the
 fixed repository/compiler and checksum-pinned upstream build inputs, including
-the required Cohttp source and Node/npm toolchain. Use Python 3.12 or newer
+the required Cohttp source and Node/npm toolchain. The archive build also needs
+the Xcode command line tools and GNU M4. Use Python 3.12 or newer
 (or a maintained backport with `tarfile.data_filter`) for safe upstream extraction.
 
 ```sh
@@ -51,11 +52,12 @@ companion and runs the enabled native gate. Omitting `WORKGRAPH_PACKAGE_UI=true`
 keeps the existing core-only recipe.
 
 The paired `workgraph-ui-VERSION-macos-arm64.tar.gz` contains both executables,
-offline guides, native dependency notices, browser notices and `ui-package/`
+the shared GMP library and its corresponding source, offline guides, native
+dependency notices, browser notices and `ui-package/`
 asset/provenance records. Its manifest binds both binaries to the complete source
 identity. UI input and lock hashes must match the supplied source archive;
 changed source requires rebuilding the assets. Inspection metadata is distinct
-from the installed runtime result. These scripts do not sign or notarize a build.
+from the installed runtime result. Packaging applies ad-hoc signing.
 
 ## Verify and install a paired archive
 

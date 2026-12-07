@@ -1,27 +1,12 @@
 open Core
 
 module Authority = struct
-  type t = string
+  include Remote_authority
 
-  let of_string value =
-    Json.decode (fun () ->
-      if
-        String.is_empty value
-        || String.length value > 96
-        || not
-             (String.for_all value ~f:(fun c ->
-                Char.is_alphanum c || Char.equal c '-' || Char.equal c '_'))
-      then
-        Json.fail
-          Invalid_argument
-          "SSH authority requires 1..96 ASCII letters, digits, hyphens or underscores";
-      value)
-  ;;
-
-  let command t = "workgraph-rpc-v1 " ^ t
+  let command t = "workgraph-rpc-v1 " ^ to_string t
 
   let greeting t =
-    Json.obj [ "workgraph_ssh", Json.string "1"; "authority", Json.string t ]
+    Json.obj [ "workgraph_ssh", Json.string "1"; "authority", Json.string (to_string t) ]
   ;;
 end
 
@@ -53,7 +38,7 @@ let of_string ?config value =
     { host; authority = Authority.of_string authority |> Disk.unwrap; config })
 ;;
 
-let to_string t = t.host ^ "/" ^ t.authority
+let to_string t = t.host ^ "/" ^ Authority.to_string t.authority
 let config t = t.config
 let greeting t = Authority.greeting t.authority
 
